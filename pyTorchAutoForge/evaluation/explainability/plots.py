@@ -65,7 +65,8 @@ def Plot_interactions(result: "ExplainerResult", *, max_features: int = 12) -> F
 
     Args:
         result: Result of ``ModelExplainer.interactions``.
-        max_features: Number of features to plot, those with the largest own effects and interactions.
+        max_features: Number of features to plot: the strongest pair, then those with the largest own effects and
+            interactions.
 
     Returns:
         Figure with the own effects on the diagonal and the full interaction of each pair below it.
@@ -80,11 +81,12 @@ def Plot_interactions(result: "ExplainerResult", *, max_features: int = 12) -> F
     matrix_ = np.abs(np.asarray(result.values)).mean(axis=0)
     matrix_ = 2 * matrix_ - np.diag(np.diag(matrix_))
 
-    # Go through the entries from the largest one and keep both features of each, so that the strongest pairs are shown.
+    # Start with the strongest pair. Then go through the entries from the largest one and keep both features of each.
     # Plot the kept features in their original order.
     entries_ = np.column_stack(np.tril_indices(len(matrix_)))
     ranked_ = entries_[np.argsort(-matrix_[entries_[:, 0], entries_[:, 1]], kind="stable")]
-    shown_ = sorted(list(dict.fromkeys(ranked_.flatten().tolist()))[:max_features])
+    strongest_ = ranked_[ranked_[:, 0] != ranked_[:, 1]][0]
+    shown_ = sorted(list(dict.fromkeys([*strongest_.tolist(), *ranked_.flatten().tolist()]))[:max_features])
     names_ = pd.Index(result.feature_names)
     table_ = pd.DataFrame(matrix_, index=names_, columns=names_).iloc[shown_, shown_]
 
@@ -98,7 +100,8 @@ def Plot_interactions(result: "ExplainerResult", *, max_features: int = 12) -> F
     axes_.tick_params(axis="y", rotation=0)
     plt.setp(axes_.get_xticklabels(), rotation=40, ha="right")
     subset_ = f", top {len(shown_)} of {len(matrix_)} features" if len(shown_) < len(matrix_) else ""
-    axes_.set_title(f"{result.target_name}\nown effects (diagonal) and interactions{subset_}")
+    estimated_ = "estimated " if result.standard_errors is not None else ""
+    axes_.set_title(f"{result.target_name}\n{estimated_}own effects (diagonal) and interactions{subset_}")
     return figure_
 
 

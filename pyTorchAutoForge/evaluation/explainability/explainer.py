@@ -15,6 +15,9 @@ from pyTorchAutoForge.evaluation.explainability.result import DeletionTestResult
 # Warn if the values miss more than this fraction of the change in the prediction.
 _MAX_RESIDUAL_FRACTION = 0.05
 
+# Warn if the standard error of the interactions is larger than this fraction of the interactions.
+_MAX_INTERACTION_ERROR = 0.3
+
 
 class ModelExplainer:
     """Explain one output of a model with SHAP or with gradients.
@@ -153,18 +156,19 @@ class ModelExplainer:
             background: Samples that represent typical inputs, or a number, as in ``shap``.
             groups: Group number of each element of a sample, as in ``shap``.
             max_evaluations: Maximum number of combinations of visible groups for each sample. The values are
-                exact if this allows all ``2**G`` combinations. Otherwise more combinations give smaller errors.
+                exact if this allows all ``2**G`` combinations. Otherwise they are estimated, and more combinations
+                give smaller errors. A warning tells if the errors are large.
             batch_size: Maximum number of rows per model call.
             max_rows: Maximum number of rows with hidden groups in total. A larger job raises an error before it
                 starts.
             seed: Seed of the random combinations.
 
         Returns:
-            Values of shape ``[B, G, G]`` that add up to ``predictions - base_values``. The diagonal has the own
-            effects, and each pair has half of its interaction in both of its entries. The sum of a row is
-            the SHAP value of the group, or an estimate of it if the values are estimated. An effect that needs
-            three or more groups is spread over their own effects and pairs. ``pair_importance`` and
-            ``plot_interactions`` summarize the values.
+            Values of shape ``[B, G, G]`` that add up to ``predictions - base_values``. Each pair has half of its
+            interaction in both of its entries. The diagonal has the own effects: the SHAP value of the group minus
+            these halves. So the sum of a row is the SHAP value, or an estimate of it if the values are
+            estimated. An effect that needs three or more groups is spread over their pairs and own effects.
+            ``pair_importance`` and ``plot_interactions`` summarize the values.
         """
         from pyTorchAutoForge.evaluation.explainability import _shapiq_backend
 
@@ -175,16 +179,16 @@ class ModelExplainer:
                                 batch_size=batch_size, max_rows=max_rows)
 
         with call_.isolated(seed=seed):
-            values_, base_values_, algorithm_ = _shapiq_backend.Compute_interactions(
-                masking_, max_evaluations=max_evaluations, seed=seed)
+            interactions_ = _shapiq_backend.Compute_interactions(masking_, max_evaluations=max_evaluations, seed=seed)
 
         # Record only the settings that had an effect.
-        settings_: dict[str, Any] = {"algorithm": algorithm_, "background_samples": len(background_[0])}
-        if algorithm_ == "regression":
+        settings_: dict[str, Any] = {"algorithm": interactions_.algorithm, "background_samples": len(background_[0])}
+        if interactions_.algorithm == "regression":
             settings_ |= {"max_evaluations": max_evaluations, "seed": seed}
 
-        return self._build_result("interactions", call_, values_,
-                                  base_values=base_values_,
+        return self._build_result("interactions", call_, interactions_.values,
+                                  base_values=interactions_.base_values,
+                                  standard_errors=interactions_.standard_errors,
                                   groups=masking_.groups,
                                   feature_names=masking_.group_names,
                                   batch_size=masking_.batch_size,
@@ -407,9 +411,9 @@ class ModelExplainer:
 def _Check_result(result: ExplainerResult) -> None:
     """Reject results that are not finite and warn about results that explain little."""
     # A single NaN or infinity would make every statistic and plot useless.
-    arrays_ = result.values if isinstance(result.values, tuple) else (result.values,)
-    arrays_ += tuple(array_ for array_ in (result.base_values, result.standard_errors) if array_ is not None)
-    if not all(np.isfinite(array_).all() for array_ in (*arrays_, result.predictions)):
+    values_ = result.values if isinstance(result.values, tuple) else (result.values,)
+    others_ = tuple(array_ for array_ in (result.base_values, result.standard_errors) if array_ is not None)
+    if not all(np.isfinite(array_).all() for array_ in (*values_, *others_, result.predictions)):
         raise ValueError(f"The {result.method} values, or the model outputs for the inputs or the baseline, are not finite.")
 
     # Saliency and Grad-CAM have no base value, so their sum cannot be checked.
@@ -420,12 +424,17 @@ def _Check_result(result: ExplainerResult) -> None:
     change_ = np.abs(result.predictions - result.base_values)
     scale_ = np.maximum(np.abs(result.predictions), np.abs(result.base_values))
     is_flat_ = change_ <= 1e-5 * scale_
-    if is_flat_.any():
-        warnings.warn(f"The output of {is_flat_.sum()} of {len(is_flat_)} samples is the same as for the baseline or background. "
-                      "Their values say little about the model.", stacklevel=4)
 
-    # If the output does not change, allow for the rounding error of a float32 network.
-    is_unexplained_ = np.abs(result.residuals) > np.where(is_flat_, 1e-3 * scale_, _MAX_RESIDUAL_FRACTION * change_)
+    # Large values that cancel each other also give the same output, but they do describe the model.
+    size_ = sum(np.abs(array_).reshape(len(array_), -1).sum(axis=1, dtype=np.float64) for array_ in values_)
+    is_empty_ = is_flat_ & (size_ <= 1e-3 * scale_)
+    if is_empty_.any():
+        warnings.warn(f"The output of {is_empty_.sum()} of {len(is_empty_)} samples is the same as for the baseline or "
+                      "background. Their values say little about the model.", stacklevel=4)
+
+    # Allow for rounding errors: those of a float32 network if the output does not change, and those of the sum.
+    allowed_ = np.where(is_flat_, 1e-3 * scale_, _MAX_RESIDUAL_FRACTION * change_)
+    is_unexplained_ = np.abs(result.residuals) > np.maximum(allowed_, 1e-5 * size_)
 
     # SHAP values add up by construction. If they do not, the tree explainer explained another output than predict.
     if is_unexplained_.any() and result.method == "shap":
@@ -433,6 +442,18 @@ def _Check_result(result: ExplainerResult) -> None:
                          "Pass model.predict to ModelExplainer instead of the model.")
 
     if is_unexplained_.any():
+        advice_ = ("Use more steps or samples. If that does not help, the gradients do not describe the model: use shap."
+                   if result.method != "interactions" else "Check that the model gives the same output for the same input.")
         warnings.warn(f"The values of {is_unexplained_.sum()} of {len(is_unexplained_)} samples miss more than "
-                      f"{_MAX_RESIDUAL_FRACTION:.0%} of the change in the output. Use more steps or samples. If that does not "
-                      "help, the gradients do not describe the model: use shap.", stacklevel=4)
+                      f"{_MAX_RESIDUAL_FRACTION:.0%} of the change in the output. {advice_}", stacklevel=4)
+
+    # Estimated interactions always add up to the prediction, also if they are wrong. Compare them with their errors.
+    if result.method == "interactions" and result.standard_errors is not None:
+        is_pair_ = ~np.eye(len(values_[0][0]), dtype=bool)
+        error_, pairs_, all_ = (float(np.linalg.norm(array_)) for array_ in
+                                (result.standard_errors[:, is_pair_], values_[0][:, is_pair_], values_[0]))
+
+        # Ignore the rounding errors of a model without interactions.
+        if error_ > max(_MAX_INTERACTION_ERROR * pairs_, 1e-3 * all_):
+            warnings.warn(f"The interactions are estimates with an error of about {error_ / pairs_:.0%} of their size, so their "
+                          "order can be wrong. Increase max_evaluations, or use fewer and larger groups.", stacklevel=4)

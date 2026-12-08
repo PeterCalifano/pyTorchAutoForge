@@ -1,5 +1,6 @@
 """SHAP values and the deletion test, on models whose answers are known."""
 
+import warnings
 from dataclasses import replace
 from typing import Any
 
@@ -44,6 +45,14 @@ def test_product_of_two_columns_gives_hand_computed_values() -> None:
     # Hiding the top feature a leaves only b visible: |5 - 15| = 10.
     deletion_ = explainer_.deletion_test(frame_result_, background=frame_background_)
     np.testing.assert_allclose(deletion_.top_change, [10.0])
+
+
+def test_effects_that_cancel_are_not_an_error() -> None:
+    # The product has the effect 1, half for each of its columns, and the last column has -1. The output stays at zero.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result_ = ModelExplainer(lambda x: x[:, 0] * x[:, 1] - x[:, 2]).shap(np.ones((1, 3)), background=0.0)
+    np.testing.assert_allclose(result_.values, [[0.5, 0.5, -1.0]], atol=1e-12)
 
 
 def test_small_change_with_a_large_weight_is_not_lost() -> None:

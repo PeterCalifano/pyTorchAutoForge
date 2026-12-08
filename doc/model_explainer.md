@@ -168,18 +168,28 @@ print(result_.pair_importance().round(6)["mean"].to_dict()["phase", "noise"])  #
 figure_ = result_.plot_interactions()
 ```
 
-`values` has one matrix per sample. The diagonal has the own effect of each group, and each pair has half of its
-interaction in both of its entries. The sum of a row is the SHAP value of the group. An effect that needs three or
-more groups has no entry of its own. It is spread over the own effects and pairs of these groups.
+`values` has one matrix per sample, with the k-SII index of order 2. Each pair has half of its interaction in both of its
+entries. The diagonal has the own effect of each group: its SHAP value minus these halves. So
+`result_.values.sum(axis=-1)` gives the SHAP values.
+
+An effect that needs three or more groups has no entry of its own. It is spread over the pairs and own effects of these
+groups. For `x * y * z` with all inputs at 1 and a background of 0, each pair has the interaction 1/2 and each
+input has the own effect -1/6, although changing one input alone has no effect.
 
 The values are exact if `max_evaluations` allows all `2**G` combinations of `G` groups, which the default does for up
-to 10 groups. With more groups the values and the row sums are estimates, and a larger `max_evaluations` reduces
-their error. From 45 groups on, the default is too small and raises an error.
+to 10 groups. With more groups they are estimates:
+
+- `standard_errors` has the error of each value, from two independent estimates. It is rough for a single pair, and
+  more reliable for all pairs together.
+- A warning appears if the error is more than 30% of the interactions. The order of the pairs can then be wrong.
+- Fewer and larger groups help most. With 49 image patches, a good estimate can need 100,000 evaluations per sample.
+- From 32 groups on, the default is too small and raises an error.
+- The fit needs CPU memory that `batch_size` does not limit. It grows with `max_evaluations` and the number of pairs.
 
 ## Read warnings
 
-- **Flat output.** The prediction is almost the same as the reference. Check the target and use a
-  reference that gives a meaningful comparison.
+- **Flat output.** The prediction is almost the same as the reference, and all values are small. Check the target and
+  use a reference that gives a meaningful comparison.
 - **Large residual.** `residuals` is the part of the prediction change left after adding the
   attributions. For a non-flat output, the gradient warning means the residual exceeds 5% of the
   change. Try more `steps` for Integrated Gradients or more `samples` for GradientSHAP. Use SHAP
