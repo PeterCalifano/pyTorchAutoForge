@@ -60,6 +60,48 @@ def Plot_distribution(result: "ExplainerResult", *, max_features: int = 20) -> F
     return figure_
 
 
+def Plot_interactions(result: "ExplainerResult", *, max_features: int = 12) -> Figure:
+    """Plot the mean absolute own effects and pair interactions as a matrix.
+
+    Args:
+        result: Result of ``ModelExplainer.interactions``.
+        max_features: Number of features to plot, those with the largest own effects and interactions.
+
+    Returns:
+        Figure with the own effects on the diagonal and the full interaction of each pair below it.
+
+    Raises:
+        ValueError: If the result has no interactions.
+    """
+    if result.method != "interactions" or result.feature_names is None:
+        raise ValueError("Only the result of ModelExplainer.interactions has values for pairs.")
+
+    # Show the full interaction of a pair, which the matrix splits into two halves.
+    matrix_ = np.abs(np.asarray(result.values)).mean(axis=0)
+    matrix_ = 2 * matrix_ - np.diag(np.diag(matrix_))
+
+    # Go through the entries from the largest one and keep both features of each, so that the strongest pairs are shown.
+    # Plot the kept features in their original order.
+    entries_ = np.column_stack(np.tril_indices(len(matrix_)))
+    ranked_ = entries_[np.argsort(-matrix_[entries_[:, 0], entries_[:, 1]], kind="stable")]
+    shown_ = sorted(list(dict.fromkeys(ranked_.flatten().tolist()))[:max_features])
+    names_ = pd.Index(result.feature_names)
+    table_ = pd.DataFrame(matrix_, index=names_, columns=names_).iloc[shown_, shown_]
+
+    # Print only values above 1% of the largest one. The others are rounding or estimation errors, or too small to matter.
+    labels_ = [[f"{value_:.2g}" if value_ > 0.01 * matrix_.max() else "" for value_ in row_] for row_ in table_.to_numpy()]
+
+    size_ = 2.5 + 0.55 * len(shown_)
+    figure_, axes_ = plt.subplots(figsize=(size_ + 1.0, size_), layout="constrained")
+    sns.heatmap(table_, mask=np.triu(np.ones(table_.shape, dtype=bool), k=1), cmap="Blues", vmin=0.0,
+                annot=np.array(labels_), fmt="", square=True, cbar_kws={"label": "Mean absolute value"}, ax=axes_)
+    axes_.tick_params(axis="y", rotation=0)
+    plt.setp(axes_.get_xticklabels(), rotation=40, ha="right")
+    subset_ = f", top {len(shown_)} of {len(matrix_)} features" if len(shown_) < len(matrix_) else ""
+    axes_.set_title(f"{result.target_name}\nown effects (diagonal) and interactions{subset_}")
+    return figure_
+
+
 def Plot_image(result: "ExplainerResult", sample: int = 0) -> Figure:
     """Plot the image of one sample and the map of its values side by side.
 
@@ -75,8 +117,11 @@ def Plot_image(result: "ExplainerResult", sample: int = 0) -> Figure:
         Figure with the image in gray on the left and the values in color on the right.
 
     Raises:
-        ValueError: If no input is a batch of images.
+        ValueError: If no input is a batch of images, or the result has interactions.
     """
+    if result.method == "interactions":
+        raise ValueError("An image cannot show the values of pairs. Use plot_interactions.")
+
     image_, map_ = _Extract_image(result, sample)
     limit_ = float(np.abs(map_).max()) or 1.0
 

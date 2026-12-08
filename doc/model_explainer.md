@@ -2,12 +2,14 @@
 
 Import `ModelExplainer` from `pyTorchAutoForge.evaluation`. Install both backends with
 `pip install "pyTorchAutoForge[explain]"`, or use the `explain-shap` and `explain-captum` extras individually.
+The `explain-interactions` extra adds shapiq for `interactions`.
 
 ## Choose a method
 
 | Model and question | Method |
 |---|---|
 | A tree regressor, prediction function, or Torch model. How does hiding each feature, patch, or time interval affect the output? | `shap` |
+| The same models. Which pairs of features, patches, or inputs act together? | `interactions` |
 | A differentiable Torch model. How much does each input element contribute relative to one baseline? | `integrated_gradients` |
 | A differentiable Torch model with several representative reference samples | `gradient_shap` |
 | A differentiable Torch model. How sensitive is the output to small changes at the given input? | `saliency` |
@@ -142,6 +144,37 @@ groups_ = Time_groups((6, 2), frames_per_group=2)
 result_ = ModelExplainer(FrameScore()).shap(sequence_, background=0.0, groups=groups_)
 print(result_.importance()["mean_absolute"].idxmax())  # group 1
 ```
+
+## Interactions
+
+Two groups interact when their joint effect is not the sum of their single effects. SHAP splits this joint
+effect between them. `interactions` gives it as a value of the pair.
+
+```python
+import pandas as pd
+
+from pyTorchAutoForge.evaluation import ModelExplainer
+
+
+def Error_model(table: pd.DataFrame) -> pd.Series:
+    """Predict an error that depends on the range, and on the product of phase angle and noise."""
+    return 2.0 * table["range"] + 3.0 * table["phase"] * table["noise"]
+
+
+# With a background of zero, the product is a pure interaction: 3 * 1 * 2 = 6.
+inputs_ = pd.DataFrame({"range": [4.0], "phase": [1.0], "noise": [2.0]})
+result_ = ModelExplainer(Error_model).interactions(inputs_, background=0.0)
+print(result_.pair_importance().round(6)["mean"].to_dict()["phase", "noise"])  # 6.0
+figure_ = result_.plot_interactions()
+```
+
+`values` has one matrix per sample. The diagonal has the own effect of each group, and each pair has half of its
+interaction in both of its entries. The sum of a row is the SHAP value of the group. An effect that needs three or
+more groups has no entry of its own. It is spread over the own effects and pairs of these groups.
+
+The values are exact if `max_evaluations` allows all `2**G` combinations of `G` groups, which the default does for up
+to 10 groups. With more groups the values and the row sums are estimates, and a larger `max_evaluations` reduces
+their error. From 45 groups on, the default is too small and raises an error.
 
 ## Read warnings
 

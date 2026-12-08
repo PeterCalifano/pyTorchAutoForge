@@ -35,6 +35,7 @@ class ModelExplainer:
     Choose the method by model:
 
     - ``shap`` works with any model. Use groups for images and sequences.
+    - ``interactions`` also shows which pairs of groups act together, such as an image region and a prior.
     - ``integrated_gradients`` gives values per pixel for differentiable Torch modules.
     - ``gradient_shap`` is similar, with a set of background samples instead of one baseline.
     - ``saliency`` and ``grad_cam`` are fast, but their values do not add up to the prediction.
@@ -132,6 +133,58 @@ class ModelExplainer:
         return self._build_result("shap", call_, shap_values_.values,
                                   base_values=shap_values_.base_values,
                                   standard_errors=shap_values_.standard_errors,
+                                  groups=masking_.groups,
+                                  feature_names=masking_.group_names,
+                                  batch_size=masking_.batch_size,
+                                  settings=settings_)
+
+    def interactions(self, inputs: Inputs,
+                     *,
+                     background: Inputs | float,
+                     groups: Groups = None,
+                     max_evaluations: int = 2000,
+                     batch_size: int = 256,
+                     max_rows: int = 5_000_000,
+                     seed: int = 0) -> ExplainerResult:
+        """Split the SHAP values into the own effect of each group and the interactions of pairs.
+
+        Args:
+            inputs: Batch to explain. A few samples are enough, because the cost is high.
+            background: Samples that represent typical inputs, or a number, as in ``shap``.
+            groups: Group number of each element of a sample, as in ``shap``.
+            max_evaluations: Maximum number of combinations of visible groups for each sample. The values are
+                exact if this allows all ``2**G`` combinations. Otherwise more combinations give smaller errors.
+            batch_size: Maximum number of rows per model call.
+            max_rows: Maximum number of rows with hidden groups in total. A larger job raises an error before it
+                starts.
+            seed: Seed of the random combinations.
+
+        Returns:
+            Values of shape ``[B, G, G]`` that add up to ``predictions - base_values``. The diagonal has the own
+            effects, and each pair has half of its interaction in both of its entries. The sum of a row is
+            the SHAP value of the group, or an estimate of it if the values are estimated. An effect that needs
+            three or more groups is spread over their own effects and pairs. ``pair_importance`` and
+            ``plot_interactions`` summarize the values.
+        """
+        from pyTorchAutoForge.evaluation.explainability import _shapiq_backend
+
+        # Check the model, the background and the groups before the long computation.
+        call_ = self._bind(inputs, batch_size=batch_size)
+        background_ = call_.match(background, name="background")
+        masking_ = GroupMasking(call_, background_, groups, feature_names=self.feature_names,
+                                batch_size=batch_size, max_rows=max_rows)
+
+        with call_.isolated(seed=seed):
+            values_, base_values_, algorithm_ = _shapiq_backend.Compute_interactions(
+                masking_, max_evaluations=max_evaluations, seed=seed)
+
+        # Record only the settings that had an effect.
+        settings_: dict[str, Any] = {"algorithm": algorithm_, "background_samples": len(background_[0])}
+        if algorithm_ == "regression":
+            settings_ |= {"max_evaluations": max_evaluations, "seed": seed}
+
+        return self._build_result("interactions", call_, values_,
+                                  base_values=base_values_,
                                   groups=masking_.groups,
                                   feature_names=masking_.group_names,
                                   batch_size=masking_.batch_size,
@@ -274,6 +327,9 @@ class ModelExplainer:
             averaged over the background samples before they are compared with the prediction.
         """
         from pyTorchAutoForge.evaluation.explainability import _deletion_test
+
+        if result.method == "interactions":
+            raise ValueError("The deletion test needs one value per group. Use the result of shap.")
 
         # Restore the data frame, because the model and the background can need the column names.
         inputs_ = result.inputs if result.columns is None else pd.DataFrame(result.inputs, columns=pd.Index(result.columns))

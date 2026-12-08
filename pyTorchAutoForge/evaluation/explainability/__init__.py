@@ -5,7 +5,7 @@ for statistics and plots. The other modules are internal:
 
 - ``_model_call`` calls every kind of model in the same way.
 - ``_group_masking`` hides parts of the input, for SHAP and for the deletion test.
-- ``_shap_backend`` and ``_captum_backend`` connect the SHAP and Captum libraries.
+- ``_shap_backend``, ``_shapiq_backend`` and ``_captum_backend`` connect the SHAP, shapiq and Captum libraries.
 """
 
 from pyTorchAutoForge.evaluation.explainability.explainer import ModelExplainer

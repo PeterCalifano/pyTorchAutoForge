@@ -62,6 +62,9 @@ explain-shap = [
 explain-captum = [
     "captum>=0.9.0",
 ]
+explain-interactions = [
+    "shapiq>=1.4.1",
+]
 explain = [
     "pyTorchAutoForge[explain-shap,explain-captum]",
 ]

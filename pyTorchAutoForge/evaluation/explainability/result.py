@@ -22,7 +22,7 @@ class ExplainerResult:
         method: Name of the ModelExplainer method that computed the values.
         values: Contributions. SHAP gives one column per group, shape ``[B, G]``. Gradient methods
             give the shape of the inputs, as a tuple if the inputs are a tuple. Grad-CAM gives one map of
-            shape ``[B, 1, H, W]`` for the image.
+            shape ``[B, 1, H, W]`` for the image. Interactions give a matrix per sample, shape ``[B, G, G]``.
         predictions: Explained output of each sample, shape ``[B]``.
         inputs: Explained batch, as a tuple if the inputs are a tuple.
         base_values: Output for the baseline or background, shape ``[B]``. None for methods whose
@@ -73,7 +73,8 @@ class ExplainerResult:
             ValueError: If the result has one value per pixel or time step instead of one per feature.
         """
         if self.feature_names is None or isinstance(self.values, tuple) or self.values.ndim != 2:
-            raise ValueError("The result has no table of values [B, G]. For images use plot_image, or shap with groups.")
+            raise ValueError("The result has no table of values [B, G]. Use plot_image for images, pair_importance for "
+                             "interactions, or shap with groups.")
         return pd.DataFrame(self.values.astype(np.float64), columns=pd.Index(self.feature_names, name="feature"))
 
     def importance(self) -> pd.DataFrame:
@@ -100,6 +101,27 @@ class ExplainerResult:
         })
         return statistics_.sort_values("mean_absolute", ascending=False, kind="stable")
 
+    def pair_importance(self) -> pd.DataFrame:
+        """Summarize the interaction of each pair of features over the batch.
+
+        Returns:
+            One row per pair, with the largest mean absolute interaction first. The columns are the mean absolute
+            value and the mean of the signed value. A positive interaction increases the output.
+
+        Raises:
+            ValueError: If the result does not come from ``ModelExplainer.interactions``.
+        """
+        if self.method != "interactions" or self.feature_names is None:
+            raise ValueError("Only the result of ModelExplainer.interactions has values for pairs.")
+
+        # Take each pair once, and add up its two halves.
+        first_, second_ = np.triu_indices(len(self.feature_names), k=1)
+        pairs_ = 2 * np.asarray(self.values)[:, first_, second_]
+        names_ = np.array(self.feature_names)
+        statistics_ = pd.DataFrame({"mean_absolute": np.abs(pairs_).mean(axis=0), "mean": pairs_.mean(axis=0)},
+                                   index=pd.MultiIndex.from_arrays([names_[first_], names_[second_]], names=["first", "second"]))
+        return statistics_.sort_values("mean_absolute", ascending=False, kind="stable")
+
     def plot_importance(self, *, max_features: int = 20, group_similar: bool = False) -> "Figure":
         """Plot the mean absolute value of each feature as bars. See ``plots.Plot_importance``."""
         from pyTorchAutoForge.evaluation.explainability import plots
@@ -111,6 +133,12 @@ class ExplainerResult:
         from pyTorchAutoForge.evaluation.explainability import plots
 
         return plots.Plot_distribution(self, max_features=max_features)
+
+    def plot_interactions(self, *, max_features: int = 12) -> "Figure":
+        """Plot the mean own effects and interactions as a matrix. See ``plots.Plot_interactions``."""
+        from pyTorchAutoForge.evaluation.explainability import plots
+
+        return plots.Plot_interactions(self, max_features=max_features)
 
     def plot_image(self, sample: int = 0) -> "Figure":
         """Plot the image of one sample next to its values. See ``plots.Plot_image``."""
