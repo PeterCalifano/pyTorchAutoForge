@@ -23,10 +23,11 @@ Prefer this module when:
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
-from pyTorchAutoForge.datasets import DataloaderIndex, LabelsContainer
-from pyTorchAutoForge.datasets.LabelsClasses import PTAF_Datakey
-from pyTorchAutoForge.datasets.vector_error_models.VectorErrorsBaseClasses import (
+from pyTorchAutoForge.datasets import (
+    DataloaderIndex,
     DistributionType,
+    LabelsContainer,
+    PTAF_Datakey,
     UniformParams,
     Vector1dErrorModel,
     Vector1dErrorStackModel,
@@ -72,6 +73,54 @@ Expected output:
 0.0
 ```
 
+## Augmentation manager example
+
+`AugmentationsManager` applies image augmentations first, then adds vector errors. It returns the inputs in the same order. This example adds a bias of one pixel to a bounding box and leaves the images unchanged.
+
+```python
+import torch
+
+from pyTorchAutoForge.datasets import (
+    AugmentationsManager,
+    AugsManagerConfig,
+    DistributionType,
+    PTAF_Datakey,
+    UniformParams,
+    Vector1dAugmentationConfig,
+    Vector1dErrorModel,
+)
+
+bbox_bias_ = Vector1dErrorModel(
+    variable_name="bbox_bias",
+    shape=(1,),
+    error_type=DistributionType.UNIFORM,
+    parameters=UniformParams(low=1.0, high=1.0),
+    target_keys=(PTAF_Datakey.BBOX_XYWH,),
+)
+
+manager_ = AugmentationsManager(
+    AugsManagerConfig(
+        vector_helper_config=Vector1dAugmentationConfig(
+            keys=(PTAF_Datakey.BBOX_XYWH,),
+            error_models=(bbox_bias_,),
+            target_input_index=1,
+        )
+    )
+)
+
+images_ = torch.zeros((2, 1, 8, 8), dtype=torch.float32)
+labels_ = torch.zeros((2, 4), dtype=torch.float32)
+
+_, augmented_labels_ = manager_(images_, labels_)
+print(augmented_labels_.tolist())
+```
+
+Expected output:
+
+```text
+[[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]]
+```
+
 ## Common workflow
 
 1. Build or load image/label datasets, then wrap train and validation loaders in `DataloaderIndex`.
@@ -79,6 +128,7 @@ Expected output:
 3. Configure `AugmentationConfig` with Kornia `DataKey` values before using `ImageAugmentationsHelper`.
 4. Request transform metadata from image augmentations when downstream labels must be updated from the composed geometric transform.
 5. Use `Vector1dErrorStackModel` for synthetic vector perturbations where each slice is owned by a `PTAF_Datakey`.
+6. Use `AugmentationsManager` to apply image and vector augmentations to a batch in one call. List the image helper inputs first, in the order of `input_data_keys`. Other inputs can follow.
 
 ## API links
 
@@ -92,6 +142,7 @@ Expected output:
 - {class}`pyTorchAutoForge.datasets.LabelsClasses.LabelsContainer`
 - {class}`pyTorchAutoForge.datasets.ImagesAugmentation.AugmentationConfig`
 - {class}`pyTorchAutoForge.datasets.ImagesAugmentation.ImageAugmentationsHelper`
+- {class}`pyTorchAutoForge.datasets.AugmentationsManager.AugmentationsManager`
 - {class}`pyTorchAutoForge.datasets.vector_error_models.VectorErrorsBaseClasses.Vector1dErrorStackModel`
 
 ## Notes and limitations
@@ -99,3 +150,5 @@ Expected output:
 - Dataset loaders still depend on project-specific folder layout and label conventions. Validate paths and datakeys before long data scans.
 - Image augmentation examples may require Kornia-compatible image/keypoint shapes. Start with no-op probabilities, then enable one transform at a time.
 - Vector error models assume the last tensor dimension matches the configured keyed layout.
+- `AugmentationsManager` augments in evaluation mode too. Do not call it on validation or test batches that must stay unchanged.
+- `ImageAugmentationsHelper` needs keypoints as its second input. Image-only batches and NumPy labels are not supported yet, and the manager has the same limits.
