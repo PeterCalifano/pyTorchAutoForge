@@ -53,21 +53,12 @@ index for scanning.
 
 - {mod}`pyTorchAutoForge.evaluation`
 - {mod}`pyTorchAutoForge.evaluation.ModelEvaluator`
-- {mod}`pyTorchAutoForge.evaluation.ModelExplainer`
 - {mod}`pyTorchAutoForge.evaluation.ModelProfiler`
 - {mod}`pyTorchAutoForge.evaluation.ResultsPlotter`
 - {mod}`pyTorchAutoForge.evaluation.explainability`
-- {mod}`pyTorchAutoForge.evaluation.explainability.adapters`
-- {mod}`pyTorchAutoForge.evaluation.explainability.adapters.captum_adapter`
-- {mod}`pyTorchAutoForge.evaluation.explainability.adapters.shap_adapter`
-- {mod}`pyTorchAutoForge.evaluation.explainability.configs`
 - {mod}`pyTorchAutoForge.evaluation.explainability.explainer`
-- {mod}`pyTorchAutoForge.evaluation.explainability.method_configs`
-- {mod}`pyTorchAutoForge.evaluation.explainability.predictors`
-- {mod}`pyTorchAutoForge.evaluation.explainability.registry`
-- {mod}`pyTorchAutoForge.evaluation.explainability.results`
-- {mod}`pyTorchAutoForge.evaluation.explainability.schemas`
-- {mod}`pyTorchAutoForge.evaluation.explainability.targets`
+- {mod}`pyTorchAutoForge.evaluation.explainability.groups`
+- {mod}`pyTorchAutoForge.evaluation.explainability.result`
 
 ## Model Building
 
