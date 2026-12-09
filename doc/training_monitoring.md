@@ -160,6 +160,8 @@ Without `database_root_dir`, the database goes under the `SCRATCH` environment v
 the current folder if `SCRATCH` is not set. `DEBUG_MODE=True` uses the experiment `debug_session`.
 `use_mlflow_remote_server=True` sets the URI to `http://127.0.0.1:<local_port>` instead. To browse
 the runs, run `mlflow ui --backend-store-uri <tracking URI>` in a terminal.
+`StartMLflowUI(port=8080)`, imported from `pyTorchAutoForge.api`, returns the child process
+immediately. Set `MLFLOW_BACKEND_STORE_URI` to the store URI before calling it.
 
 During `trainAndValidate`, the trainer starts a new run. If a run was active when the trainer was
 created, the trainer ends that run first. The trainer logs:

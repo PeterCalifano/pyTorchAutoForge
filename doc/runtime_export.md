@@ -46,7 +46,7 @@ with TemporaryDirectory() as tmp_dir_:
     )
     restored_ = LoadModel(
         Make_model(),
-        str(Path(tmp_dir_) / "mlp_statedict.pth"),
+        Path(tmp_dir_) / "mlp_statedict.pth",
         load_strict=True,
     )
 
@@ -82,23 +82,25 @@ True
 
 {func}`~pyTorchAutoForge.api.torch.torchModulesIO.SaveModel` removes any extension from
 `model_filename`, then adds a suffix that depends on `save_mode`. Pass a member of
-{class}`~pyTorchAutoForge.api.torch.torchModulesIO.AutoForgeModuleSaveMode`. A string such as
-`"model_state_dict"` does not match the enum and saves the whole model.
+{class}`~pyTorchAutoForge.api.torch.torchModulesIO.AutoForgeModuleSaveMode` or its string value,
+such as `"model_state_dict"`. An unknown mode raises `ValueError`.
 
 | `save_mode` | File for `model_filename="mlp"` | Content | Load with |
 |---|---|---|---|
 | `MODEL_ARCH_STATE` (default) | `mlp.pth` | Whole module, pickled by `torch.save` | `LoadModel(None, "mlp.pth")` |
 | `MODEL_STATE_DICT` | `mlp_statedict.pth` | `model.state_dict()` | `LoadModel(model, "mlp_statedict.pth")` |
 | `SCRIPTED_TORCHSCRIPT` | `mlp_cpu.pt` | TorchScript from `torch.jit.trace` | `LoadModel(None, "mlp_cpu.pt", load_as_traced=True)` |
-| `TRACED_DINAMO` | `mlp_cpu.pt` | `torch.export` program | `torch.export.load("mlp_cpu.pt")` |
+| `TRACED_DINAMO` | `mlp_cpu.pt` | `torch.export` program | `LoadModel(None, "mlp_cpu.pt", load_as_traced=True)` |
 
-The last two modes need `example_input` and add the name of `target_device` (`cpu`, `cuda0`) to the
-file name. Without `example_input`, `SCRIPTED_TORCHSCRIPT` pickles the whole model to `mlp_cpu.pth`
-and `TRACED_DINAMO` writes no file.
+Both trace modes add the name of `target_device` (`cpu`, `cuda0`) to the file name within the
+requested directory. They raise `ValueError` when `example_input` is missing.
 
-{func}`~pyTorchAutoForge.api.torch.torchModulesIO.LoadModel` takes the file name as a string and
-returns the model on the CPU in eval mode. A name without extension gets `.pth`, or `.pt` with
-`load_as_traced=True`. To load weights, pass a model with the same architecture. With
+{func}`~pyTorchAutoForge.api.torch.torchModulesIO.LoadModel` takes a string or a path-like object and
+returns a module ready for inference. A name without extension gets `.pth`, or `.pt` with
+`load_as_traced=True`. A Dynamo export loads as an inference-only module. Call it directly for
+inference because `.train()` and `.eval()` raise `NotImplementedError`.
+
+To load weights, pass a model with the same architecture. With
 `load_strict=True`, missing or unexpected keys raise an error. With the default
 `load_strict=False`, `LoadModel` prints the keys and asks on the terminal whether to continue, so
 use `load_strict=True` in scripts.
@@ -166,7 +168,7 @@ seconds, of Torch and ONNX Runtime on the CPU. Use a new handler for each export
 {class}`~pyTorchAutoForge.api.runtime.ModelRuntimeApi.ModelRuntimeApi` gives one object for both
 runtimes. `forward(backend="onnx", ...)` passes the keyword arguments to `OnnxRuntimeApi.forward`,
 and `forward(backend="tensorrt", ...)` to `TensorrtRuntimeApi.forward`. Import it from
-`pyTorchAutoForge.api.runtime`.
+`pyTorchAutoForge.api`.
 
 ## TensorRT
 
