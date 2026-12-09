@@ -117,6 +117,9 @@ head receives the input concatenated with the outputs of all previous heads.
 
 Import `EnumMultiHeadOutMode` and `CascadedHeadRegressor` from `pyTorchAutoForge.model_building.ModelAutoBuilder`.
 
+`ModelAssembler(device, *modules)` registers the supplied modules by class and position, for example
+`Linear_0` for the first linear layer.
+
 ## Backbones and input adapters
 
 {py:func}`~pyTorchAutoForge.model_building.backbones.base_backbones.BackboneFactory` builds an `nn.Sequential` of an
@@ -167,16 +170,13 @@ Output:
 (2, 6)
 ```
 
-torchvision also prints a warning, because `EfficientNetBackbone` passes `pretrained` as the `weights` argument.
-The warning does not change the result.
-
 `BackboneConfig` checks that the adapter output matches the feature extractor: the last entry of
 `channel_sizes` must equal `input_channels` (3 for EfficientNet), and `output_size` must equal `input_resolution`.
 
 {py:class}`~pyTorchAutoForge.model_building.backbones.base_backbones.EfficientNetConfig` options:
 
 - `model_name`: only `"b0"` is supported.
-- `pretrained=True` loads the ImageNet weights of torchvision. torchvision downloads them on first use.
+- `pretrained=True` selects the torchvision ImageNet V1 weights. torchvision downloads them on first use.
 - `output_type="last"` returns the final feature map, or the output of a linear layer of size `output_size`.
 - `output_type="spill_features"` and `"spatial_features"` return a list with the output of every stage. The stages
   listed in `feature_tapping_output_resolution_channels` are reduced to a vector or to keypoint coordinates.
@@ -269,7 +269,7 @@ the mutator tries 16, 8, 4 and 2 groups, and raises `ValueError` if none divides
   `regularization_layer_type`.
 - `TemplateConvNet2d` fails in the forward pass if `linear_input_layer_size` differs from the last entry of
   `out_channels_sizes`.
-- `ModelAutoBuilder.build()` does nothing, and `ModelAssembler` raises `TypeError` when you create it.
+- `ModelAutoBuilder.build()` does nothing.
 - `ResNetConfig` exists, but no ResNet builder is registered.
 - `AutoForgeModule` is the base class of the template networks. Its `save()` and `load()` methods are not
   implemented.

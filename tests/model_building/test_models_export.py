@@ -10,7 +10,7 @@ def test_efficientnet_basic_backbone_export(tmp_path: Path):
     cfg = EfficientNetConfig(
         model_name='b0',
         input_resolution=(224, 224),
-        pretrained=True,
+        pretrained=False,
         output_size=10,
         remove_classifier=True,
         device='cpu',
