@@ -200,7 +200,7 @@ def test_tree_values_equal_exact_values_through_predict(kind: str) -> None:
     else:
         if shap.__version__ < "0.54":
             pytest.skip("SHAP 0.49 cannot load models of XGBoost 3.1")
-        xgboost_module_ = pytest.importorskip("pyTorchAutoForge.extra.xgboost_regression_module")
+        xgboost_module_ = pytest.importorskip("pyTorchAutoForge.classical_ml.xgboost_regression")
         model_ = xgboost_module_.XGBoostTabularDataRegressor(
             xgboost_module_.TabularRegressorConfig(n_estimators=20, max_depth=3, objective="reg:squarederror"))
         model_.model.fit(inputs_, outputs_)

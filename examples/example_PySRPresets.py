@@ -5,7 +5,7 @@ from time import perf_counter
 
 import numpy as np
 
-from pyTorchAutoForge.extra.experimental_pysr_module import (
+from pyTorchAutoForge.classical_ml import (
     Make_pysr_config,
     OptimizationHelperPySR,
     PySRFormulaFamily,

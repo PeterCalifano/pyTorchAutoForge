@@ -56,12 +56,17 @@ assert packages <= {"pyTorchAutoForge", "numpy", "yaml"}, packages
 
 def test_packages_are_imported_without_the_heavy_packages() -> None:
     _Run_in_new_process("""
-for name in ("torch", "torchvision", "kornia", "sklearn", "pandas", "matplotlib", "cv2", "scipy", "mlflow", "optuna", "shap", "captum"):
+for name in ("torch", "torchvision", "kornia", "sklearn", "pandas", "matplotlib", "cv2", "scipy", "mlflow", "optuna", "shap", "captum",
+             "xgboost", "pysr", "juliacall"):
     sys.modules[name] = None
 
-from pyTorchAutoForge import datasets, evaluation, model_building, optimization, utils
-for package in (datasets, evaluation, model_building, optimization, utils):
+from pyTorchAutoForge import classical_ml, datasets, evaluation, model_building, optimization, utils
+for package in (classical_ml, datasets, evaluation, model_building, optimization, utils):
     assert set(package.__all__) <= set(dir(package)), package
+
+# The regressor configs and the PySR presets are plain dataclasses, so they need no backend
+classical_ml.TabularRegressorConfig()
+classical_ml.Make_pysr_config(classical_ml.PySRFormulaFamily.POLYNOMIAL, classical_ml.PySRSearchBudget.QUICK)
 
 # Python raises ImportError for a module that is None in sys.modules, as if it were not installed. The error names it.
 try:
@@ -136,9 +141,9 @@ with ThreadPoolExecutor(len(names)) as pool:
 
 def test_every_public_name_gives_an_object_of_the_library() -> None:
     _Run_in_new_process("""
-from pyTorchAutoForge import datasets, evaluation, model_building, optimization, utils
+from pyTorchAutoForge import classical_ml, datasets, evaluation, model_building, optimization, utils
 
-for package in (datasets, evaluation, model_building, optimization, utils):
+for package in (classical_ml, datasets, evaluation, model_building, optimization, utils):
     for name in package.__all__:
         assert getattr(package, name).__module__.startswith("pyTorchAutoForge."), name
 """)

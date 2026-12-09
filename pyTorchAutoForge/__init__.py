@@ -24,6 +24,7 @@ _SUBPACKAGES: tuple[str, ...] = (
     "datasets",
     "setup",
     "monitoring",
+    "classical_ml",
 )
 _PACKAGE_DIR = Path(__file__).resolve().parent
 _WARNED_IMPORTS: set[tuple[str, str]] = set()

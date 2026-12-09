@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from pyTorchAutoForge.extra.xgboost_regression_module import (
+from pyTorchAutoForge.classical_ml import (
     TabularRegressorConfig,
     XGBoostTabularDataRegressor,
 )

@@ -31,6 +31,6 @@
 - [ ] `pyTorchAutoForge/utils/context_management.py`
 - [ ] `pyTorchAutoForge/utils/rename_images.py`
 - [ ] `pyTorchAutoForge/extra/data_analysis_tools_module.py`
-- [ ] `pyTorchAutoForge/extra/experimental_pysr_module.py`
-- [ ] `pyTorchAutoForge/extra/xgboost_regression_module.py`
+- [x] `pyTorchAutoForge/classical_ml/symbolic_regression.py`
+- [x] `pyTorchAutoForge/classical_ml/xgboost_regression.py`
 - [ ] `TRTengineExporter` missing branch tests: `_import_onnx`, `_serialize_onnx_model_to_bytes`, invalid `shape_kind` in `_build_dynamic_shapes_flag`, non-ONNX temp path normalization in `_dispatch_build_from_onnx_model`

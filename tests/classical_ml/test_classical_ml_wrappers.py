@@ -1,4 +1,4 @@
-"""Tests for the XGBoost and PySR wrappers in pyTorchAutoForge.extra."""
+"""Tests for the XGBoost and PySR wrappers in pyTorchAutoForge.classical_ml."""
 
 from __future__ import annotations
 
@@ -34,8 +34,8 @@ def test_extra_modules_import_without_optional_backends() -> None:
                 return import_original_(name, globals, locals, fromlist, level)
 
             builtins.__import__ = import_blocker_
-            import pyTorchAutoForge.extra.xgboost_regression_module as xgb_module
-            import pyTorchAutoForge.extra.experimental_pysr_module as pysr_module
+            import pyTorchAutoForge.classical_ml.xgboost_regression as xgb_module
+            import pyTorchAutoForge.classical_ml.symbolic_regression as pysr_module
             from pyTorchAutoForge.setup import BaseConfigClass
 
             print(xgb_module.TabularRegressorConfig(n_estimators=1).n_estimators)
@@ -63,7 +63,7 @@ def test_goodness_of_fit_meter_computes_expected_metrics() -> None:
     """Compute the metrics of a hand-checked two-sample case."""
     import pandas as pd
 
-    from pyTorchAutoForge.extra.xgboost_regression_module import GoodnessOfFitMeter
+    from pyTorchAutoForge.classical_ml.xgboost_regression import GoodnessOfFitMeter
 
     # Errors are 0 and 1, so MSE = MAE = MedAE = 0.5. SS_res = 1 and SS_tot = 0.5
     # give R² = -1. Relative errors 0 and 0.5 give MAPE = 25 %.
@@ -88,7 +88,7 @@ def test_goodness_of_fit_meter_computes_expected_metrics() -> None:
 
 def test_goodness_of_fit_meter_averages_r2_per_output() -> None:
     """Check per-output R² and MAPE, including zero and tiny references."""
-    from pyTorchAutoForge.extra.xgboost_regression_module import GoodnessOfFitMeter
+    from pyTorchAutoForge.classical_ml.xgboost_regression import GoodnessOfFitMeter
 
     # Predict each column's mean, so R² is 0 for both outputs. The zero reference makes MAPE NaN.
     targets_ = np.array([[0.0, 10.0], [2.0, 12.0]])
@@ -116,7 +116,7 @@ def test_xgboost_regressor_smoke(tmp_path: Path) -> None:
     pytest.importorskip("xgboost")
     from sklearn.exceptions import NotFittedError
 
-    from pyTorchAutoForge.extra.xgboost_regression_module import (
+    from pyTorchAutoForge.classical_ml.xgboost_regression import (
         TabularRegressorConfig,
         XGBoostTabularDataRegressor,
     )
@@ -183,7 +183,7 @@ def test_xgboost_regressor_smoke(tmp_path: Path) -> None:
 def test_xgboost_refit_preserves_previous_model() -> None:
     """Check that a refit leaves the model of the earlier result unchanged."""
     pytest.importorskip("xgboost")
-    from pyTorchAutoForge.extra.xgboost_regression_module import (
+    from pyTorchAutoForge.classical_ml.xgboost_regression import (
         TabularRegressorConfig,
         XGBoostTabularDataRegressor,
     )
@@ -215,7 +215,7 @@ def test_xgboost_refit_preserves_previous_model() -> None:
 def Test_xgboost_json_round_trip(tmp_path: Path) -> None:
     """Predict the same values after loading a native XGBoost model."""
     pytest.importorskip("xgboost")
-    from pyTorchAutoForge.extra.xgboost_regression_module import (
+    from pyTorchAutoForge.classical_ml.xgboost_regression import (
         TabularRegressorConfig,
         XGBoostTabularDataRegressor,
     )
@@ -239,7 +239,7 @@ def Test_xgboost_json_round_trip(tmp_path: Path) -> None:
 def Test_xgboost_early_stopping_uses_validation() -> None:
     """Select round zero when training improves and validation gets worse."""
     pytest.importorskip("xgboost")
-    from pyTorchAutoForge.extra.xgboost_regression_module import (
+    from pyTorchAutoForge.classical_ml.xgboost_regression import (
         TabularRegressorConfig,
         XGBoostTabularDataRegressor,
     )
@@ -273,7 +273,7 @@ def Test_xgboost_logs_to_the_fit_tracking_store(
 ) -> None:
     """Create no run for bad inputs, and log importance to the store used by the fit."""
     pytest.importorskip("xgboost")
-    from pyTorchAutoForge.extra.xgboost_regression_module import (
+    from pyTorchAutoForge.classical_ml.xgboost_regression import (
         TabularRegressorConfig,
         XGBoostTabularDataRegressor,
     )
@@ -325,7 +325,7 @@ def Test_xgboost_logs_to_the_fit_tracking_store(
 def Test_xgboost_multioutput_linear_model_info() -> None:
     """Count the coefficients and biases of both outputs and reject their importance plot."""
     pytest.importorskip("xgboost")
-    from pyTorchAutoForge.extra.xgboost_regression_module import (
+    from pyTorchAutoForge.classical_ml.xgboost_regression import (
         TabularRegressorConfig,
         XGBoostTabularDataRegressor,
     )
@@ -347,7 +347,7 @@ def Test_xgboost_multioutput_linear_model_info() -> None:
 
 def test_pysr_config_builds_reusable_kwargs() -> None:
     """Convert a config to PySRRegressor kwargs without wrapper-only fields or empty dicts."""
-    from pyTorchAutoForge.extra.experimental_pysr_module import (
+    from pyTorchAutoForge.classical_ml.symbolic_regression import (
         PySymbolicRegrConfig,
         PySymbolicRegrPolyOnlyConfig,
         PySymbolicRegrRationalConfig,
@@ -430,24 +430,24 @@ def Test_pysr_fit_passes_units_at_fit_time(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     """Pass the units to fit, not to the constructor, and reject a wrong unit count."""
-    from pyTorchAutoForge.extra import experimental_pysr_module
+    from pyTorchAutoForge.classical_ml import symbolic_regression
 
     # Replace PySR with the stub.
     monkeypatch.setattr(
-        experimental_pysr_module, "_import_pysr_regressor", lambda: _StubPySRRegressor,
+        symbolic_regression, "_import_pysr_regressor", lambda: _StubPySRRegressor,
     )
 
     # Reject a single feature unit for two columns before fitting.
     features_ = np.array([[10.0, 2.0], [24.0, 3.0]])
     targets_ = np.array([5.0, 8.0])
-    config_ = experimental_pysr_module.PySymbolicRegrConfig(
+    config_ = symbolic_regression.PySymbolicRegrConfig(
         output_directory=str(tmp_path),
         input_units=["m"],
         output_units="m/s",
         dimensional_constraint_penalty=200.0,
         dimensionless_constants_only=True,
     )
-    helper_ = experimental_pysr_module.OptimizationHelperPySR(config_)
+    helper_ = symbolic_regression.OptimizationHelperPySR(config_)
     model_ = helper_.model
     assert isinstance(model_, _StubPySRRegressor)
     with pytest.raises(ValueError, match="input_units.*Expected 2, got 1"):
@@ -469,17 +469,17 @@ def Test_pysr_resume_preserves_checkpoint_units(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     """Keep the checkpoint units that the config omits and replace those it gives."""
-    from pyTorchAutoForge.extra import experimental_pysr_module
+    from pyTorchAutoForge.classical_ml import symbolic_regression
 
     # Load the stub checkpoint, which stores units m, s and m/s.
     monkeypatch.setattr(
-        experimental_pysr_module, "_import_pysr_regressor", lambda: _StubPySRRegressor,
+        symbolic_regression, "_import_pysr_regressor", lambda: _StubPySRRegressor,
     )
     features_ = np.array([[10.0, 2.0], [24.0, 3.0]])
     targets_ = np.array([5.0, 8.0])
     checkpoint_ = tmp_path / "checkpoint"
-    config_ = experimental_pysr_module.PySymbolicRegrConfig(checkpoint_path=checkpoint_)
-    helper_ = experimental_pysr_module.OptimizationHelperPySR(config_)
+    config_ = symbolic_regression.PySymbolicRegrConfig(checkpoint_path=checkpoint_)
+    helper_ = symbolic_regression.OptimizationHelperPySR(config_)
 
     # Resume with no configured units so fit must get them from the loaded model.
     result_ = helper_.optimize(features_, targets_)
@@ -498,8 +498,8 @@ def Test_pysr_preset_switch_clears_previous_settings(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     """Clear stale operator settings and use the new units and batching on refit."""
-    from pyTorchAutoForge.extra import experimental_pysr_module
-    from pyTorchAutoForge.extra.experimental_pysr_module import (
+    from pyTorchAutoForge.classical_ml import symbolic_regression
+    from pyTorchAutoForge.classical_ml.symbolic_regression import (
         Make_pysr_config,
         OptimizationHelperPySR,
         PySRFormulaFamily,
@@ -508,7 +508,7 @@ def Test_pysr_preset_switch_clears_previous_settings(
 
     # Replace PySR with the stub.
     monkeypatch.setattr(
-        experimental_pysr_module, "_import_pysr_regressor", lambda: _StubPySRRegressor,
+        symbolic_regression, "_import_pysr_regressor", lambda: _StubPySRRegressor,
     )
 
     # Fit with explicit batching, a feature limit, and the general constraints.
@@ -550,7 +550,7 @@ def test_pysr_test_prediction_evaluates_torch_without_julia(
     pytest.importorskip("torch")
     import torch
 
-    from pyTorchAutoForge.extra import experimental_pysr_module
+    from pyTorchAutoForge.classical_ml import symbolic_regression
 
     def reject_pysr_import() -> None:
         """Fail if Torch prediction tries to load PySR."""
@@ -565,7 +565,7 @@ def test_pysr_test_prediction_evaluates_torch_without_julia(
 
     # Set y = 2*x0 - x1 + 1 and check the mode inside the forward pass.
     # The references 1, 2 and 10 are this formula at the three inputs.
-    monkeypatch.setattr(experimental_pysr_module, "_import_pysr_regressor", reject_pysr_import)
+    monkeypatch.setattr(symbolic_regression, "_import_pysr_regressor", reject_pysr_import)
     model_ = torch.nn.Linear(2, 1)
     with torch.no_grad():
         model_.weight.copy_(torch.tensor([[2.0, -1.0]]))
@@ -578,7 +578,7 @@ def test_pysr_test_prediction_evaluates_torch_without_julia(
 
     # Compare exact references in both supported single-output shapes.
     for targets_ in (reference_, reference_[:, None]):
-        error_ = experimental_pysr_module.TestPrediction(model_, inputs_, targets_)
+        error_ = symbolic_regression.TestPrediction(model_, inputs_, targets_)
         assert error_.shape == (3,)
         np.testing.assert_array_equal(error_, np.zeros(3))
         assert model_.training
@@ -586,13 +586,13 @@ def test_pysr_test_prediction_evaluates_torch_without_julia(
     # Reject 2 references for 3 samples. Without the check, the (3, 1) output would
     # broadcast against them to shape (3, 2).
     with pytest.raises(ValueError, match="shape"):
-        experimental_pysr_module.TestPrediction(model_, inputs_, reference_[:2])
+        symbolic_regression.TestPrediction(model_, inputs_, reference_[:2])
     assert model_.training
 
     # Check that unsigned operands are not subtracted as uint8, where 0 - 3 gives 253.
     integer_inputs_ = torch.zeros((1, 1), dtype=torch.uint8)
     integer_targets_ = np.array([3], dtype=np.uint8)
-    error_ = experimental_pysr_module.TestPrediction(
+    error_ = symbolic_regression.TestPrediction(
         torch.nn.Identity(), integer_inputs_, integer_targets_,
     )
     np.testing.assert_array_equal(error_, np.array([3.0]))
