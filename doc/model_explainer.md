@@ -1,5 +1,7 @@
 # Model explainability
 
+`ModelExplainer` measures how much each input, or group of inputs, contributes to one output of a
+model. It uses SHAP for any model and Captum for the gradient methods of Torch models.
 Import `ModelExplainer` from `pyTorchAutoForge.evaluation`. Install both backends with
 `pip install "pyTorchAutoForge[explain]"`, or use the `explain-shap` and `explain-captum` extras individually.
 The `explain-interactions` extra adds shapiq for `interactions`.
@@ -227,3 +229,11 @@ to 12 groups. With more groups they are estimates:
 
 Run `python examples/example_ModelExplainer.py ./explainer-plots` for a trained CNN with SHAP,
 Integrated Gradients, deletion scores, and saved figures.
+
+## API reference
+
+- {class}`~pyTorchAutoForge.evaluation.explainability.explainer.ModelExplainer`
+- {class}`~pyTorchAutoForge.evaluation.explainability.result.ExplainerResult` and
+  {class}`~pyTorchAutoForge.evaluation.explainability.result.DeletionTestResult`
+- {func}`~pyTorchAutoForge.evaluation.explainability.groups.Patch_groups` and
+  {func}`~pyTorchAutoForge.evaluation.explainability.groups.Time_groups`
