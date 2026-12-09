@@ -91,5 +91,8 @@ Most subpackages pass this map to `Install_lazy_exports`; `api` and `monitoring`
 to these branches that change the package, the tests or the examples. It fails if flake8 finds syntax errors or
 undefined names, then runs `python -m pytest` without flags. The slow, GPU and visual tests do not run in CI.
 
-`.github/workflows/docs_pages.yml` builds this documentation for pull requests to `main`. After pushes to `main` and
-to `v*` tags, it publishes the documentation on GitHub Pages.
+`.github/workflows/docs_pages.yml` builds this documentation for pull requests to `main` and `develop`, and fails on
+any Sphinx warning. After pushes to these branches and to `v*` tags, it publishes the site on GitHub Pages. The site
+has `stable/` from `main`, `dev/` from `develop`, and one folder per tagged release whose docs have the version
+switcher. `doc/build_versioned_docs.sh <folder>` builds the same site locally. It reads the `origin/main` and
+`origin/develop` branches; set `PTAF_DOC_STABLE_REF` and `PTAF_DOC_DEV_REF` to build other refs.

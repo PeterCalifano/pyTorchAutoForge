@@ -6,7 +6,7 @@ This page lists what the development setup already provides and the work that is
 ## In place
 
 - Sphinx documentation with the PyData theme and generated API pages, published on GitHub Pages. The site has one
-  build of the current code (`stable`) and one per `v*` tag, with a version switcher.
+  build of `main` (`stable`), one of `develop` (`dev`) and one per tagged release, with a version switcher.
 - Test markers `slow`, `gpu`, `visual`, `integration` and `export`. The first three run only with their opt-in
   flags (see [Testing](testing.md)).
 - Coverage settings in `pyproject.toml`, and `pytest-cov` in the `test` extra.
