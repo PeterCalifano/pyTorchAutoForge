@@ -1,44 +1,95 @@
 # Testing
 
-This page is for contributors and maintainers. It documents PTAF test commands,
-marker policy, and coverage checks; user-facing module workflows live in the
-User Guide.
+This page is for contributors. It shows how to run the tests, which tests are skipped by default, and how to measure
+coverage.
 
-## Default Test Run
+## Run the tests
 
-```bash
-./run_tests.sh -- -q
-```
-
-`run_tests.sh` defaults to `autoforge`. Override when needed:
+Install PTAF in editable mode with the `test` extra (see [Getting started](getting_started.md)), then run pytest
+from the root of the repository:
 
 ```bash
-./run_tests.sh -e other_env -- -q
+python -m pytest -q
 ```
 
-## Marker Policy
+pytest reads its settings from `pyproject.toml`. It collects the tests under `tests/`, skips folders whose name
+contains `deprecated`, and stops after 10 failures.
 
-Default collection skips tests marked `slow`, `gpu`, or `visual`.
-
-Use explicit flags when needed:
+Run one file or one test:
 
 ```bash
-./run_tests.sh -- --run-slow -q
-./run_tests.sh -- --run-gpu -q
-./run_tests.sh -- --run-visual -q
+python -m pytest tests/model_building/test_poolingBlocks.py -q
+python -m pytest "tests/model_building/test_poolingBlocks.py::test_custom_adaptive_max_on_non_divisible_window"
 ```
 
-Markers:
+`run_tests.sh` runs pytest with the Python of a conda environment, without activating it. Pass pytest arguments
+after `--`:
 
-- `unit`: fast local unit test.
-- `integration`: spans multiple subsystems or external-style behavior.
-- `slow`: intentionally excluded from default runs.
-- `gpu`: requires usable CUDA kernels, not just CUDA discovery.
-- `visual`: plotting or visual-inspection-oriented test.
-- `export`: model export or serialization path.
+```bash
+./run_tests.sh -e my_env -c ~/miniconda3 -- -q
+```
+
+- `-e` sets the environment. The default is `$CONDA_ENV`, or `autoforge` if that is not set.
+- `-c` sets the conda installation folder. The default is `$CONDA_HOME`, or a fixed path in the script. Set `-c` or
+  `CONDA_HOME` on your machine.
+
+## Tests skipped by default
+
+`tests/conftest.py` skips three groups of tests unless you pass the matching flag:
+
+| Marker | Flag | Tests |
+| --- | --- | --- |
+| `slow` | `--run-slow` | long tests |
+| `gpu` | `--run-gpu` | tests that need a CUDA device |
+| `visual` | `--run-visual` | tests that make plots for visual checks |
+
+The flags can be combined:
+
+```bash
+python -m pytest --run-slow --run-gpu --run-visual -q
+```
+
+Some GPU tests also skip when CUDA cannot run a kernel, even if PyTorch finds a device. `tests/helpers.py` makes
+this check.
+
+The markers `integration` (tests that span several subpackages) and `export` (model export) only label tests. Select
+them with `-m`, for example `python -m pytest -m export`. The marker `unit` is defined, but no test uses it yet.
+
+## Tests that need data or network access
+
+- `tests/datasets/test_DatasetClasses.py` reads local datasets from the folder in the environment variable
+  `DATASETS`. Its tests skip if `DATASETS` is not set. `tests/datasets/test_auxiliary_functions.py`, marked slow and
+  visual, fails without it.
+- `tests/model_building/test_backbones.py` and `tests/model_building/test_models_export.py` build EfficientNet-B0
+  with pretrained weights. torchvision downloads the weights on the first run.
+
+## Plots
+
+`tests/conftest.py` selects the matplotlib backend `Agg` and disables `plt.show()`, so the tests open no windows.
+Set `PTAF_ENABLE_TEST_PLOTS=1` to show the plots.
 
 ## Coverage
 
+The `test` extra installs `pytest-cov`:
+
 ```bash
-./run_tests.sh -- --cov=pyTorchAutoForge --cov-report=term-missing:skip-covered
+python -m pytest --cov=pyTorchAutoForge --cov-report=term-missing:skip-covered
 ```
+
+`pyproject.toml` enables branch coverage. `--cov-report=html` writes an HTML report to `coverage_html_report/`.
+
+## Public names and imports
+
+`tests/test_light_imports.py` checks that the subpackages import without heavy packages such as PyTorch, and that
+label files can be read with only NumPy and PyYAML. When you add a public name to a subpackage, add it to the
+`__all__` list of its `__init__.py`, and to the map in the same file that names the module of each public name.
+Most subpackages pass this map to `Install_lazy_exports`; `api` and `monitoring` keep their own map.
+
+## Continuous integration
+
+`.github/workflows/build_test_wheel.yml` runs for pull requests to `main`, `develop` and `dev_main`, and for pushes
+to these branches that change the package, the tests or the examples. It fails if flake8 finds syntax errors or
+undefined names, then runs `python -m pytest` without flags. The slow, GPU and visual tests do not run in CI.
+
+`.github/workflows/docs_pages.yml` builds this documentation for pull requests to `main`. After pushes to `main` and
+to `v*` tags, it publishes the documentation on GitHub Pages.
