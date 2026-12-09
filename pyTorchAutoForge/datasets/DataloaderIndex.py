@@ -7,20 +7,13 @@ from math import floor
 # %%  Data loader indexer class - PeterC - 23-07-2024
 # TODO add support for RepeatedKfolder sampler from sklearn
 class DataloaderIndex:
-    """
-    DataloaderIndex class to index dataloaders for training and validation datasets. 
-    This class performs splitting of the training dataset if a separate validation loader is not provided.
+    """Hold the training and validation dataloaders of a run.
+
+    Without a validation loader, the training dataset is split into a training and a validation part.
+
     Attributes:
         TrainingDataLoader (DataLoader): DataLoader for the training dataset.
         ValidationDataLoader (DataLoader): DataLoader for the validation dataset.
-    Methods:
-        __init__(trainLoader: DataLoader, validLoader: Optional[DataLoader] = None) -> None:
-            Initializes the DataloaderIndex with the provided training and optional validation dataloaders.
-            If no validation dataloader is provided, splits the training dataset into training and validation datasets.
-        getTrainLoader() -> DataLoader:
-            Returns the DataLoader for the training dataset.
-        getValidationLoader() -> DataLoader:
-            Returns the DataLoader for the validation dataset.
     """
 
     # TODO modify to accept datasets directly and a combination. If dataset is input, use default specifications for dataloader
