@@ -30,8 +30,8 @@ after `--`:
 ```
 
 - `-e` sets the environment. The default is `$CONDA_ENV`, or `autoforge` if that is not set.
-- `-c` sets the conda installation folder. The default is `$CONDA_HOME`, or a fixed path in the script. Set `-c` or
-  `CONDA_HOME` on your machine.
+- `-c` sets the conda installation folder. Without it, the script uses `$CONDA_HOME` if set.
+  Otherwise it runs `info --base` through `$CONDA_EXE` or the `conda` command on `PATH`.
 
 ## Tests skipped by default
 

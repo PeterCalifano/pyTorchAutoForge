@@ -19,7 +19,7 @@ doc/makedoc.sh -a
 Local strict build:
 
 ```bash
-doc/makedoc.sh
+doc/makedoc.sh -s
 ```
 
 ## Some brief usage guides (WIP)
