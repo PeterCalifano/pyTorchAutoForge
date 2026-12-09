@@ -181,3 +181,6 @@ doc/_static/*
 
 # Telegram bot token. Keep tokens outside the repository.
 pyTorchAutoForge/api/telegram/bot_token_private.json
+
+# PySR writes its checkpoints and hall of fame to ./outputs by default
+outputs/
