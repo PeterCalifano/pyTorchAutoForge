@@ -5,4 +5,5 @@ doctrees/
 html/
 local_guides/
 _static/*
+!_static/custom.css
 _auto_api_templates/*
