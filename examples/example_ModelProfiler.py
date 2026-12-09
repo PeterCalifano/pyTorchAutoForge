@@ -26,7 +26,8 @@ def main():
     disable_bn = True
 
     # Load model
-    model = LoadShallowResNetSkipToOut(input_layer_size=14, fc_layer_sizes=fc_layer_sizes, output_layer_size=2, skip_indices=[1, 2], checkpoint_path=nn_model_state, disable_bn=disable_bn).to('cpu')
+    # The loader of this checkpoint no longer exists, so load the whole saved model instead
+    model = torch.load(nn_model_state, weights_only=False).to('cpu')
 
     ############ DEVTMP ############
     # Attempt to load model from dict --> need to save the model directly calling model.save()

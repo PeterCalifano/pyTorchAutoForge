@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 from enum import Enum
 
+from pyTorchAutoForge.datasets.ImagesAugmentation import build_kornia_augs
 from pyTorchAutoForge.datasets.AugmentationsBaseClasses import (
     EnumComputeBackend,
     BaseAddErrorModel,

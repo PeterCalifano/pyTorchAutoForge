@@ -50,7 +50,7 @@ def Align_batch_dim(images: torch.Tensor,
         return labels
 
     # Build a permutation that brings ax → 0, and shifts others right
-    perm = [axes_id] + [i for i in range(len(lab_shape)) if i != ax]
+    perm = [axes_id] + [i for i in range(len(lab_shape)) if i != axes_id]
     print(f"\033[93mInfo: permuting labels dims {lab_shape} → "
             f"{[lab_shape[i] for i in perm]} (perm={perm})\033[0m")
     return labels.permute(*perm)
@@ -113,28 +113,3 @@ def ComputeRangeFromApparentRadius(apparentRadiusInPix: float | torch.Tensor, fo
             torch.tan(apparent_angular_size) + focal_length/apparentRadiusInPix)
 
     return range_from_pix
-
-def test_SplitIdsArray_RandPerm():
-    # Example usage
-    N = 100
-    array_of_ids = torch.arange(0, N + 1, dtype=torch.int32)
-    training_perc = 0.2  # 20%
-    validation_perc = 0.3  # 30%
-    rng_seed = 42
-
-    # Example additional arrays
-    additional_array1 = torch.rand((5, len(array_of_ids)))
-    additional_array2 = torch.rand((3, len(array_of_ids)))
-
-    training_set_ids, validation_set_ids, testing_set_ids, varargout = SplitIdsArray_RandPerm(
-        array_of_ids, training_perc, validation_perc, rng_seed, additional_array1, additional_array2
-    )
-
-    print('Training Set IDs:', training_set_ids)
-    print('Validation Set IDs:', validation_set_ids)
-    print('Testing Set IDs:', testing_set_ids)
-    print('Varargout:', varargout)
-
-if __name__ == '__main__':
-    test_SplitIdsArray_RandPerm()
-
