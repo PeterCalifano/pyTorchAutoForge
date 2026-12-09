@@ -22,8 +22,8 @@ class Interactions:
             half of the interaction of a pair in each of its two entries. The sum of a row is the SHAP value of
             the group, or an estimate of it.
         base_values: Mean output over the background, shape ``[B]``.
-        standard_errors: Standard error of each value due to the random combinations, shape ``[B, G, G]``. None for
-            exact values.
+        standard_errors: Standard error of each value due to the random combinations, shape ``[B, G, G]``. It is the
+            spread of two estimates, so it does not show an effect that both of them miss. None for exact values.
         algorithm: ``"exact"`` or ``"regression"``.
     """
 

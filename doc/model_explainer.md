@@ -177,13 +177,17 @@ groups. For `x * y * z` with all inputs at 1 and a background of 0, each pair ha
 input has the own effect -1/6, although changing one input alone has no effect.
 
 The values are exact if `max_evaluations` allows all `2**G` combinations of `G` groups, which the default does for up
-to 10 groups. With more groups they are estimates:
+to 12 groups. With more groups they are estimates:
 
-- `standard_errors` has the error of each value, from two independent estimates. It is rough for a single pair, and
-  more reliable for all pairs together.
-- A warning appears if the error is more than 30% of the interactions. The order of the pairs can then be wrong.
+- `standard_errors` is the spread of two independent estimates. It is rough for a single pair, and more reliable for
+  all pairs together.
+- A warning appears if this error is more than 30% of the interactions of a sample. The order of the pairs can then
+  be wrong.
+- Both estimates can miss an effect that needs a rare combination, such as an output that changes only when eight given
+  inputs are all visible. There is no warning then. Before you rely on the order of the pairs, repeat the call with a
+  much larger `max_evaluations`.
 - Fewer and larger groups help most. With 49 image patches, a good estimate can need 100,000 evaluations per sample.
-- From 32 groups on, the default is too small and raises an error.
+- From 45 groups on, the default is too small and raises an error.
 - The fit needs CPU memory that `batch_size` does not limit. It grows with `max_evaluations` and the number of pairs.
 
 ## Read warnings
@@ -194,15 +198,21 @@ to 10 groups. With more groups they are estimates:
   attributions. For a non-flat output, the gradient warning means the residual exceeds 5% of the
   change. Try more `steps` for Integrated Gradients or more `samples` for GradientSHAP. Use SHAP
   if a larger budget still leaves a large residual. Saliency and Grad-CAM have no residual.
+  In single precision, the check ignores residuals below about 1e-6 times the sum of the absolute values.
 
 ## Unsupported cases
 
 - **Stateful or random forward passes.** The same input must give repeatable outputs. Reset
   membrane voltage and other carried state at the start of each spiking network `forward` call.
-  Use SHAP with `Time_groups` to explain spikes whose surrogate gradients give large residuals.
-- **XGBoost models SHAP misreads.** Use `ModelExplainer(model.predict)` to run SHAP through
-  predictions. Use this for custom missing-value sentinels, unsupported objectives such as gamma,
-  or a SHAP error saying the values do not add up.
+- **Gradient methods on spiking networks.** A hard threshold has no gradient, and a surrogate
+  gradient is the gradient of a smooth function used in place of the threshold. So the values of
+  Integrated Gradients and GradientSHAP do not add up to the change in the output, even with more
+  steps. Use SHAP with `Time_groups`, which needs no gradients. Some surrogate widths give a rough
+  ranking of the inputs. Check it with `deletion_test`.
+- **Tree models SHAP misreads.** Use `ModelExplainer(model.predict)` to run SHAP through
+  predictions. Use this for scikit-learn models with categorical columns, XGBoost models with
+  custom missing-value sentinels or unsupported objectives such as gamma, or a SHAP error saying
+  the values do not add up.
 - **Missing gradients.** Gradient methods need a differentiable Torch model with floating-point
   inputs that all affect the selected output. Use SHAP for discrete inputs or disconnected branches.
   Call gradient methods outside `torch.inference_mode()`.

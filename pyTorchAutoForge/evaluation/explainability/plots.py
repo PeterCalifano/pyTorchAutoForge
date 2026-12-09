@@ -65,28 +65,34 @@ def Plot_interactions(result: "ExplainerResult", *, max_features: int = 12) -> F
 
     Args:
         result: Result of ``ModelExplainer.interactions``.
-        max_features: Number of features to plot: the strongest pair, then those with the largest own effects and
-            interactions.
+        max_features: Number of features to plot, at least two: the strongest pair, then those with the largest own
+            effects and interactions.
 
     Returns:
         Figure with the own effects on the diagonal and the full interaction of each pair below it.
 
     Raises:
-        ValueError: If the result has no interactions.
+        ValueError: If the result has no interactions, or ``max_features`` is less than two.
     """
     if result.method != "interactions" or result.feature_names is None:
         raise ValueError("Only the result of ModelExplainer.interactions has values for pairs.")
+    if max_features < 2:
+        raise ValueError(f"A pair needs max_features of at least 2, got {max_features}.")
 
     # Show the full interaction of a pair, which the matrix splits into two halves.
     matrix_ = np.abs(np.asarray(result.values)).mean(axis=0)
     matrix_ = 2 * matrix_ - np.diag(np.diag(matrix_))
 
-    # Start with the strongest pair. Then go through the entries from the largest one and keep both features of each.
-    # Plot the kept features in their original order.
+    # Go through the entries from the largest one and keep both features of each.
     entries_ = np.column_stack(np.tril_indices(len(matrix_)))
     ranked_ = entries_[np.argsort(-matrix_[entries_[:, 0], entries_[:, 1]], kind="stable")]
-    strongest_ = ranked_[ranked_[:, 0] != ranked_[:, 1]][0]
-    shown_ = sorted(list(dict.fromkeys([*strongest_.tolist(), *ranked_.flatten().tolist()]))[:max_features])
+
+    # Put the strongest pair first, unless it is below 1% of the largest value, which the plot does not print. Plot the
+    # kept features in their original order.
+    strongest_ = ranked_[ranked_[:, 0] != ranked_[:, 1]][:1]
+    if matrix_[strongest_[0, 0], strongest_[0, 1]] > 0.01 * matrix_.max():
+        ranked_ = np.concatenate([strongest_, ranked_])
+    shown_ = sorted(list(dict.fromkeys(ranked_.flatten().tolist()))[:max_features])
     names_ = pd.Index(result.feature_names)
     table_ = pd.DataFrame(matrix_, index=names_, columns=names_).iloc[shown_, shown_]
 

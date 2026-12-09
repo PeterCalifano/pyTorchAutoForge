@@ -110,7 +110,8 @@ def Compute_tree_shap(call: ModelCall, background: tuple[torch.Tensor, ...]) -> 
         Exact values, or None if the model is not a tree regressor with one output.
 
     Raises:
-        ValueError: If an XGBoost model has a ``missing`` value other than NaN.
+        ValueError: If an XGBoost model has a ``missing`` value other than NaN, or a scikit-learn model has categorical
+            columns.
     """
     regressor_ = _Find_tree_regressor(call.model)
     if regressor_ is None:
@@ -120,6 +121,11 @@ def Compute_tree_shap(call: ModelCall, background: tuple[torch.Tensor, ...]) -> 
     # check would not find the error.
     if not np.isnan(getattr(regressor_, "missing", np.nan)):
         raise ValueError(f"SHAP gives wrong values for XGBoost models with missing={regressor_.missing}. "
+                         "Pass model.predict to ModelExplainer instead of the model.")
+
+    # SHAP treats the categories of scikit-learn models as ordered numbers. The attribute is None without categorical columns.
+    if getattr(regressor_, "is_categorical_", None) is not None:
+        raise ValueError("SHAP gives wrong values for scikit-learn models with categorical columns. "
                          "Pass model.predict to ModelExplainer instead of the model.")
 
     shap_ = _Import_shap()

@@ -1,6 +1,7 @@
 """Check gradient explanations against models with known answers."""
 
 import random
+import warnings
 from functools import partial
 
 import numpy as np
@@ -58,6 +59,23 @@ class _PackedScore(nn.Module):
         pixel_, entry_ = image_[:, 0, 1, 0], prior_[:, 1]
         decoy_ = image_[:, 0, 0, 1] + prior_[:, 2]
         return decoy_, pixel_ + entry_ + (pixel_ - entry_) * (pixel_ - 3) / 4
+
+
+def test_missed_effect_gives_a_warning_next_to_large_effects_that_cancel() -> None:
+    class Threshold(nn.Module):
+        def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+            return 10_000 * (inputs[:, 0] - inputs[:, 1]) + torch.relu(inputs[:, 2] - 0.9)
+
+    # The last input has an effect only above 0.9. Two steps miss this part of the path, and with it the whole change of 0.1.
+    inputs_ = torch.ones(1, 3, dtype=torch.float64)
+    with pytest.warns(UserWarning, match="miss more than"):
+        ModelExplainer(Threshold()).integrated_gradients(inputs_, baseline=0.0, steps=2)
+
+    # Many steps find it, without a warning.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result_ = ModelExplainer(Threshold()).integrated_gradients(inputs_, baseline=0.0, steps=256)
+    np.testing.assert_allclose(result_.values, [[10_000.0, -10_000.0, 0.1]], atol=0.005)
 
 
 def test_gradient_shap_keeps_packed_backgrounds_paired() -> None:

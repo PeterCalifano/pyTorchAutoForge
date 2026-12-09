@@ -18,6 +18,10 @@ _MAX_RESIDUAL_FRACTION = 0.05
 # Warn if the standard error of the interactions is larger than this fraction of the interactions.
 _MAX_INTERACTION_ERROR = 0.3
 
+# Rounding error of estimated interactions, as a fraction of the sum of the absolute values. The fit of shapiq has
+# large weights, so this is more than the rounding error of the model. Tests measured up to 4e-7 with 49 groups on the CPU.
+_INTERACTION_ROUNDING = 1e-6
+
 
 class ModelExplainer:
     """Explain one output of a model with SHAP or with gradients.
@@ -43,8 +47,10 @@ class ModelExplainer:
     - ``gradient_shap`` is similar, with a set of background samples instead of one baseline.
     - ``saliency`` and ``grad_cam`` are fast, but their values do not add up to the prediction.
 
-    Gradient methods are not reliable for spiking networks, because surrogate gradients are not the
-    gradients of the output. Use ``shap`` with ``Time_groups`` instead.
+    Gradient methods do not work for spiking networks. A hard threshold has no gradient, and a surrogate gradient is
+    the gradient of a smooth function used in place of the threshold. So the values of Integrated Gradients and
+    GradientSHAP do not add up to the change in the output, even with more steps. Use ``shap`` with ``Time_groups``,
+    which needs no gradients.
 
     Example:
         >>> model = lambda table: table[:, 0] * table[:, 1]
@@ -93,9 +99,9 @@ class ModelExplainer:
         without groups use the tree explainer of SHAP. Other models use exact values if that is not more
         expensive than the permutations.
 
-        The tree explainer does not support XGBoost models with a ``missing`` value other than NaN, or with a
-        gamma, Poisson or Tweedie objective. SHAP 0.49 cannot load models of XGBoost 3.1. Pass
-        ``model.predict`` to ModelExplainer for these models.
+        The tree explainer does not support scikit-learn models with categorical columns, and XGBoost models with
+        a ``missing`` value other than NaN, or with a gamma, Poisson or Tweedie objective. SHAP 0.49 cannot load
+        models of XGBoost 3.1. Pass ``model.predict`` to ModelExplainer for these models.
 
         Args:
             inputs: Batch to explain.
@@ -145,7 +151,7 @@ class ModelExplainer:
                      *,
                      background: Inputs | float,
                      groups: Groups = None,
-                     max_evaluations: int = 2000,
+                     max_evaluations: int = 4096,
                      batch_size: int = 256,
                      max_rows: int = 5_000_000,
                      seed: int = 0) -> ExplainerResult:
@@ -156,8 +162,10 @@ class ModelExplainer:
             background: Samples that represent typical inputs, or a number, as in ``shap``.
             groups: Group number of each element of a sample, as in ``shap``.
             max_evaluations: Maximum number of combinations of visible groups for each sample. The values are
-                exact if this allows all ``2**G`` combinations. Otherwise they are estimated, and more combinations
-                give smaller errors. A warning tells if the errors are large.
+                exact if this allows all ``2**G`` combinations, by default for up to 12 groups. Otherwise they are
+                estimated, and more combinations give smaller errors. A warning appears if two independent
+                estimates differ by more than 30% of the interactions. Both can miss an effect that needs a rare
+                combination of many groups.
             batch_size: Maximum number of rows per model call.
             max_rows: Maximum number of rows with hidden groups in total. A larger job raises an error before it
                 starts.
@@ -404,12 +412,21 @@ class ModelExplainer:
             columns=None if call.columns is None else tuple(call.columns.tolist()),
             settings=settings or {},
         )
-        _Check_result(result_)
+
+        # Networks and the tree explainer of SHAP compute in single precision. Functions of NumPy arrays often use double.
+        dtypes_ = {tensor_.dtype for tensor_ in (*call.inputs, predictions_) if tensor_.is_floating_point()}
+        is_double_ = dtypes_ == {torch.float64} and result_.settings.get("algorithm") != "tree"
+        _Check_result(result_, precision=float(np.finfo(np.float64 if is_double_ else np.float32).eps))
         return result_
 
 
-def _Check_result(result: ExplainerResult) -> None:
-    """Reject results that are not finite and warn about results that explain little."""
+def _Check_result(result: ExplainerResult, *, precision: float) -> None:
+    """Reject results that are not finite and warn about results that explain little.
+
+    Args:
+        result: Result to check.
+        precision: Relative rounding error of the model, such as 1.2e-7 for single precision.
+    """
     # A single NaN or infinity would make every statistic and plot useless.
     values_ = result.values if isinstance(result.values, tuple) else (result.values,)
     others_ = tuple(array_ for array_ in (result.base_values, result.standard_errors) if array_ is not None)
@@ -427,14 +444,17 @@ def _Check_result(result: ExplainerResult) -> None:
 
     # Large values that cancel each other also give the same output, but they do describe the model.
     size_ = sum(np.abs(array_).reshape(len(array_), -1).sum(axis=1, dtype=np.float64) for array_ in values_)
-    is_empty_ = is_flat_ & (size_ <= 1e-3 * scale_)
+    is_empty_ = is_flat_ & (size_ <= 1e-5 * scale_)
     if is_empty_.any():
         warnings.warn(f"The output of {is_empty_.sum()} of {len(is_empty_)} samples is the same as for the baseline or "
                       "background. Their values say little about the model.", stacklevel=4)
 
-    # Allow for rounding errors: those of a float32 network if the output does not change, and those of the sum.
+    # If the output does not change, allow for the rounding error of a float32 network. Values that cancel each other leave
+    # a rounding error too. Tests measured up to 4 times the precision times their absolute sum, and the limit is 10 times.
+    # A larger limit would hide wrong values.
     allowed_ = np.where(is_flat_, 1e-3 * scale_, _MAX_RESIDUAL_FRACTION * change_)
-    is_unexplained_ = np.abs(result.residuals) > np.maximum(allowed_, 1e-5 * size_)
+    rounding_ = size_ * (_INTERACTION_ROUNDING if result.method == "interactions" else 10 * precision)
+    is_unexplained_ = np.abs(result.residuals) > np.maximum(allowed_, rounding_)
 
     # SHAP values add up by construction. If they do not, the tree explainer explained another output than predict.
     if is_unexplained_.any() and result.method == "shap":
@@ -447,13 +467,17 @@ def _Check_result(result: ExplainerResult) -> None:
         warnings.warn(f"The values of {is_unexplained_.sum()} of {len(is_unexplained_)} samples miss more than "
                       f"{_MAX_RESIDUAL_FRACTION:.0%} of the change in the output. {advice_}", stacklevel=4)
 
-    # Estimated interactions always add up to the prediction, also if they are wrong. Compare them with their errors.
+    # Estimated interactions always add up to the prediction, even if they are wrong. Compare them with their errors, for
+    # each sample, because a sample with large interactions would hide the others.
     if result.method == "interactions" and result.standard_errors is not None:
-        is_pair_ = ~np.eye(len(values_[0][0]), dtype=bool)
-        error_, pairs_, all_ = (float(np.linalg.norm(array_)) for array_ in
-                                (result.standard_errors[:, is_pair_], values_[0][:, is_pair_], values_[0]))
+        is_pair_ = ~np.eye(values_[0].shape[1], dtype=bool)
+        errors_ = np.linalg.norm(result.standard_errors[:, is_pair_], axis=1)
+        pairs_ = np.linalg.norm(values_[0][:, is_pair_], axis=1)
 
-        # Ignore the rounding errors of a model without interactions.
-        if error_ > max(_MAX_INTERACTION_ERROR * pairs_, 1e-3 * all_):
-            warnings.warn(f"The interactions are estimates with an error of about {error_ / pairs_:.0%} of their size, so their "
-                          "order can be wrong. Increase max_evaluations, or use fewer and larger groups.", stacklevel=4)
+        # Ignore the rounding errors of a model without interactions. They grow with the values and with the output.
+        is_poor_ = errors_ > np.maximum(_MAX_INTERACTION_ERROR * pairs_, np.maximum(rounding_, 16 * precision * scale_))
+        if is_poor_.any():
+            worst_ = (errors_[is_poor_] / pairs_[is_poor_]).max()
+            warnings.warn(f"The interactions of {is_poor_.sum()} of {len(is_poor_)} samples are poor estimates, with errors of "
+                          f"up to {worst_:.0%} of their size. The order of the pairs can be wrong. Increase max_evaluations, or "
+                          "use fewer and larger groups.", stacklevel=4)

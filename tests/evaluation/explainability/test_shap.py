@@ -1,5 +1,6 @@
 """SHAP values and the deletion test, on models whose answers are known."""
 
+import itertools
 import warnings
 from dataclasses import replace
 from typing import Any
@@ -8,11 +9,11 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
-from sklearn.ensemble import RandomForestRegressor
+from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
 from sklearn.tree import DecisionTreeRegressor
 from torch import nn
 
-from pyTorchAutoForge.evaluation.explainability import ModelExplainer, Patch_groups, Time_groups
+from pyTorchAutoForge.evaluation.explainability import ModelExplainer, Patch_groups, Time_groups, _shap_backend
 
 shap = pytest.importorskip("shap")
 
@@ -53,6 +54,33 @@ def test_effects_that_cancel_are_not_an_error() -> None:
         warnings.simplefilter("error")
         result_ = ModelExplainer(lambda x: x[:, 0] * x[:, 1] - x[:, 2]).shap(np.ones((1, 3)), background=0.0)
     np.testing.assert_allclose(result_.values, [[0.5, 0.5, -1.0]], atol=1e-12)
+
+    # The effects 0.7, 0.4 and -1.1 cancel, so the output does not change. The tree explainer computes in single precision,
+    # so its values leave a larger rounding error. This must not raise an error.
+    inputs_ = np.array(list(itertools.product([0.0, 1.0], repeat=3)))
+    model_ = DecisionTreeRegressor(random_state=0).fit(inputs_, inputs_ @ np.array([0.7, 0.4, -1.1]))
+    result_ = ModelExplainer(model_).shap(np.ones((1, 3)), background=0.0)
+    assert result_.settings["algorithm"] == "tree"
+    np.testing.assert_allclose(result_.values, [[0.7, 0.4, -1.1]], atol=1e-6)
+
+    # An output that does not depend on the inputs still gives a warning.
+    with pytest.warns(UserWarning, match="say little"):
+        ModelExplainer(lambda x: np.full(len(x), 5.0)).shap(np.ones((1, 3)), background=0.0)
+
+
+def test_wrong_sum_is_found_next_to_large_effects_that_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The output changes by 0.1, and two effects of 10,000 cancel. The tree explainer has single precision.
+    inputs_ = np.array(list(itertools.product([0.0, 1.0], repeat=3)))
+    model_ = DecisionTreeRegressor().fit(inputs_, 10_000 * (inputs_[:, 0] - inputs_[:, 1]) + 0.1 * inputs_[:, 2])
+    explainer_ = ModelExplainer(model_)
+    result_ = explainer_.shap(np.ones((1, 3)), background=0.0)
+    np.testing.assert_allclose(result_.values, [[10_000.0, -10_000.0, 0.1]], atol=1e-3)
+
+    # Let the tree explainer miss the 0.1.
+    wrong_ = _shap_backend.ShapValues(np.array([[10_000.0, -10_000.0, 0.0]]), np.zeros(1), None, "tree")
+    monkeypatch.setattr(_shap_backend, "Compute_tree_shap", lambda *_: wrong_)
+    with pytest.raises(ValueError, match="do not add up"):
+        explainer_.shap(np.ones((1, 3)), background=0.0)
 
 
 def test_small_change_with_a_large_weight_is_not_lost() -> None:
@@ -183,6 +211,23 @@ def test_tree_values_equal_exact_values_through_predict(kind: str) -> None:
     np.testing.assert_allclose(np.asarray(result_.base_values), np.asarray(exact_.base_values), atol=1e-5)
 
     assert result_.settings["algorithm"] == "tree"
+
+
+def test_categorical_columns_are_explained_through_predict() -> None:
+    # The categories 0 to 3 have the effects 0, 3, -1 and 2, which have no order.
+    inputs_ = np.array(list(itertools.product([0.0, 1.0], range(4))) * 20)
+    outputs_ = 2 * inputs_[:, 0] + np.array([0.0, 3.0, -1.0, 2.0])[inputs_[:, 1].astype(int)]
+    settings_: dict[str, Any] = {"categorical_features": [1], "learning_rate": 1.0, "min_samples_leaf": 1}
+    model_ = HistGradientBoostingRegressor(**settings_).fit(inputs_, outputs_)
+    with pytest.raises(ValueError, match="categorical"):
+        ModelExplainer(model_).shap(np.array([[1.0, 2.0]]), background=0.0)
+
+    result_ = ModelExplainer(model_.predict).shap(np.array([[1.0, 2.0]]), background=0.0)
+    np.testing.assert_allclose(result_.values, [[2.0, -1.0]], atol=1e-3)
+
+    # The same kind of model without categorical columns is read directly.
+    numeric_ = HistGradientBoostingRegressor(min_samples_leaf=1).fit(inputs_, outputs_)
+    assert ModelExplainer(numeric_).shap(np.array([[1.0, 2.0]]), background=0.0).settings["algorithm"] == "tree"
 
 
 @pytest.mark.parametrize(("settings", "message"), [({"missing": 0.0}, "missing"), ({"objective": "reg:gamma"}, "add up")])
