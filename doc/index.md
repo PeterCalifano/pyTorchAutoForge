@@ -29,6 +29,7 @@ runtime_export
 training_monitoring
 evaluation
 model_explainer
+classical_ml
 utilities
 ```
 
