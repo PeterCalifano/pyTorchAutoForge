@@ -1,10 +1,5 @@
 # pyTorchAutoForge
 
-```{image} assets/ptaf_logo_small.jpg
-:alt: pyTorchAutoForge logo
-:width: 180px
-```
-
 pyTorchAutoForge (PTAF) is a Python library to build, train, evaluate and deploy neural networks with PyTorch. It
 logs runs to MLflow or TensorBoard, searches hyperparameters with Optuna, and exports models to ONNX and TensorRT.
 PTAF aims to run on the Jetson Orin Nano with JetPack 6.1.
@@ -12,6 +7,44 @@ PTAF aims to run on the Jetson Orin Nano with JetPack 6.1.
 ```{warning}
 The public API still changes between releases. Pin the version for production work.
 ```
+
+```bash
+python -m pip install pyTorchAutoForge
+```
+
+## Where to start
+
+::::{grid} 1 2 2 2
+:gutter: 3
+
+:::{grid-item-card} Getting started
+:link: getting_started
+:link-type: doc
+
+Install PTAF and its optional packages, and check the installation.
+:::
+
+:::{grid-item-card} User guide
+:link: user_guide
+:link-type: doc
+
+One guide per subpackage, with examples that run on a CPU.
+:::
+
+:::{grid-item-card} API reference
+:link: api/index
+:link-type: doc
+
+Every public class and function, generated from the docstrings.
+:::
+
+:::{grid-item-card} Development
+:link: development
+:link-type: doc
+
+How to run the tests, and the roadmap.
+:::
+::::
 
 ## Subpackages
 
@@ -34,31 +67,10 @@ Every public name can be imported from the top-level package, for example
 lists the install extras.
 
 ```{toctree}
-:caption: User guide
+:hidden:
 :maxdepth: 2
 
-getting_started
-model_building
-datasets
-runtime_export
-training_monitoring
-evaluation
-model_explainer
-classical_ml
-utilities
-```
-
-```{toctree}
-:caption: Reference
-:maxdepth: 2
-
+user_guide
 api/index
-```
-
-```{toctree}
-:caption: Development
-:maxdepth: 2
-
-testing
-roadmap
+development
 ```

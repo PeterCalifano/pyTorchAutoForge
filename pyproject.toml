@@ -90,6 +90,7 @@ docs = [
     "myst-parser",
     "sphinx-autoapi",
     "sphinx-copybutton",
+    "sphinx-design",
 ]
 
 [tool.hatch.build.targets.wheel]
