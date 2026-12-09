@@ -18,15 +18,24 @@ import cv2
 import numpy as np
 from torch.utils.data import DataLoader
 
-from pyTorchAutoForge.datasets import DataloaderIndex, ImagesDatasetConfig, ImagesLabelsDatasetBase, LabelsContainer
+from pyTorchAutoForge.datasets import (
+    DataloaderIndex,
+    ImagesDatasetConfig,
+    ImagesLabelsDatasetBase,
+    LabelsContainer,
+)
 
-# Write 8 samples: <root>/demo/images/000000.png and <root>/demo/labels/000000.yml, and so on
+# Write 8 samples: <root>/demo/images/000000.png and
+# <root>/demo/labels/000000.yml, and so on
 root_ = Path(tempfile.mkdtemp())
 (root_ / "demo" / "images").mkdir(parents=True)
 (root_ / "demo" / "labels").mkdir(parents=True)
 
 for id_ in range(8):
-    cv2.imwrite(str(root_ / "demo" / "images" / f"{id_:06d}.png"), np.full((16, 16), 20 * id_, dtype=np.uint8))
+    cv2.imwrite(
+        str(root_ / "demo" / "images" / f"{id_:06d}.png"),
+        np.full((16, 16), 20 * id_, dtype=np.uint8),
+    )
 
     labels_ = LabelsContainer()
     labels_.geometric.centre_of_figure = (8.0, 8.0)
@@ -42,11 +51,20 @@ dataset_ = ImagesLabelsDatasetBase(
     )
 )
 image_, label_ = dataset_[3]
-print(len(dataset_), tuple(image_.shape), round(image_.max().item(), 3), label_.tolist())
+print(
+    len(dataset_),
+    tuple(image_.shape),
+    round(image_.max().item(), 3),
+    label_.tolist(),
+)
 
-# Without a validation loader, DataloaderIndex splits the dataset: 75 % for training, 25 % for validation
+# Without a validation loader, DataloaderIndex splits the dataset:
+# 75 % for training, 25 % for validation
 loaders_ = DataloaderIndex(DataLoader(dataset_, batch_size=4), split_ratio=0.75)
-print(len(loaders_.getTrainLoader().dataset), len(loaders_.getValidationLoader().dataset))
+print(
+    len(loaders_.getTrainLoader().dataset),
+    len(loaders_.getValidationLoader().dataset),
+)
 ```
 
 Output, without the progress messages that the dataset and `DataloaderIndex` also print:
@@ -63,8 +81,10 @@ Output, without the progress messages that the dataset and `DataloaderIndex` als
 ```text
 <datasets_root_folder>/
     <dataset_name>/
-        images/    000000.png, 000001.png, ...   (png, jpg, jpeg, bmp, tif or tiff)
-        labels/    000000.yml, 000001.yml, ...   (yml or yaml, same file name as the image)
+        images/    000000.png, 000001.png, ...
+                   (png, jpg, jpeg, bmp, tif or tiff)
+        labels/    000000.yml, 000001.yml, ...
+                   (yml or yaml, same file name as the image)
 ```
 
 {py:class}`~pyTorchAutoForge.datasets.DatasetClasses.ImagesDatasetConfig` describes what to read:
@@ -127,7 +147,9 @@ auxiliary:
 """)
 
 labels_ = LabelsContainer.load_from_yaml(label_file_)
-keys_ = Parse_ptaf_datakeys(["centre_of_figure", "range_to_com", "bbox_xywh", "phase_angle"])
+keys_ = Parse_ptaf_datakeys(
+    ["centre_of_figure", "range_to_com", "bbox_xywh", "phase_angle"]
+)
 print(labels_.get_labels(keys_).tolist())
 ```
 
@@ -205,7 +227,8 @@ from pyTorchAutoForge.datasets import (
 # Layout of each vector: [x, y, range]
 keys_ = (PTAF_Datakey.CENTRE_OF_FIGURE, PTAF_Datakey.RANGE_TO_COM)
 
-# Low and high are equal, so each error is a fixed bias and the output is predictable
+# Low and high are equal, so each error is a fixed bias and the output is
+# predictable
 y_bias_ = Vector1dErrorModel(
     variable_name="y_bias",
     shape=(1,),
@@ -221,7 +244,10 @@ range_bias_ = Vector1dErrorModel(
     parameters=UniformParams(low=-10.0, high=-10.0),
     target_keys=(PTAF_Datakey.RANGE_TO_COM,),
 )
-error_stack_ = Vector1dErrorStackModel(keys=keys_, error_models=(y_bias_, range_bias_))
+error_stack_ = Vector1dErrorStackModel(
+    keys=keys_,
+    error_models=(y_bias_, range_bias_),
+)
 
 values_ = torch.tensor([[100.0, 50.0, 1000.0], [80.0, 40.0, 2000.0]])
 perturbed_, error_ = error_stack_.apply(values_, return_error=True)

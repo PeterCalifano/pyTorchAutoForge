@@ -18,14 +18,26 @@ import torch
 from torch.utils.data import DataLoader, TensorDataset
 
 from pyTorchAutoForge.datasets import DataloaderIndex
-from pyTorchAutoForge.optimization import ModelTrainingManager, ModelTrainingManagerConfig, TaskType
+from pyTorchAutoForge.optimization import (
+    ModelTrainingManager,
+    ModelTrainingManagerConfig,
+    TaskType,
+)
 
-# Make the targets from weights [1, -2, 0.5] and bias 0.3, so that the result can be checked.
+# Make the targets from weights [1, -2, 0.5] and bias 0.3, so that the result
+# can be checked.
 torch.manual_seed(0)
 features_ = torch.randn(256, 3)
 targets_ = features_ @ torch.tensor([[1.0], [-2.0], [0.5]]) + 0.3
-train_loader_ = DataLoader(TensorDataset(features_[:192], targets_[:192]), batch_size=32, shuffle=True)
-valid_loader_ = DataLoader(TensorDataset(features_[192:], targets_[192:]), batch_size=32)
+train_loader_ = DataLoader(
+    TensorDataset(features_[:192], targets_[:192]),
+    batch_size=32,
+    shuffle=True,
+)
+valid_loader_ = DataLoader(
+    TensorDataset(features_[192:], targets_[192:]),
+    batch_size=32,
+)
 
 with TemporaryDirectory() as tmp_dir_:
     # Turn MLflow off: it is on by default.
@@ -47,8 +59,10 @@ with TemporaryDirectory() as tmp_dir_:
     )
     best_model_ = trainer_.trainAndValidate()
 
-    print([round(value_, 2) for value_ in best_model_.weight.flatten().tolist()],
-          round(best_model_.bias.item(), 2))
+    print(
+        [round(value_, 2) for value_ in best_model_.weight.flatten().tolist()],
+        round(best_model_.bias.item(), 2),
+    )
     print([path_.name for path_ in Path(tmp_dir_).iterdir()])
 ```
 
@@ -134,8 +148,12 @@ both with a local SQLite database:
 ```python
 from pyTorchAutoForge.api.mlflow import SetupMlflowTrackingSession
 
-# Use ./mlflow-storage/mlflow-logs/mlflow_database.db and the experiment "line-fit".
-experiment_, tracking_uri_ = SetupMlflowTrackingSession("line-fit", database_root_dir=".")
+# Use ./mlflow-storage/mlflow-logs/mlflow_database.db and the experiment
+# "line-fit".
+experiment_, tracking_uri_ = SetupMlflowTrackingSession(
+    "line-fit",
+    database_root_dir=".",
+)
 ```
 
 Without `database_root_dir`, the database goes under the `SCRATCH` environment variable, or under
@@ -167,7 +185,11 @@ from tempfile import TemporaryDirectory
 
 import mlflow
 
-from pyTorchAutoForge.monitoring import CompositeRunLogger, MlflowRunLogger, TensorBoardRunLogger
+from pyTorchAutoForge.monitoring import (
+    CompositeRunLogger,
+    MlflowRunLogger,
+    TensorBoardRunLogger,
+)
 
 with TemporaryDirectory() as tmp_dir_:
     # Keep the MLflow files in the temporary folder.
@@ -176,7 +198,10 @@ with TemporaryDirectory() as tmp_dir_:
     with mlflow.start_run() as run_:
         logger_ = CompositeRunLogger(
             MlflowRunLogger(),
-            TensorBoardRunLogger(run_context=run_, root_dir=str(Path(tmp_dir_, "tensorboard"))),
+            TensorBoardRunLogger(
+                run_context=run_,
+                root_dir=str(Path(tmp_dir_, "tensorboard")),
+            ),
         )
         logger_.log_run_params({"initial_lr": 1e-3, "batch_size": 32})
         for epoch_ in range(3):
@@ -187,7 +212,10 @@ with TemporaryDirectory() as tmp_dir_:
         logger_.close()
 
     # Read back the validation loss that MLflow stored for each epoch.
-    history_ = mlflow.MlflowClient().get_metric_history(run_.info.run_id, "valid/loss")
+    history_ = mlflow.MlflowClient().get_metric_history(
+        run_.info.run_id,
+        "valid/loss",
+    )
     print([(metric_.step, metric_.value) for metric_ in history_])
 ```
 

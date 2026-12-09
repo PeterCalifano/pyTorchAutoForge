@@ -31,27 +31,51 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from pyTorchAutoForge.classical_ml import TabularRegressorConfig, XGBoostTabularDataRegressor
+from pyTorchAutoForge.classical_ml import (
+    TabularRegressorConfig,
+    XGBoostTabularDataRegressor,
+)
 
-# Make 800 samples of y = 3 x0 - 2 x1 + noise. Use 600 to train and 200 to validate.
+# Make 800 samples of y = 3 x0 - 2 x1 + noise.
+# Use 600 to train and 200 to validate.
 rng_ = np.random.default_rng(42)
 features_ = rng_.normal(size=(800, 2))
-targets_ = 3.0 * features_[:, 0] - 2.0 * features_[:, 1] + rng_.normal(0.0, 0.2, size=800)
+targets_ = (
+    3.0 * features_[:, 0]
+    - 2.0 * features_[:, 1]
+    + rng_.normal(0.0, 0.2, size=800)
+)
 
 # Stop when the validation RMSE has not improved for 8 rounds.
-config_ = TabularRegressorConfig(n_estimators=200, max_depth=3, early_stopping_rounds=8,
-                                 n_jobs=4, verbosity=0)
+config_ = TabularRegressorConfig(
+    n_estimators=200,
+    max_depth=3,
+    early_stopping_rounds=8,
+    n_jobs=4,
+    verbosity=0,
+)
 regressor_ = XGBoostTabularDataRegressor(config_)
-result_ = regressor_.fit(features_[:600], targets_[:600], features_[600:], targets_[600:])
+result_ = regressor_.fit(
+    features_[:600],
+    targets_[:600],
+    features_[600:],
+    targets_[600:],
+)
 metrics_ = result_.validation_metrics
 print(result_.best_iteration, round(metrics_.r2, 3), round(metrics_.mape, 1))
 
-# Save in XGBoost's JSON format and check that the loaded model predicts the same values.
+# Save in XGBoost's JSON format and check that the loaded model predicts
+# the same values.
 with TemporaryDirectory() as tmp_dir_:
     path_ = Path(tmp_dir_, "regressor.json")
     regressor_.save(path_)
     loaded_ = XGBoostTabularDataRegressor.load(path_)
-    print(np.array_equal(loaded_.predict(features_[600:]), regressor_.predict(features_[600:])))
+    print(
+        np.array_equal(
+            loaded_.predict(features_[600:]),
+            regressor_.predict(features_[600:]),
+        )
+    )
 ```
 
 Output:
@@ -140,7 +164,10 @@ from tempfile import TemporaryDirectory
 import mlflow
 import numpy as np
 
-from pyTorchAutoForge.classical_ml import TabularRegressorConfig, XGBoostTabularDataRegressor
+from pyTorchAutoForge.classical_ml import (
+    TabularRegressorConfig,
+    XGBoostTabularDataRegressor,
+)
 
 rng_ = np.random.default_rng(0)
 features_ = rng_.normal(size=(200, 2))
@@ -149,12 +176,24 @@ targets_ = features_[:, 0] + 2.0 * features_[:, 1]
 with TemporaryDirectory() as tmp_dir_:
     # Keep the MLflow files in the temporary folder.
     mlflow.set_tracking_uri(Path(tmp_dir_, "mlruns").as_uri())
-    regressor_ = XGBoostTabularDataRegressor(TabularRegressorConfig(n_estimators=20, verbosity=0),
-                                             mlflow_logging=True, log_model=False)
-    result_ = regressor_.fit(features_[:150], targets_[:150], features_[150:], targets_[150:],
-                             run_name="xgb-example")
+    regressor_ = XGBoostTabularDataRegressor(
+        TabularRegressorConfig(n_estimators=20, verbosity=0),
+        mlflow_logging=True,
+        log_model=False,
+    )
+    result_ = regressor_.fit(
+        features_[:150],
+        targets_[:150],
+        features_[150:],
+        targets_[150:],
+        run_name="xgb-example",
+    )
     run_ = mlflow.get_run(result_.mlflow_run_id)
-    print(sorted(key_ for key_ in run_.data.metrics if key_.startswith("validation")))
+    print(
+        sorted(
+            key_ for key_ in run_.data.metrics if key_.startswith("validation")
+        )
+    )
 ```
 
 Output:
@@ -197,13 +236,21 @@ targets_ = 1.5 * features_[:, 0] ** 2 - features_[:, 1] + 0.5
 
 # Write the PySR run directory to a temporary folder instead of ./outputs.
 with TemporaryDirectory() as tmp_dir_:
-    config_ = Make_pysr_config(PySRFormulaFamily.POLYNOMIAL, PySRSearchBudget.QUICK,
-                               output_directory=tmp_dir_, verbosity=0)
+    config_ = Make_pysr_config(
+        PySRFormulaFamily.POLYNOMIAL,
+        PySRSearchBudget.QUICK,
+        output_directory=tmp_dir_,
+        verbosity=0,
+    )
     result_ = OptimizationHelperPySR(config_).optimize(features_, targets_)
 
 # Simplify the selected formula and round its constants to 3 decimals.
 formula_ = sympy.simplify(result_.model.sympy())
-print(formula_.xreplace({number_: round(number_, 3) for number_ in formula_.atoms(sympy.Float)}))
+print(
+    formula_.xreplace(
+        {number_: round(number_, 3) for number_ in formula_.atoms(sympy.Float)}
+    )
+)
 ```
 
 Output:
@@ -265,8 +312,11 @@ match. `dimensional_constraint_penalty` sets the penalty, and `None` uses the Py
 
 ```python
 config_ = Make_pysr_config(
-    PySRFormulaFamily.RATIONAL, PySRSearchBudget.QUICK,
-    input_units=["m", "s"], output_units="m/s", dimensionless_constants_only=True,
+    PySRFormulaFamily.RATIONAL,
+    PySRSearchBudget.QUICK,
+    input_units=["m", "s"],
+    output_units="m/s",
+    dimensionless_constants_only=True,
 )
 ```
 

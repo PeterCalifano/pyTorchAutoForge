@@ -21,7 +21,8 @@ from pyTorchAutoForge.model_building import (
 
 torch.manual_seed(0)
 
-# Each block: 3x3 convolution, ReLU, 2x2 max pooling. Then global average pooling and a linear layer.
+# Each block: 3x3 convolution, ReLU, 2x2 max pooling.
+# Then global average pooling and a linear layer.
 feature_model_ = TemplateConvNet2d(
     TemplateConvNet2dConfig(
         num_input_channels=1,
@@ -32,7 +33,9 @@ feature_model_ = TemplateConvNet2d(
         linear_output_layer_size=8,
     )
 )
-heads_ = MultiHeadRegressor(torch.nn.ModuleList([torch.nn.Linear(8, 2), torch.nn.Linear(8, 1)]))
+heads_ = MultiHeadRegressor(
+    torch.nn.ModuleList([torch.nn.Linear(8, 2), torch.nn.Linear(8, 1)])
+)
 
 images_ = torch.rand(4, 1, 32, 32)
 features_, _ = feature_model_(images_)
@@ -132,7 +135,8 @@ from pyTorchAutoForge.model_building import (
 
 model_ = BackboneFactory(
     BackboneConfig(
-        # EfficientNet-B0 without pretrained weights, with a linear layer to 6 outputs
+        # EfficientNet-B0 without pretrained weights, with a linear layer to
+        # 6 outputs
         feature_extractor_cfg=EfficientNetConfig(
             model_name="b0",
             input_resolution=(64, 64),
@@ -141,7 +145,11 @@ model_ = BackboneFactory(
             device="cpu",
         ),
         # Resize grayscale images to 64x64 and copy the channel 3 times
-        adapter_cfg=ResizeAdapterConfig(output_size=(64, 64), channel_sizes=(1, 3), interp_method="bilinear"),
+        adapter_cfg=ResizeAdapterConfig(
+            output_size=(64, 64),
+            channel_sizes=(1, 3),
+            interp_method="bilinear",
+        ),
     )
 ).eval()
 
@@ -195,11 +203,24 @@ interpolation operations. The tests export both layers to ONNX with opset 12.
 ```python
 import torch
 
-from pyTorchAutoForge.model_building.poolingBlocks import CustomAdaptiveAvgPool2d, CustomAdaptiveMaxPool2d
+from pyTorchAutoForge.model_building.poolingBlocks import (
+    CustomAdaptiveAvgPool2d,
+    CustomAdaptiveMaxPool2d,
+)
 
 x_ = torch.rand(1, 2, 4, 4)
-print(torch.allclose(CustomAdaptiveAvgPool2d((2, 2))(x_), torch.nn.AdaptiveAvgPool2d((2, 2))(x_)))
-print(torch.allclose(CustomAdaptiveMaxPool2d((2, 2))(x_), torch.nn.AdaptiveMaxPool2d((2, 2))(x_)))
+print(
+    torch.allclose(
+        CustomAdaptiveAvgPool2d((2, 2))(x_),
+        torch.nn.AdaptiveAvgPool2d((2, 2))(x_),
+    )
+)
+print(
+    torch.allclose(
+        CustomAdaptiveMaxPool2d((2, 2))(x_),
+        torch.nn.AdaptiveMaxPool2d((2, 2))(x_),
+    )
+)
 ```
 
 Output:
@@ -224,7 +245,11 @@ import torch
 
 from pyTorchAutoForge.model_building import ModelMutator
 
-model_ = torch.nn.Sequential(torch.nn.Conv2d(3, 24, 3), torch.nn.BatchNorm2d(24), torch.nn.ReLU())
+model_ = torch.nn.Sequential(
+    torch.nn.Conv2d(3, 24, 3),
+    torch.nn.BatchNorm2d(24),
+    torch.nn.ReLU(),
+)
 ModelMutator(model_, numOfGroups=16).mutate()
 print(model_[1])
 ```

@@ -26,7 +26,10 @@ outputs_ = torch_to_numpy(model_(inputs_))
 
 print(device_)
 print(type(outputs_).__name__, outputs_.shape)
-print(getNumOfTrainParams(model_), round(ComputeModelParamsStorageSize(model_), 3))
+print(
+    getNumOfTrainParams(model_),
+    round(ComputeModelParamsStorageSize(model_), 3),
+)
 print(timeit_averaged_(model_, 10, inputs_) > 0.0)
 ```
 

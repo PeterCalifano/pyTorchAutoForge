@@ -18,7 +18,11 @@ matplotlib.use("Agg")  # Save the figures without a display.
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
-from pyTorchAutoForge.evaluation import ModelEvaluator, ResultsPlotterConfig, ResultsPlotterHelper
+from pyTorchAutoForge.evaluation import (
+    ModelEvaluator,
+    ResultsPlotterConfig,
+    ResultsPlotterHelper,
+)
 
 
 class Offset(torch.nn.Module):
@@ -36,13 +40,21 @@ with TemporaryDirectory() as tmp_dir_:
     plotter_ = ResultsPlotterHelper(config=ResultsPlotterConfig(
         save_figs=True, entriesNames=["x", "y"], units=["m", "m"],
         output_folder=str(Path(tmp_dir_, "eval"))))
-    evaluator_ = ModelEvaluator(Offset(), torch.nn.MSELoss(), loader_, plotter_, device="cpu",
-                                make_plot_predict_vs_target=True)
+    evaluator_ = ModelEvaluator(
+        Offset(),
+        torch.nn.MSELoss(),
+        loader_,
+        plotter_,
+        device="cpu",
+        make_plot_predict_vs_target=True,
+    )
     stats_ = evaluator_.evaluateRegressor()
     evaluator_.makeOutputPlots()
 
     print(stats_["mean_prediction_err"].round(3), stats_["num_samples"])
-    print(sorted(path_.name for path_ in Path(plotter_.output_folder).iterdir()))
+    print(
+        sorted(path_.name for path_ in Path(plotter_.output_folder).iterdir())
+    )
 ```
 
 Output, after the printed table of statistics:
@@ -117,13 +129,18 @@ import torch
 
 from pyTorchAutoForge.evaluation import ModelProfilerHelper
 
-model_ = torch.nn.Sequential(torch.nn.Linear(8, 16), torch.nn.ReLU(), torch.nn.Linear(16, 1))
+model_ = torch.nn.Sequential(
+    torch.nn.Linear(8, 16),
+    torch.nn.ReLU(),
+    torch.nn.Linear(16, 1),
+)
 
 with TemporaryDirectory() as tmp_dir_:
     trace_path_ = Path(tmp_dir_, "trace.json")
     profiler_ = ModelProfilerHelper(model_, input_shape_or_sample=(1, 8),
                                     output_prof_filename=str(trace_path_))
-    profiler_.run_prof()  # Prints the 20 operations with the largest total CPU time.
+    # Prints the 20 operations with the largest total CPU time.
+    profiler_.run_prof()
     summary_ = profiler_.make_summary()  # torchinfo summary of the layers.
     print(trace_path_.is_file(), summary_.total_params)
 ```

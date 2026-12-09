@@ -17,12 +17,20 @@ import numpy as np
 import torch
 
 from pyTorchAutoForge.api.onnx import ModelHandlerONNx, OnnxRuntimeApi
-from pyTorchAutoForge.api.torch import AutoForgeModuleSaveMode, LoadModel, SaveModel
+from pyTorchAutoForge.api.torch import (
+    AutoForgeModuleSaveMode,
+    LoadModel,
+    SaveModel,
+)
 
 
 def Make_model() -> torch.nn.Module:
     """Build a small network with 3 inputs and 2 outputs."""
-    return torch.nn.Sequential(torch.nn.Linear(3, 8), torch.nn.ReLU(), torch.nn.Linear(8, 2))
+    return torch.nn.Sequential(
+        torch.nn.Linear(3, 8),
+        torch.nn.ReLU(),
+        torch.nn.Linear(8, 2),
+    )
 
 
 torch.manual_seed(0)
@@ -31,18 +39,36 @@ inputs_ = torch.randn(4, 3)
 
 with TemporaryDirectory() as tmp_dir_:
     # Save only the weights. SaveModel adds "_statedict.pth" to the name.
-    SaveModel(model_, Path(tmp_dir_) / "mlp", save_mode=AutoForgeModuleSaveMode.MODEL_STATE_DICT)
-    restored_ = LoadModel(Make_model(), str(Path(tmp_dir_) / "mlp_statedict.pth"), load_strict=True)
+    SaveModel(
+        model_,
+        Path(tmp_dir_) / "mlp",
+        save_mode=AutoForgeModuleSaveMode.MODEL_STATE_DICT,
+    )
+    restored_ = LoadModel(
+        Make_model(),
+        str(Path(tmp_dir_) / "mlp_statedict.pth"),
+        load_strict=True,
+    )
 
-    # Export with one sample. The legacy exporter keeps the batch dimension dynamic.
-    handler_ = ModelHandlerONNx(restored_, dummy_input_sample=inputs_[:1],
-                                onnx_export_path=str(Path(tmp_dir_) / "mlp.onnx"))
+    # Export with one sample.
+    # The legacy exporter keeps the batch dimension dynamic.
+    handler_ = ModelHandlerONNx(
+        restored_,
+        dummy_input_sample=inputs_[:1],
+        onnx_export_path=str(Path(tmp_dir_) / "mlp.onnx"),
+    )
     onnx_path_ = handler_.export_onnx(backend="legacy")
 
     # Run a batch of 4 samples and compare with the Torch model.
     outputs_ = OnnxRuntimeApi(onnx_filepath=onnx_path_).forward(inputs_)
     print(Path(onnx_path_).name, list(outputs_), outputs_["output"].shape)
-    print(np.allclose(outputs_["output"], model_(inputs_).detach().numpy(), atol=1e-6))
+    print(
+        np.allclose(
+            outputs_["output"],
+            model_(inputs_).detach().numpy(),
+            atol=1e-6,
+        )
+    )
 ```
 
 Output, without the save, load and validation logs:
@@ -148,7 +174,11 @@ The TensorRT classes are in `pyTorchAutoForge.api.tensorrt`. The code below was 
 guide: it needs TensorRT and a CUDA GPU.
 
 ```python
-from pyTorchAutoForge.api.tensorrt import TRTengineExporter, TRTprecision, TensorrtRuntimeApi
+from pyTorchAutoForge.api.tensorrt import (
+    TRTengineExporter,
+    TRTprecision,
+    TensorrtRuntimeApi,
+)
 
 # Build an FP16 engine with trtexec, then run it on the first GPU.
 exporter_ = TRTengineExporter(precision=TRTprecision.FP16)

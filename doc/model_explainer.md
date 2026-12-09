@@ -38,11 +38,14 @@ def Product(table: pd.DataFrame) -> pd.Series:
     return table["a"] * table["b"]
 
 
-# Put the background columns in a different order to show that they are matched by name.
+# Put the background columns in a different order to show that they are
+# matched by name.
 inputs_ = pd.DataFrame({"a": [3.0], "b": [5.0]})
 background_ = pd.DataFrame({"b": [0.0, 4.0], "a": [0.0, 2.0]})
 result_ = ModelExplainer(Product).shap(inputs_, background=background_)
-print(result_.to_frame().round(6).to_dict(orient="records"))  # [{'a': 6.0, 'b': 5.0}]
+print(
+    result_.to_frame().round(6).to_dict(orient="records")
+)  # [{'a': 6.0, 'b': 5.0}]
 ```
 
 The contributions sum to 11: the prediction of 15 minus the base value of 4. The base value is the mean
@@ -77,7 +80,12 @@ result_ = explainer_.shap(images_, background=0.0, groups=groups_)
 figure_ = result_.plot_image()
 
 # Hide one of four patches to compare the chosen patch with random choices.
-deletion_ = explainer_.deletion_test(result_, background=0.0, hidden_fraction=0.25, random_orders=64)
+deletion_ = explainer_.deletion_test(
+    result_,
+    background=0.0,
+    hidden_fraction=0.25,
+    random_orders=64,
+)
 print(deletion_.top_change.tolist())  # [4.0]
 print(deletion_.random_change.tolist(), deletion_.ratio)
 ```
@@ -106,18 +114,35 @@ from pyTorchAutoForge.evaluation import ModelExplainer
 class FusedScore(nn.Module):
     """Predict a score using both the image and the prior."""
 
-    def forward(self, image: torch.Tensor, prior: torch.Tensor) -> dict[str, torch.Tensor]:
-        # Use a pixel and a prior entry so their contributions can be checked separately.
+    def forward(
+        self,
+        image: torch.Tensor,
+        prior: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        # Use a pixel and a prior entry so their contributions can be checked
+        # separately.
         return {"score": image[:, 0, 0, 0] + 2.0 * prior[:, 0]}
 
 
-# Select the score in the model's dictionary and explain it relative to zero on both inputs.
+# Select the score in the model's dictionary and explain it relative to zero
+# on both inputs.
 image_ = torch.tensor([[[[3.0, 0.0], [0.0, 0.0]]]])
 prior_ = torch.tensor([[2.0]])
-explainer_ = ModelExplainer(FusedScore(), target=lambda output: output["score"], unpack_inputs=True)
-result_ = explainer_.integrated_gradients((image_, prior_), baseline=0.0, steps=16)
+explainer_ = ModelExplainer(
+    FusedScore(),
+    target=lambda output: output["score"],
+    unpack_inputs=True,
+)
+result_ = explainer_.integrated_gradients(
+    (image_, prior_),
+    baseline=0.0,
+    steps=16,
+)
 image_values_, prior_values_ = result_.values
-print(round(float(image_values_.sum()), 6), round(float(prior_values_.sum()), 6))  # 3.0 4.0
+print(
+    round(float(image_values_.sum()), 6),
+    round(float(prior_values_.sum()), 6),
+)  # 3.0 4.0
 ```
 
 ## Sequence
@@ -143,7 +168,11 @@ class FrameScore(nn.Module):
 sequence_ = torch.zeros(1, 6, 2)
 sequence_[0, 3, 1] = 5.0
 groups_ = Time_groups((6, 2), frames_per_group=2)
-result_ = ModelExplainer(FrameScore()).shap(sequence_, background=0.0, groups=groups_)
+result_ = ModelExplainer(FrameScore()).shap(
+    sequence_,
+    background=0.0,
+    groups=groups_,
+)
 print(result_.importance()["mean_absolute"].idxmax())  # group 1
 ```
 
@@ -159,14 +188,17 @@ from pyTorchAutoForge.evaluation import ModelExplainer
 
 
 def Error_model(table: pd.DataFrame) -> pd.Series:
-    """Predict an error that depends on the range, and on the product of phase angle and noise."""
+    """Predict an error that depends on the range, and on the product of
+    phase angle and noise."""
     return 2.0 * table["range"] + 3.0 * table["phase"] * table["noise"]
 
 
 # With a background of zero, the product is a pure interaction: 3 * 1 * 2 = 6.
 inputs_ = pd.DataFrame({"range": [4.0], "phase": [1.0], "noise": [2.0]})
 result_ = ModelExplainer(Error_model).interactions(inputs_, background=0.0)
-print(result_.pair_importance().round(6)["mean"].to_dict()["phase", "noise"])  # 6.0
+print(
+    result_.pair_importance().round(6)["mean"].to_dict()["phase", "noise"]
+)  # 6.0
 figure_ = result_.plot_interactions()
 ```
 

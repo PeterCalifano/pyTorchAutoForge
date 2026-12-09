@@ -70,7 +70,9 @@ Main options:
 On a Jetson, pass the wheels for the board:
 
 ```bash
-./conda_install.sh --jetson --pytorch-url <torch-wheel-or-url> --torchvision-url <torchvision-wheel-or-url>
+./conda_install.sh --jetson \
+    --pytorch-url <torch-wheel-or-url> \
+    --torchvision-url <torchvision-wheel-or-url>
 ```
 
 Run `./conda_install.sh --help` for all options.
