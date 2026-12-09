@@ -180,3 +180,6 @@ CONTEXT.md
 # Documentation ignore
 doc/_autoapi_templates/*
 doc/_static/*
+
+# Telegram bot token. Keep tokens outside the repository.
+pyTorchAutoForge/api/telegram/bot_token_private.json
