@@ -207,37 +207,33 @@ class json2numpy():
     Custom JSON decoder for NumPy data types.
     """
 
-    def __call__(self, object: str | Path | dict):
+    def __call__(self, object: str | Path | dict[str, Any] | list[Any]) -> dict[str, Any]:
+        """Convert JSON lists of numbers to NumPy arrays.
+
+        Args:
+            object: JSON text, a .json file path, or a parsed dictionary or list.
+
+        Returns:
+            Converted dictionary. Other JSON values are wrapped under the data key.
+
+        Raises:
+            FileNotFoundError: If the .json file does not exist.
+            ValueError: If the JSON is invalid or a Path has a different suffix.
         """
-        Convert a JSON string to numpy structures, then always return a dict.
-        If the conversion result is already a dict, return it directly;
-        otherwise wrap it into a dict under the 'data' key.
-        """
-
-        # If input is a path or a string, try to load it as JSON
-        if isinstance(object, (str, Path)):
-            # If it has json extension, try to load it as JSON
-            if (isinstance(object, str) and object.endswith(".json")) or (isinstance(object, Path) and object.suffix == ".json"):
-
-                with open(object, 'r') as f:
-                    object = json.load(f)
-
-            elif isinstance(object, str) and os.path.splitext(object)[1] == "":
-                # If the object is a string without extension, try to parse it as JSON
-                object = json.loads(object)
-
-            else:
-                raise ValueError(
-                    "Cannot resolve string input type. Please provide a valid JSON string or file path.")
-
-        # Call json decoder to numpy
-        result = json2numpy.json_to_numpy_(obj=object)
-
-        # If the result is a dict, return it directly else wrap it into a dict
-        if isinstance(result, dict):
-            return result
+        # Treat other strings as JSON text so decimal points stay part of the value.
+        if isinstance(object, str) and not object.endswith(".json"):
+            parsed_ = json.loads(object)
+        elif isinstance(object, (str, Path)):
+            if isinstance(object, Path) and object.suffix != ".json":
+                raise ValueError("Provide JSON text or a .json file path.")
+            with open(object) as file_:
+                parsed_ = json.load(file_)
         else:
-            return {"data": result}
+            parsed_ = object
+
+        # Preserve the dictionary return format for top-level values.
+        result_ = json2numpy.json_to_numpy_(obj=parsed_)
+        return result_ if isinstance(result_, dict) else {"data": result_}
 
     @classmethod
     def json_to_numpy_(cls, obj):

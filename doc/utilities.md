@@ -47,15 +47,16 @@ True
 {py:func}`~pyTorchAutoForge.utils.DeviceManager.GetDeviceMulti` returns the device to use, as a `torch.device` or a
 string. Both work with `.to()`.
 
-- `GetDeviceMulti("cpu")` returns the requested device. The accepted values are `"cpu"`, `"mps"`, `"xpu"` and any
-  string that contains `"cuda"`.
+- Pass a `torch.device` or a device string to select the device explicitly. The accepted strings are
+  `"cpu"`, `"mps"`, `"xpu"` and CUDA device names such as `"cuda:0"`.
 - Without an argument, on a machine with CUDA and `pynvml` (extra `cuda_all`), it returns the GPU with the most free
   memory among those with at least 30 % of their memory free and more than 3 GB free. `expected_max_vram_gb`
   replaces the 3 GB.
 - If no GPU meets these limits, it returns `"mps"` on Apple Silicon. Otherwise it asks on the terminal whether to run
   on the CPU, and it ends the program if you answer no. Pass a device in scripts that run without a terminal.
-- Without `pynvml`, it prints a warning when it is first imported and returns `"cuda"` or `"cpu"`. On a Jetson it
-  also returns `"cuda"` or `"cpu"`.
+- Without `pynvml`, it prints a warning when first imported and selects `"cuda"` or `"cpu"` by availability.
+  On a Jetson it also selects by availability. Both cases accept `expected_max_vram_gb`, but only the NVML check
+  uses it.
 
 `GetDeviceMulti` caches its result: later calls with the same arguments return the same device without a new
 memory check.
@@ -69,13 +70,13 @@ does not check memory.
   returned unchanged.
 - `numpy_to_torch(array)` returns a tensor that shares memory with the array. A tensor is returned unchanged.
 - Both take an optional `dtype` to convert the result.
-- `json2numpy()` converts the lists of numbers in a JSON file, a dictionary or a list into NumPy arrays. It always
-  returns a dictionary; a result that is not a dictionary is stored under the key `"data"`.
+- `json2numpy()` converts lists of numbers in JSON text, a JSON file, a dictionary or a list into NumPy arrays.
+  It returns a dictionary and stores other top-level values under the key `"data"`.
 
 ```python
 from pyTorchAutoForge.utils import json2numpy
 
-print(json2numpy()({"position": [1.0, 2.0, 3.0], "name": "probe"}))
+print(json2numpy()('{"position": [1.0, 2.0, 3.0], "name": "probe"}'))
 ```
 
 Output:
@@ -132,10 +133,10 @@ timed out
 - `Plot2DlossLandscape(model, dataloader, lossFcn)` plots the loss along two random directions in parameter space.
   It evaluates the loss on the whole loader at every grid point (400 points with the default range and step), so it
   is slow.
-- `PTAF_training_parser` is an `argparse` parser with common training options, such as `--num_epochs` (required),
-  `--batch_size`, `--initial_lr`, `--device` and the MLflow and Optuna settings. `--config_file` currently ends the
-  program after it prints a message. `--keep_best` and `--save_sample_predictions` read any value, `False`
-  included, as true.
+- `PTAF_training_parser` is an `argparse` parser with training options such as `--batch_size`,
+  `--initial_lr`, `--device` and the MLflow and Optuna settings. It stores `--config_file` as a path
+  for the caller to load. `--num_epochs` remains required. `--keep_best` and
+  `--save_sample_predictions` accept `true`/`false`, `1`/`0` and `yes`/`no`, regardless of case.
 
 ## API reference
 

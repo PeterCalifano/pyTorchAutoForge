@@ -33,4 +33,3 @@ These items are marked as TODO or not implemented in the code or in `TODO`:
   implemented.
 - `AutoForgeModule.save()` and `load()`, `ModelAssembler.forward()` and `ModelAutoBuilder.build()` are not implemented.
 - `ResNetConfig` has no registered builder.
-- The training scripts need a working argument parser (see `PTAF_training_parser` in [Utilities](utilities.md)).

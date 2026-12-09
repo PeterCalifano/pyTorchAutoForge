@@ -40,6 +40,7 @@ dependencies = [
     "expelliarmus; platform_machine == 'x86_64'",
     "statsmodels",
     "tabulate",
+    "PyYAML",
 ]
 
 #    "lietorch; platform_machine == 'x86_64'"
