@@ -36,7 +36,7 @@ class ModelProfilerHelper():
     __init__(model, input_shape_or_sample, device='cpu', activities=None, record_shapes=False, output_prof_filename=None, with_stack=False):
         Initializes the ModelProfiler with the given model and input sample or shape.
 
-    run_prof(activities=None, record_shapes=False, input_sample=None):
+    run_prof(activities=None, record_shapes=None, input_sample=None):
         Runs the profiler on the model with the given input sample.
     """
 
@@ -50,7 +50,7 @@ class ModelProfilerHelper():
         # Store data
         self.model = model
         self.device = device
-        self.last_prof = None 
+        self.last_prof: profile | None = None
         self.output_prof_filename = output_prof_filename
         self.with_stack = with_stack
         self.input_sample = None 
@@ -80,43 +80,57 @@ class ModelProfilerHelper():
             self.input_sample = self.input_sample.to(self.device)
 
     def run_prof(self, activities: tuple[ProfilerActivity, ...] | None = None,
-                 record_shapes: bool = False, 
-                 input_sample: torch.Tensor | None = None):
+                 record_shapes: bool | None = None,
+                 input_sample: torch.Tensor | None = None) -> profile:
+        """Profile one forward pass using the current settings.
 
+        Args:
+            activities: Override the recorded profiler activities.
+            record_shapes: Override shape recording. None keeps the current setting.
+            input_sample: Override the sample with a tensor shaped for the model.
+
+        Returns:
+            Profile of the forward pass.
+
+        Raises:
+            ValueError: If no input sample is available.
+        """
+        # Move any replacement input to the profiling device.
         if input_sample is not None:
-            # Store input sample
             self.input_sample = input_sample.to(self.device)
 
         if self.input_sample is None:
             raise ValueError("Input sample is None. Please provide a sample to run profiling!")
 
-        # Get default values from init, if not provided
+        # Keep the existing settings for any omitted overrides.
         if activities is not None:
             self.activities = list(activities)
 
         if record_shapes is not None:
             self.record_shapes = record_shapes
 
-        # Set model to eval()
+        # Profile the forward pass in evaluation mode.
         self.model.eval()
-
-        # Run profiling in inference mode
-        with profile(activities=self.activities, record_shapes=self.record_shapes, with_stack=self.with_stack) as prof:
+        prof_ = profile(
+            activities=self.activities, record_shapes=self.record_shapes, with_stack=self.with_stack,
+        )
+        with prof_:
             with record_function("model_inference"):
                 self.model(self.input_sample)
 
-        # Print a summary of the profiling
-        # TODO: add custom "sort_by"
-        print(prof.key_averages().table(sort_by=f"{self.device}_time_total", row_limit=20))
+        # Use the profiler's time field even when the device has an index.
+        device_type_ = torch.device(self.device).type
+        sort_key_ = "cpu_time_total" if device_type_ == "cpu" else "device_time_total"
+        print(prof_.key_averages().table(sort_by=sort_key_, row_limit=20))
 
         # Store profile object
-        self.last_prof = prof
+        self.last_prof = prof_
 
         # Save profile to file if filename is provided
         if self.output_prof_filename is not None:
-            prof.export_chrome_trace(self.output_prof_filename)
+            prof_.export_chrome_trace(self.output_prof_filename)
 
-        return prof
+        return prof_
         
     def make_summary(self):
     # TODO extend method, this is only the first basic version  

@@ -83,20 +83,20 @@ The method returns a dictionary of NumPy arrays with one value per output:
   68%, 95% and 99.7% quantiles of the absolute errors.
 
 It also holds `num_samples`, `error_labels` (names and units from the plotter config) and `avg_loss`.
-`avg_loss` is the sum of the batch losses divided by the number of samples. For a loss that takes
-the mean over the batch, such as `nn.MSELoss()`, this is the mean loss divided by the batch size. A
-loss that returns a dictionary must put the value under the key `"loss_value"`.
+`avg_loss` weights each batch mean by its sample count, then divides by the total sample count.
+Use a mean-reduced loss such as `nn.MSELoss(reduction="mean")`. A dictionary loss can return the
+mean under `"lossValue"` or `"loss_value"`.
 
 The method prints the statistics as a table and saves them to `eval_stats.json` in the output
-folder of the plotter. Printing the table needs the `tabulate` package.
+folder of the plotter. PTAF installs `tabulate` to format the table.
 
 `output_scale_factors` multiplies the errors of each output, for example to convert normalized
 targets back to physical units. Without it, the evaluator uses `unit_scalings` of the plotter.
 
-`makeOutputPlots()` saves a histogram of the errors of each output and a plot of predictions
-against targets. It needs `make_plot_predict_vs_target=True`, which stores the predictions during
-`evaluateRegressor()`. With `indep_variable_boxplot` or `indep_variable_dependenceplot`, an array
-with one value per sample, it also plots the errors against that variable.
+`makeOutputPlots()` plots a histogram of the errors of each output. Set
+`make_plot_predict_vs_target=True` to also plot predictions against targets. With
+`indep_variable_boxplot` or `indep_variable_dependenceplot`, an array with one value per sample,
+the evaluator collects the samples needed to plot the errors against that variable.
 
 ## Plot saved errors
 
@@ -114,7 +114,8 @@ dictionary with a `prediction_err` array of shape `[N, K]`. It draws a line at t
   `plotter.output_folder`.
 
 Call `plotter.histPredictionErrors(stats)`, or pass `stats` to the constructor and call it without
-arguments.
+arguments. With `backend_module_=backend_module.MATPLOTLIB` and no custom palette, the plotter
+samples one color per output from the Viridis colormap.
 
 ## Profile inference
 
@@ -153,9 +154,10 @@ True 161
 
 `input_shape_or_sample` is a sample tensor or array, or a shape. For a shape, the helper uses a
 random sample with batch size 1 and ignores the first entry of the shape. `output_prof_filename`
-saves a Chrome trace, which `chrome://tracing` or Perfetto can open. To profile on a GPU, add
-`ProfilerActivity.CUDA` to `activities` and pass `device="cuda"`, not `"cuda:0"`: the table is
-sorted by the column `<device>_time_total`.
+saves a Chrome trace, which `chrome://tracing` or Perfetto can open. Set `record_shapes=True` on
+the constructor to record tensor shapes. `run_prof()` keeps that setting unless you override it.
+To profile on a GPU, add `ProfilerActivity.CUDA` to `activities` and pass a device such as
+`"cuda:0"`. The table sorts CPU profiles by total CPU time and GPU profiles by total device time.
 
 ## API reference
 
