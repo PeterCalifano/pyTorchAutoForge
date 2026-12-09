@@ -1,4 +1,4 @@
-import h5py, yaml, sys, os, json
+import yaml, sys, os, json
 from torch import Tensor, from_numpy
 import numpy as np
 from numpy import ndarray
@@ -64,6 +64,8 @@ def json_yml_to_hdf5(input_filepath: str, output_hdf5_filepath: str):
         output_hdf5_filepath (str): Path where the HDF5 file will be saved.
     """
 
+    import h5py
+
     # Load data from JSON or YAML file.
     parsed_data_dict = load_json_yml(input_filepath)
 
@@ -116,6 +118,8 @@ def hdf5_to_json_yml(input_hdf5_filepath: str, output_filepath: str):
         output_filepath (str): Path where the output file will be saved.  
                                Format (JSON or YAML) is determined by the extension.
     """
+    import h5py
+
     data_to_parse = {}
 
     # Open the HDF5 file for reading.
@@ -162,6 +166,8 @@ def merge_json_yml_to_hdf5(input_filepaths: tuple[str, ...], output_hdf5_filepat
         input_filepaths (list[str]): List of paths to JSON or YAML files.
         output_hdf5_filepath (str): Path where the output HDF5 file will be saved.
     """
+    import h5py
+
     # Compute the union of keys from all input files.
     all_keys = set()
     parsed_file_list = []
@@ -269,6 +275,7 @@ class json2numpy():
 
 # %% Manual testing for development
 if __name__ == '__main__':
+    import h5py
 
     output_filename = "merged_labels"
     

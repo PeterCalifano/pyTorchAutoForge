@@ -17,6 +17,19 @@ Prefer this module when:
 - image augmentations must update geometric labels consistently;
 - synthetic error models should perturb a known 1D label layout.
 
+## Read labels without PyTorch
+
+Each name loads its dependencies on first use. `LabelsContainer` needs only NumPy and PyYAML, so a target such as a
+Jetson can read label files without PyTorch, kornia, or scikit-learn. A normal installation still installs them.
+To leave them out, install the package without its dependencies from the root of the repository:
+
+```bash
+pip install numpy pyyaml
+pip install --no-deps .
+```
+
+Other names then raise an `ImportError` for the first package that is missing.
+
 ## Minimal example
 
 ```python

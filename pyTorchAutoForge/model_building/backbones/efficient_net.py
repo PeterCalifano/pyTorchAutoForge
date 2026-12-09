@@ -1,5 +1,6 @@
 from torch import nn
 from torchvision import models
+# This module does not use FeatureExtractorFactory, but existing code imports it from here.
 from .base_backbones import EfficientNetConfig, FeatureExtractorFactory
 
 import torch
@@ -196,9 +197,3 @@ class EfficientNetBackbone(nn.Module):
 
             out = features
             return out
-    
-
-# Define factory method for EfficientNet backbone
-@FeatureExtractorFactory.register
-def _(model_cfg: EfficientNetConfig) -> EfficientNetBackbone:
-    return EfficientNetBackbone(model_cfg)

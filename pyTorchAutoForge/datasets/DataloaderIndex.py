@@ -1,4 +1,6 @@
 from numpy import isscalar
+# Import torch before its submodules. Otherwise two threads that import at the same time can each load half of it.
+import torch
 from torch.utils.data import DataLoader, random_split
 from math import floor 
 

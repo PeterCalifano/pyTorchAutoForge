@@ -8,11 +8,6 @@ import enum
 
 T = TypeVar('T', bound='BaseLabelsContainer')
 
-try:
-    from kornia.constants import DataKey
-except ImportError:
-    print('\033[93m' + "kornia not installed, images augmentation functionalities won't be available." + '\033[0m')
-
 class PTAF_Datakey(enum.Enum):
     """
     Enumeration class for dataset keys. Interchangable with kornia datakeys (included in this enumeration class).

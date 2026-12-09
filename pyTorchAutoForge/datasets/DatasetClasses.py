@@ -1,7 +1,8 @@
 import enum
+# Import torch before its submodules. Otherwise two threads that import at the same time can each load half of it.
+import torch
 from torch.utils.data import Dataset
 import numpy as np
-import torch
 import os
 from dataclasses import dataclass, field
 import copy
@@ -9,14 +10,10 @@ import copy
 from torch.utils.data.dataset import TensorDataset
 from pathlib import Path
 from pyTorchAutoForge.utils import numpy_to_torch, Align_batch_dim, torch_to_numpy
-from torchvision.transforms import Compose
-
-from sklearn.preprocessing import StandardScaler, MinMaxScaler
 
 from typing import Any, Literal
 from collections.abc import Callable
 import yaml
-from PIL import Image
 from functools import partial
 import concurrent.futures
 import time
@@ -1009,6 +1006,8 @@ class ImagesLabelsDatasetBase(Dataset):
                     )
 
             elif self.dset_cfg.image_backend == 'pil':
+                from PIL import Image
+
                 # Conversion to grayscale using PIL backend
                 if isinstance(img, Image.Image):
                     img = img.convert('L')
@@ -1154,7 +1153,7 @@ class ImagesLabelsDatasetBase(Dataset):
                        root_dir: str,
                        image_meta_ext: str = '.yml',
                        camera_meta_filename: str = 'camera.yml',
-                       transform: Callable[[Image.Image], Any] | None = None,
+                       transform: Callable[[Any], Any] | None = None,
                        image_backend: Literal['pil', 'cv2'] = 'cv2'
                        ) -> "ImagesLabelsDatasetBase":
         """
@@ -1224,7 +1223,7 @@ class ImagesLabelsCachedDataset(TensorDataset, ImagesLabelsDatasetBase):
     """
 
     def __init__(self, images_labels: ImagesLabelsContainer | None = None,  # type: ignore
-                 transforms: torch.nn.Module | Compose | None = None,
+                 transforms: Callable[..., Any] | None = None,
                  images_path: str | None = None,
                  labels_path: str | None = None) -> None:
 
@@ -1367,7 +1366,7 @@ class ImagesDataset_StandardESA(ImagesLabelsDatasetBase):
         self,
         image_meta_paths: list[str],
         camera_meta_path: str,
-        transform: Callable[[Image.Image], Any] | None = None
+        transform: Callable[[Any], Any] | None = None
     ):
         """
         Args:
@@ -1406,6 +1405,8 @@ class ImagesDataset_StandardESA(ImagesLabelsDatasetBase):
         """
         Load image, scene metadata, and camera parameters for one sample.
         """
+        from PIL import Image
+
         scene_meta = self._load_yaml(image_meta_path)
         img_filename = scene_meta.get('image')
 
@@ -1458,6 +1459,7 @@ def NormalizeDataMatrix(data_matrix: np.ndarray | torch.Tensor,
         raise TypeError("data_matrix must be a numpy array or a torch tensor.")
 
     if normalization_type == NormalizationType.ZSCORE:
+        from sklearn.preprocessing import StandardScaler
 
         scaler = StandardScaler(with_mean=True, with_std=True)
         data_matrix_ = scaler.fit_transform(data_matrix_)
@@ -1468,6 +1470,7 @@ def NormalizeDataMatrix(data_matrix: np.ndarray | torch.Tensor,
         return data_matrix_, scaler
 
     elif normalization_type == NormalizationType.MINMAX:
+        from sklearn.preprocessing import MinMaxScaler
 
         scaler = MinMaxScaler(feature_range=(0, 1))
         data_matrix_ = scaler.fit_transform(data_matrix_)

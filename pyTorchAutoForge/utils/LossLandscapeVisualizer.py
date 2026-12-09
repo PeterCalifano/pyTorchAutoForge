@@ -1,4 +1,3 @@
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
@@ -56,6 +55,8 @@ def EvalLossFcn(model, data_loader, loss_fn):
 
 
 def Plot2DlossLandscape(model, dataloader, lossFcn, dir1Range=(-1, 1), dir2Range=(-1, 1), gridSize=0.1):
+    import matplotlib.pyplot as plt
+
     # Get two sets of random directions and normalize them using filter normalization
     d1 = GetRandomTensorDirection(model)
     d2 = GetRandomTensorDirection(model)
