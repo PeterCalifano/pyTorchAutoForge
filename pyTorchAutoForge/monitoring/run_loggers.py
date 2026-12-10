@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import time
 from numbers import Number
 from pathlib import Path
 from typing import Any, Mapping
 
 import mlflow
 from mlflow import MlflowClient
+from mlflow.entities import Metric, Param
 from torch.utils.tensorboard import SummaryWriter
 
 from .types import MetricInput, MetricSplit, MetricsAsDict
@@ -105,9 +107,12 @@ class MlflowRunLogger:
         experiment_id
             Optional MLflow experiment identifier.
         tracking_uri
-            Optional tracking URI. Defaults to current MLflow tracking URI.
+            Optional tracking URI. Defaults to the MLflow tracking URI at
+            construction time. Params, metrics and run status are written
+            to this store.
         mlflow_client
-            Optional preconfigured client, useful for tests.
+            Optional preconfigured client, useful for tests. Replaces the
+            client built from ``tracking_uri``.
         """
         self.run_id = run_id
         self.experiment_id = experiment_id
@@ -148,9 +153,10 @@ class MlflowRunLogger:
         if resolved_run_id_ is None:
             return
 
-        mlflow.log_params(
-            {key_: str(value_) for key_, value_ in params_dict.items()},
+        # Write through the bound client so the run is found in its own store.
+        self.mlflow_client.log_batch(
             run_id=resolved_run_id_,
+            params=[Param(key_, str(value_)) for key_, value_ in params_dict.items()],
         )
 
     def log_epoch_data(self,
@@ -265,11 +271,11 @@ class MlflowRunLogger:
         if resolved_run_id_ is None:
             return
 
-        mlflow.log_metric(
+        self.mlflow_client.log_metric(
+            resolved_run_id_,
             "train/lr",
             float(current_lr),
             step=epoch_num,
-            run_id=resolved_run_id_,
         )
 
     def _log_best_valid_loss(self,
@@ -287,11 +293,11 @@ class MlflowRunLogger:
         if resolved_run_id_ is None:
             return
 
-        mlflow.log_metric(
+        self.mlflow_client.log_metric(
+            resolved_run_id_,
             "valid/best_loss",
             float(best_valid_loss),
             step=epoch_num,
-            run_id=resolved_run_id_,
         )
 
     def _log_metrics(self,
@@ -323,10 +329,13 @@ class MlflowRunLogger:
         if resolved_run_id_ is None:
             return
 
-        mlflow.log_metrics(
-            prefixed_epoch_metrics_,
-            step=epoch_num,
+        timestamp_ms_ = int(time.time() * 1000)
+        self.mlflow_client.log_batch(
             run_id=resolved_run_id_,
+            metrics=[
+                Metric(key_, value_, timestamp_ms_, epoch_num)
+                for key_, value_ in prefixed_epoch_metrics_.items()
+            ],
         )
 
     def _set_run_status(self,
@@ -355,12 +364,14 @@ class MlflowRunLogger:
         if use_end_run:
             active_run_ = mlflow.active_run()
             if active_run_ is None:
-                mlflow.start_run(run_id=resolved_run_id_)
-                mlflow.end_run(status=normalized_status_)
+                # No fluent run to pop, so terminate the run in the bound store.
+                self.mlflow_client.set_terminated(
+                    run_id=resolved_run_id_, status=normalized_status_)
                 return
 
             active_run_id_ = active_run_.info.run_id
             if active_run_id_ == resolved_run_id_:
+                # Use end_run so the fluent active-run stack is cleared too.
                 mlflow.end_run(status=normalized_status_)
                 return
 

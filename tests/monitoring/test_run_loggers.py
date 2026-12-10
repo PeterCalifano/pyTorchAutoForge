@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any
 
 import mlflow
+import pytest
+from mlflow.exceptions import MlflowException
 
 from pyTorchAutoForge.monitoring import (
     CompositeRunLogger,
@@ -83,6 +85,49 @@ def test_mlflow_run_logger_logs_params_metrics_and_terminal_state(tmp_path: Path
         assert "valid/sample_debug" not in fetched_run.data.metrics
         assert fetched_run.data.metrics["train/lr"] == 1e-3
         assert fetched_run.data.metrics["valid/best_loss"] == 0.25
+    finally:
+        _reset_mlflow()
+        mlflow.set_tracking_uri(old_tracking_uri)
+
+
+def test_mlflow_run_logger_writes_to_its_tracking_uri_not_the_global_one(tmp_path: Path) -> None:
+    """MLflow logger writes to the store given by tracking_uri."""
+    _reset_mlflow()
+    old_tracking_uri = mlflow.get_tracking_uri()
+    global_uri = f"file://{tmp_path / 'mlruns_global'}"
+    logger_uri = f"file://{tmp_path / 'mlruns_logger'}"
+
+    try:
+        mlflow.set_tracking_uri(global_uri)
+        logger_store = mlflow.MlflowClient(tracking_uri=logger_uri)
+        experiment_id = logger_store.create_experiment("logger-store")
+        run_id = logger_store.create_run(experiment_id).info.run_id
+
+        logger = MlflowRunLogger(run_id=run_id, tracking_uri=logger_uri)
+        logger.log_run_params({"batch_size": 16})
+        logger.log_epoch_data(
+            epoch_num=2,
+            train_metrics={"loss": 0.75},
+            valid_metrics={"loss": 0.5},
+            current_lr=0.01,
+            best_valid_loss=0.5,
+        )
+        logger.mark_run_failed()
+
+        fetched_run = logger_store.get_run(run_id)
+        assert fetched_run.info.status == "FAILED"
+        assert fetched_run.data.params == {"batch_size": "16"}
+        assert fetched_run.data.metrics == {
+            "train/lr": 0.01,
+            "train/loss": 0.75,
+            "valid/loss": 0.5,
+            "valid/best_loss": 0.5,
+        }
+        loss_history = logger_store.get_metric_history(run_id, "train/loss")
+        assert [metric.step for metric in loss_history] == [2]
+
+        with pytest.raises(MlflowException):
+            mlflow.MlflowClient(tracking_uri=global_uri).get_run(run_id)
     finally:
         _reset_mlflow()
         mlflow.set_tracking_uri(old_tracking_uri)
