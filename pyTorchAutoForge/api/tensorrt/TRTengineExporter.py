@@ -18,6 +18,7 @@ Jetson compatibility notes:
 - ``trtexec`` is discovered from ``PATH`` (Jetson default deployment style).
 - Dynamic shape profiles and workspace size are configurable to support
   constrained-memory targets.
+- Builder optimization levels require support from the selected TensorRT runtime.
 
 Example (ONNX path -> engine):
     >>> from pyTorchAutoForge.api.tensorrt import TRTengineExporter
@@ -49,6 +50,7 @@ import shutil
 import subprocess
 import tempfile
 from typing import TYPE_CHECKING, Any
+import warnings
 
 if TYPE_CHECKING:
     import onnx
@@ -82,7 +84,18 @@ class TRTDynamicShapeProfile:
 
 @dataclass
 class TRTengineExporterConfig:
-    """Configuration object for :class:`TRTengineExporter`."""
+    """Configure :class:`TRTengineExporter` without starting a build.
+
+    Attributes:
+        exporter_mode: TensorRT Python API or external ``trtexec`` builder.
+        precision: Engine arithmetic precision.
+        default_output_engine_path: Fallback destination when a call omits one.
+        verbose: Print builder diagnostics and successful subprocess output.
+        workspace_pool_size_bytes: Optional positive workspace limit in bytes.
+        dynamic_shape_profiles: Optional min/opt/max shapes for dynamic inputs.
+        trtexec_extra_args: Additional trusted command arguments appended verbatim.
+        builder_optimization_level: Optional TensorRT builder level from 0 to 5.
+    """
 
     exporter_mode: TRTengineExporterMode = TRTengineExporterMode.TRTEXEC
     precision: TRTprecision = TRTprecision.FP32
@@ -91,6 +104,7 @@ class TRTengineExporterConfig:
     workspace_pool_size_bytes: int | None = None
     dynamic_shape_profiles: tuple[TRTDynamicShapeProfile, ...] | None = None
     trtexec_extra_args: tuple[str, ...] = ()
+    builder_optimization_level: int | None = None
 
 
 class TRTengineExporter:
@@ -108,18 +122,33 @@ class TRTengineExporter:
                  default_output_engine_path: str | None = None,
                  verbose: bool | None = None,
                  workspace_pool_size_bytes: int | None = None,
+                 builder_optimization_level: int | None = None,
                  dynamic_shape_profiles: tuple[TRTDynamicShapeProfile, ...] | None = None,
                  trtexec_extra_args: tuple[str, ...] | None = None,
                  ) -> None:
         """Initialize exporter configuration.
 
         Keyword arguments override ``config`` fields when they are not ``None``.
+
+        Args:
+            config: Base exporter configuration.
+            exporter_mode: Optional builder-backend override.
+            precision: Optional arithmetic-precision override.
+            default_output_engine_path: Optional fallback engine path override.
+            verbose: Optional diagnostic-output override.
+            workspace_pool_size_bytes: Optional positive workspace limit in bytes.
+            builder_optimization_level: Optional builder level in the range 0..5.
+            dynamic_shape_profiles: Optional dynamic-input profile override.
+            trtexec_extra_args: Optional additional trusted ``trtexec`` arguments.
+
+        Raises:
+            ValueError: If a workspace limit, builder level, or shape profile is
+                invalid.
         """
 
-        # Get base configuration from object
+        # Allow configuration fields to serve as defaults for keyword overrides.
         config_ = config if config is not None else TRTengineExporterConfig()
 
-        # Process overrides by kwargs
         self.exporter_mode = exporter_mode or config_.exporter_mode
         self.precision = precision or config_.precision
         self.default_output_engine_path = (
@@ -134,6 +163,11 @@ class TRTengineExporter:
             if workspace_pool_size_bytes is not None
             else config_.workspace_pool_size_bytes
         )
+        self.builder_optimization_level = (
+            builder_optimization_level
+            if builder_optimization_level is not None
+            else config_.builder_optimization_level
+        )
         self.dynamic_shape_profiles = (
             dynamic_shape_profiles
             if dynamic_shape_profiles is not None
@@ -144,15 +178,20 @@ class TRTengineExporter:
             if trtexec_extra_args is not None
             else config_.trtexec_extra_args
         )
-        self._trtexec_supports_mem_pool_size_cache: bool | None = None
+        self._trtexec_help_cache: dict[str, str] = {}
 
-        # Validate configuration
+        # Reject invalid values before either backend starts a build.
         self._validate_configuration()
 
     def _validate_configuration(self) -> None:
         """Validate configuration fields for consistency and basic correctness."""
         if self.workspace_pool_size_bytes is not None and self.workspace_pool_size_bytes <= 0:
             raise ValueError("workspace_pool_size_bytes must be > 0 when provided.")
+        level_ = self.builder_optimization_level
+        if level_ is not None and (
+            isinstance(level_, bool) or not isinstance(level_, int) or not 0 <= level_ <= 5
+        ):
+            raise ValueError("builder_optimization_level must be an integer between 0 and 5.")
 
         if self.dynamic_shape_profiles is None:
             return
@@ -318,6 +357,24 @@ class TRTengineExporter:
                 "Continuing without explicit workspace size."
             )
 
+    def _apply_builder_optimization_level(self, builder_config: Any) -> None:
+        """Apply the requested builder level when the TensorRT runtime supports it."""
+        level_ = self.builder_optimization_level
+        if level_ is None:
+            return
+        if hasattr(builder_config, "builder_optimization_level"):
+            builder_config.builder_optimization_level = level_
+            return
+
+        # Explain why the build will use the runtime default.
+        warnings.warn(
+            "builder_optimization_level was requested, but this TensorRT Python "
+            "runtime does not expose IBuilderConfig.builder_optimization_level; "
+            "continuing with the runtime default.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
     def _build_with_trtexec(self,
                             onnx_model_path: str,
                             output_engine_path: str,
@@ -331,20 +388,20 @@ class TRTengineExporter:
                 "tools and ensure trtexec is available."
             )
 
-        # Compose command with required arguments and optional flags based on configuration
+        # Pass each argument separately so file paths need no shell quoting.
         command_: list[str] = [
             trtexec_path_,
             f"--onnx={onnx_model_path}",
             f"--saveEngine={output_engine_path}",
         ]
 
-        # Precision
+        # Leave FP32 to the runtime default and request lower precision explicitly.
         if self.precision == TRTprecision.FP16:
             command_.append("--fp16")
         elif self.precision == TRTprecision.INT8:
             command_.append("--int8")
 
-        # Workspace size
+        # Use the workspace syntax recognized by the selected executable.
         if self.workspace_pool_size_bytes is not None:
             workspace_mib_ = max(
                 1, int(math.ceil(self.workspace_pool_size_bytes / (1024 * 1024))))
@@ -353,7 +410,20 @@ class TRTengineExporter:
             else:
                 command_.append(f"--workspace={workspace_mib_}")
 
-        # Dynamic shapes
+        # Leave the level unset when the selected executable lacks support.
+        level_ = self.builder_optimization_level
+        level_flag_ = "--builderOptimizationLevel"
+        if level_ is not None and level_flag_ in self._read_trtexec_help(trtexec_path_):
+            command_.append(f"{level_flag_}={level_}")
+        elif level_ is not None:
+            warnings.warn(
+                "builder_optimization_level was requested, but this trtexec does "
+                "not advertise --builderOptimizationLevel. Using the runtime default.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
+        # Give the builder bounds for optimizing dynamic inputs.
         if self.dynamic_shape_profiles is not None:
             command_.append(
                 f"--minShapes={self._build_dynamic_shapes_flag('min_shape')}")
@@ -362,10 +432,10 @@ class TRTengineExporter:
             command_.append(
                 f"--maxShapes={self._build_dynamic_shapes_flag('max_shape')}")
 
-        # Extra args
+        # Append caller arguments so they can override the generated flags.
         command_.extend(self.trtexec_extra_args)
 
-        # Run trt in subprocess (captures terminal out in pipe)
+        # Capture diagnostics from both streams for a failed build.
         result_ = subprocess.run(command_,
                                  check=False,
                                  stdout=subprocess.PIPE,
@@ -385,7 +455,6 @@ class TRTengineExporter:
                 f"{output_engine_path}"
             )
 
-        # Print trtexec output when verbose is enabled
         if self.verbose:
             print(result_.stdout)
 
@@ -393,11 +462,12 @@ class TRTengineExporter:
             f"\033[92mtrt engine built successfully and saved to: {output_engine_path}\033[0m")
         return output_engine_path
 
-    def _trtexec_supports_mem_pool_size(self, trtexec_path: str) -> bool:
-        """Check whether trtexec supports `--memPoolSize` workspace syntax."""
-        if self._trtexec_supports_mem_pool_size_cache is not None:
-            return self._trtexec_supports_mem_pool_size_cache
-
+    def _read_trtexec_help(self, trtexec_path: str) -> str:
+        """Read trtexec help once per executable path."""
+        # Probe again if PATH selects a different executable.
+        cache_key_ = os.path.abspath(trtexec_path)
+        if cache_key_ in self._trtexec_help_cache:
+            return self._trtexec_help_cache[cache_key_]
         try:
             help_result_ = subprocess.run(
                 [trtexec_path, "--help"],
@@ -409,16 +479,18 @@ class TRTengineExporter:
         except Exception as help_error_:
             if self.verbose:
                 print(
-                    "Unable to probe trtexec help for --memPoolSize support; "
-                    f"falling back to --workspace. Details: {help_error_}"
+                    "Unable to probe trtexec help for compatibility flags; "
+                    f"using conservative defaults. Details: {help_error_}"
                 )
-            self._trtexec_supports_mem_pool_size_cache = False
-            return False
+            help_text_ = ""
+        else:
+            help_text_ = f"{help_result_.stdout}\n{help_result_.stderr}"
+        self._trtexec_help_cache[cache_key_] = help_text_
+        return help_text_
 
-        help_output_ = f"{help_result_.stdout}\n{help_result_.stderr}"
-        supports_mem_pool_size_ = "--memPoolSize" in help_output_
-        self._trtexec_supports_mem_pool_size_cache = supports_mem_pool_size_
-        return supports_mem_pool_size_
+    def _trtexec_supports_mem_pool_size(self, trtexec_path: str) -> bool:
+        """Check whether trtexec supports ``--memPoolSize`` workspace syntax."""
+        return "--memPoolSize" in self._read_trtexec_help(trtexec_path)
 
     def _build_with_python_api_from_onnx_bytes(self,
                                                onnx_model_bytes: bytes,
@@ -446,6 +518,9 @@ class TRTengineExporter:
             )
 
         builder_config_ = builder_.create_builder_config()
+
+        # Respect the builder level when the Python backend exposes it.
+        self._apply_builder_optimization_level(builder_config_)
 
         # Set precision
         if self.precision == TRTprecision.FP16:
