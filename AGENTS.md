@@ -142,6 +142,20 @@ python3 -m pytest -q --run-visual
 - Use `tmp_path` or another isolated pytest temporary directory for generated test artifacts. Do not write new tests that depend on hardcoded `test_output` folders.
 - For export behavior, prefer focused ONNX/TensorRT tests and mark them with `export` when appropriate.
 
+## Model Export And TensorRT
+
+- Generic ONNX export code lives in `pyTorchAutoForge/api/export/`. Model-specific reconstruction belongs to
+  the repository that owns the model, and export calls it only through a loader that the user names.
+- Never infer an architecture from checkpoint parameter names, and never run code stored in a checkpoint.
+- The `ptaf` parser imports no PyTorch, ONNX, ONNX Runtime or TensorRT. Import them inside the command that
+  needs them.
+- Keep graph names, shapes, dtypes, dynamic axes, device and opset as the caller declared them.
+- Validate exports in a temporary folder, and never publish a failed export.
+- TensorRT is optional. Keep both the Python API and the `trtexec` path working, without TensorRT in the base
+  import or the default tests.
+- TensorRT engines depend on the GPU and toolchain that built them. Treat them as generated files, not
+  source.
+
 ## Packaging And Dependencies
 
 - Project metadata is in `pyproject.toml` using Hatch/Hatch VCS.
