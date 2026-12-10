@@ -343,8 +343,16 @@ class ModelExplainer:
         if result.method == "interactions":
             raise ValueError("The deletion test needs one value per group. Use the result of shap.")
 
-        # Restore the data frame, because the model and the background can need the column names.
-        inputs_ = result.inputs if result.columns is None else pd.DataFrame(result.inputs, columns=pd.Index(result.columns))
+        # Restore the data frame, because the model and the background can need the column names. Pass integer arrays as
+        # tensors, because arrays take the floating-point type of a Torch module and an embedding needs integer indices.
+        inputs_: Inputs
+        if result.columns is not None:
+            inputs_ = pd.DataFrame(result.inputs, columns=pd.Index(result.columns))
+        else:
+            arrays_ = result.inputs if isinstance(result.inputs, tuple) else (result.inputs,)
+            restored_ = tuple(array_ if np.issubdtype(array_.dtype, np.floating) else torch.as_tensor(array_)
+                              for array_ in arrays_)
+            inputs_ = restored_ if isinstance(result.inputs, tuple) else restored_[0]
         call_ = self._bind(inputs_, batch_size=batch_size)
 
         # Hide the groups of the SHAP result, or the given groups for values per pixel or time step.

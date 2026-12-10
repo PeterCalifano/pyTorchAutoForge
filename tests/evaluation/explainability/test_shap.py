@@ -330,3 +330,34 @@ def test_deletion_test_hides_image_patches_for_a_grad_cam_map() -> None:
 
     # Grad-CAM says nothing about the prior, so the random choices must not hide it. The output would be 3000.
     assert right_test_.random_change.max() <= 15.0
+
+
+def test_deletion_test_keeps_the_integer_indices_of_an_embedding() -> None:
+    class EmbeddingSum(nn.Module):
+        """Add the embedding of each index, and an optional offset. Index i adds i to the output."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.embedding = nn.Embedding(10, 4)
+            with torch.no_grad():
+                self.embedding.weight.copy_(torch.arange(10.0)[:, None].expand(10, 4) / 4)
+
+        def forward(self, indices: torch.Tensor, offset: torch.Tensor | None = None) -> torch.Tensor:
+            output_: torch.Tensor = self.embedding(indices).sum(dim=(1, 2))
+            return output_ if offset is None else output_ + offset[:, 0]
+
+    # The output is 1 + 2 + 7 = 10, and the background index 0 adds nothing. Hiding index 7 leaves 3: |3 - 10| = 7.
+    indices_, background_ = torch.tensor([[1, 2, 7]]), torch.zeros(1, 3, dtype=torch.long)
+    explainer_ = ModelExplainer(EmbeddingSum())
+    result_ = explainer_.shap(indices_, background=background_)
+    np.testing.assert_allclose(result_.values, [[1.0, 2.0, 7.0]])
+    deletion_ = explainer_.deletion_test(result_, background=background_, hidden_fraction=1 / 3)
+    np.testing.assert_allclose(deletion_.top_change, [7.0])
+
+    # In a tuple, the indices stay integers and the offset stays a float. The output is 10 + 2.5, and hiding 7 leaves 5.5.
+    explainer_ = ModelExplainer(EmbeddingSum(), unpack_inputs=True)
+    pair_background_ = (background_, torch.zeros(1, 1))
+    result_ = explainer_.shap((indices_, torch.tensor([[2.5]])), background=pair_background_)
+    np.testing.assert_allclose(result_.values, [[1.0, 2.0, 7.0, 2.5]])
+    deletion_ = explainer_.deletion_test(result_, background=pair_background_, hidden_fraction=0.25)
+    np.testing.assert_allclose(deletion_.top_change, [7.0])
