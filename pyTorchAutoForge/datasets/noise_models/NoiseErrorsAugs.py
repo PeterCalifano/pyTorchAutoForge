@@ -42,15 +42,11 @@ class PoissonShotNoise(IntensityAugmentationBase2D):
     subset of the batch based on the specified probability.
 
     Args:
-        nn (torch.nn.Module): Base class for all neural network modules.
+        probability (float): Probability of applying Poisson noise to each image in the batch.
 
     Attributes:
         probability (float): Probability of applying Poisson noise to each 
             image in the batch.
-
-    Methods:
-        forward(imgs_array: torch.Tensor) -> torch.Tensor:
-            Applies Poisson shot noise to the input batch of images.
 
     Example:
         >>> noise = PoissonShotNoise(probability=0.5)
@@ -104,10 +100,6 @@ class RandomGaussianNoiseVariableSigma(IntensityAugmentationBase2D):
         sigma_noise (float or tuple[float, float]): Standard deviation of the Gaussian noise. Can be a scalar
             or a tuple specifying the (min, max) range for random sampling per sample.
         gaussian_noise_aug_prob (float, optional): Probability of applying noise to each sample. Defaults to 0.5.
-
-    Methods:
-        forward(x, labels=None):
-            Applies Gaussian noise to the input tensor with variable sigma per sample.
 
     Example:
         >>> aug = RandomGaussianNoiseVariableSigma(sigma_noise=(0.1, 0.5), gaussian_noise_aug_prob=0.7)

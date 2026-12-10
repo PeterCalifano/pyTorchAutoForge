@@ -8,11 +8,6 @@ import enum
 
 T = TypeVar('T', bound='BaseLabelsContainer')
 
-try:
-    from kornia.constants import DataKey
-except ImportError:
-    print('\033[93m' + "kornia not installed, images augmentation functionalities won't be available." + '\033[0m')
-
 class PTAF_Datakey(enum.Enum):
     """
     Enumeration class for dataset keys. Interchangable with kornia datakeys (included in this enumeration class).
@@ -142,33 +137,43 @@ class BaseLabelsContainer:
         """
         Instantiate a container from a dict using metadata aliases,
         recursively constructing nested BaseLabelsContainer types.
+
+        With yaml_aliases, fields that are not in the dict keep their default values. A dict without
+        any field of the container raises a ValueError, because it is not a label file.
         """
         init_kwargs: dict[str, Any] = {}
+
+        # Default values for every field would hide that the file has another format
+        if yaml_aliases and not any(f.metadata.get('yaml', f.name) in data for f in fields(cls)):
+            raise ValueError(f"No field of {cls.__name__} found. The keys are: {list(data)}")
 
         for f in fields(cls):
             if yaml_aliases:
                 alias = f.metadata.get('yaml', f.name)
 
-                if alias in data:
-                    raw_value = data[alias]
+                # Keep the default of a field that the file does not have
+                if alias not in data:
+                    continue
 
-                    # Nested container
-                    if hasattr(f.type, 'from_dict') and isinstance(raw_value, dict):
-                        value = f.type.from_dict(raw_value, yaml_aliases=yaml_aliases)  # type: ignore
+                raw_value = data[alias]
 
-                    else:
-                        value = raw_value
-                        # Coerce lists to tuples if field annotation is Tuple
-                        origin = get_origin(f.type)
-                        if origin is tuple and isinstance(value, list):
-                            value = tuple(value)
+                # Nested container
+                if hasattr(f.type, 'from_dict') and isinstance(raw_value, dict):
+                    value = f.type.from_dict(raw_value, yaml_aliases=yaml_aliases)  # type: ignore
 
-                        elif ("float" in str(f.type) and not ("list" in str(f.type) or "tuple" in str(f.type))) and not isinstance(value, float):
-                            # Check if value is convertible to float
-                            try:
-                                value = float(value)
-                            except (TypeError, ValueError):
-                                raise TypeError(f"Cannot convert value '{value}' of type {type(value)} to float for field '{f.name}'")
+                else:
+                    value = raw_value
+                    # Coerce lists to tuples if field annotation is Tuple
+                    origin = get_origin(f.type)
+                    if origin is tuple and isinstance(value, list):
+                        value = tuple(value)
+
+                    elif ("float" in str(f.type) and not ("list" in str(f.type) or "tuple" in str(f.type))) and not isinstance(value, float):
+                        # Check if value is convertible to float
+                        try:
+                            value = float(value)
+                        except (TypeError, ValueError):
+                            raise TypeError(f"Cannot convert value '{value}' of type {type(value)} to float for field '{f.name}'")
 
             else:
                 value = data.get(f.name, None)

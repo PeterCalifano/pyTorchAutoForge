@@ -1,6 +1,6 @@
 {
     "python.terminal.executeInFileDir": true,
-    "python.analysis.typeCheckingMode": "basic",
+    "python.analysis.typeCheckingMode": "standard",
     "python.terminal.activateEnvironment": false,
     "python.analysis.autoSearchPaths": true,
     "python-envs.pythonProjects": [

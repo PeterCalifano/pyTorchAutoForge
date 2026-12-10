@@ -4,17 +4,21 @@ Script created by PeterC, 12-07-2024, to analyze statistics and performance of O
 import optuna, os
 
 def GetOptunaStudy(studyName:str, storagePath:str='optuna_db') -> optuna.study.Study:
+    """Load an Optuna study from the SQLite file ``<storagePath>/<studyName>.db``.
 
-    # Define storage path
-    storagePath = 'sqlite:///{studyPath}.db'.format(studyPath=os.path.join('optuna_db', studyName))
+    Raises:
+        FileNotFoundError: If the database file does not exist.
+    """
+    # Check the database file, then build the URL that Optuna expects
+    databasePath = os.path.join(storagePath, studyName + '.db')
+    if not os.path.exists(databasePath):
+        raise FileNotFoundError(f'Optuna database not found at: {databasePath}')
 
-    if not (os.path.exists(storagePath)):
-        raise ImportError('File not found at: ', storagePath)
-    
-    print('Loading study from storage path: ', storagePath)
+    storageUrl = f'sqlite:///{databasePath}'
+    print('Loading study from storage path: ', storageUrl)
 
     # Load study
-    studyObj = optuna.load_study(studyName, storage=storagePath)
+    studyObj = optuna.load_study(study_name=studyName, storage=storageUrl)
 
     return studyObj
 

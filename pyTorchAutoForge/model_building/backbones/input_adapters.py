@@ -1,4 +1,6 @@
 # Module to apply activation functions in forward pass instead of defining them in the model class
+# Import torch before its submodules. Otherwise two threads that import at the same time can each load half of it.
+import torch
 import torch.nn as nn
 from typing import Literal
 from pyTorchAutoForge.setup import BaseConfigClass
@@ -8,7 +10,6 @@ from abc import ABC
 from dataclasses import dataclass, field
 import kornia
 import numpy as np
-import torch
 from functools import singledispatch
 from pyTorchAutoForge.model_building.backbones.image_processing_operators import SobelGradient, QuantileThresholdMask, LocalVarianceMap, LaplacianOfGaussian
 from pyTorchAutoForge.datasets.DatasetClasses import NormalizationType

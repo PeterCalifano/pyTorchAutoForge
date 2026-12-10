@@ -6,9 +6,15 @@ from pyTorchAutoForge.datasets import DataloaderIndex
 import tempfile
 
 from torchvision import models
-import optuna, mlflow
+import optuna
+import mlflow
+from tests.helpers import CudaIsUsable
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required for this test.")
+
+@pytest.mark.gpu
+@pytest.mark.integration
+@pytest.mark.slow
+@pytest.mark.skipif(not CudaIsUsable(), reason="Usable CUDA runtime required for this test.")
 def test_ModelTrainingManager():
 
     from torchvision import transforms
@@ -28,7 +34,7 @@ def test_ModelTrainingManager():
 
         num_out_classes = 10  # Selected by user
         model.fc = (torch.nn.Linear(in_features=num_input_features,
-                              out_features=num_out_classes, bias=True))  # 100 classes in our case
+                                    out_features=num_out_classes, bias=True))  # 100 classes in our case
 
         return model
 
@@ -58,7 +64,7 @@ def test_ModelTrainingManager():
 
         train_loader = DataLoader(
             train_dataset, batch_size=batch_size, shuffle=True)
-            
+
         validation_loader = DataLoader(
             validation_dataset, batch_size=batch_size, shuffle=False, drop_last=False)
 
@@ -119,7 +125,7 @@ def test_ModelTrainingManager():
 
         if train_loader is None or validation_loader is None:
             raise ValueError("Dataloader index is None. Check dataloaders.")
-    
+
         # Define model training manager config  (dataclass init)
         trainerConfig = ModelTrainingManagerConfig(tasktype=TaskType.CLASSIFICATION,
                                                    initial_lr=initial_lr,
@@ -150,6 +156,7 @@ def test_ModelTrainingManager():
     finally:
         mlflow_tmp_dir.cleanup()
         mlflow.set_tracking_uri(previous_tracking_uri)
+
 
 if __name__ == '__main__':
     test_ModelTrainingManager()

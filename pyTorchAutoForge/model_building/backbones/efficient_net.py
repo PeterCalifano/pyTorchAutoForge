@@ -1,5 +1,6 @@
 from torch import nn
 from torchvision import models
+# This module does not use FeatureExtractorFactory, but existing code imports it from here.
 from .base_backbones import EfficientNetConfig, FeatureExtractorFactory
 
 import torch
@@ -9,19 +10,19 @@ from pyTorchAutoForge.model_building.backbones.spatial_features_operators import
 from pyTorchAutoForge.model_building.poolingBlocks import CustomAdaptiveMaxPool2d
 
 class EfficientNetBackbone(nn.Module):
-    def __init__(self, cfg: EfficientNetConfig):
+    def __init__(self, cfg: EfficientNetConfig) -> None:
         super(EfficientNetBackbone, self).__init__()
         # Store configuration
         self.cfg = cfg
 
-        # Dynamically pick the constructor, e.g. efficientnet_b0, b1, …
-        effnet_factory = getattr(models, f'efficientnet_{cfg.model_name}')
-
-        # Load with pretrained weights
-        model = effnet_factory(weights=cfg.pretrained).to(cfg.device)
+        # Select the same ImageNet weights as torchvision's legacy pretrained option.
+        model_name_ = f"efficientnet_{cfg.model_name}"
+        effnet_factory_ = getattr(models, model_name_)
+        weights_ = models.get_model_weights(model_name_)["IMAGENET1K_V1"] if cfg.pretrained else None
+        model_ = effnet_factory_(weights=weights_).to(cfg.device)
 
         # Extract the “features” part all children except the final classifier/sequential
-        modules = list(model.children())[:-1]
+        modules = list(model_.children())[:-1]
 
         if cfg.output_type == 'last':
 
@@ -146,7 +147,7 @@ class EfficientNetBackbone(nn.Module):
         # Additional final layer as adapter
         if cfg.output_size is not None:
             # Get number of channels from last conv output by using known mapping for EfficientNet variants.
-            final_ch = model.classifier[1].in_features
+            final_ch = model_.classifier[1].in_features
             self.output_layer: nn.Linear | None = nn.Linear(
                 final_ch, cfg.output_size).to(cfg.device)
         else:
@@ -196,9 +197,3 @@ class EfficientNetBackbone(nn.Module):
 
             out = features
             return out
-    
-
-# Define factory method for EfficientNet backbone
-@FeatureExtractorFactory.register
-def _(model_cfg: EfficientNetConfig) -> EfficientNetBackbone:
-    return EfficientNetBackbone(model_cfg)

@@ -2,15 +2,16 @@
     Module containing a set of basic functions to load and save objects inheriting nn.Module (models and datasets).
 """
 
-from email.policy import strict
-from enum import Enum
-from matplotlib.patches import Patch
-from onnx import save
-import torch, sys, os
-from torch.utils.data import Dataset
-from zipp import Path
-from pyTorchAutoForge.utils.utils import AddZerosPadding
+import os
 import pathlib
+import sys
+from enum import Enum
+from zipfile import BadZipFile
+
+import torch
+from torch.utils.data import Dataset
+
+from pyTorchAutoForge.utils.utils import AddZerosPadding
 
 
 class AutoForgeModuleSaveMode(Enum):
@@ -32,158 +33,116 @@ class AutoForgeModuleSaveMode(Enum):
     MODEL_ARCH_STATE = "model_arch_state"
 
 
-def SaveModel(model: torch.nn.Module, 
-              model_filename: str | pathlib.Path, 
-              save_mode : AutoForgeModuleSaveMode | str = AutoForgeModuleSaveMode.MODEL_ARCH_STATE, 
+def SaveModel(model: torch.nn.Module,
+              model_filename: str | pathlib.Path,
+              save_mode: AutoForgeModuleSaveMode | str = AutoForgeModuleSaveMode.MODEL_ARCH_STATE,
               example_input: torch.Tensor | None = None, 
-              target_device: str = 'cpu', 
-              model_base_name : str | None = None) -> None:
-    """
-    Saves a PyTorch model to a file.
-
-    Depending on the provided save_mode, this function either saves the entire model,
-    its state dictionary, or a traced/scripted version of the model. If an example_input
-    is provided for tracing/scripted modes, the model is processed accordingly.
+              target_device: str | torch.device = 'cpu',
+              model_base_name: str | None = None) -> None:
+    """Save a whole model, its weights, or a traced model.
 
     Args:
-        model (torch.nn.Module): The PyTorch model to be saved.
-        model_filename (str | pathlib.Path): The path or file name to save the model.
-        save_mode (AutoForgeModuleSaveMode | str, optional): The mode for saving the model.
-            It can be one of the following:
-                - traced_dynamo: Save the model using the traced dynamo approach.
-                - scripted_torchscript: Save the model using the TorchScript method.
-                - model_state_dict: Save only the model's state dictionary.
-                - model_arch_state: Save the model's architectural state.
-            Defaults to AutoForgeModuleSaveMode.MODEL_ARCH_STATE.
-        example_input (torch.Tensor | None, optional): A sample input tensor for tracing or scripting.
-            Defaults to None.
-        target_device (str, optional): The target device (e.g., 'cpu' or 'cuda:0') to save the model.
-            Defaults to 'cpu'.
-        model_base_name (str | None, optional): An optional base name for the model.
-            Defaults to None.
+        model: Model to save.
+        model_filename: Output path. Its suffix is replaced according to the save mode.
+        save_mode: Save-mode enum member or its string value.
+        example_input: Sample tensor with the shape expected by the model. Required for tracing.
+        target_device: Device on which to trace the model.
+        model_base_name: Optional base name retained for compatibility.
 
     Raises:
-        ValueError: If an invalid save_mode is provided for traced/scripted saving, or if required
-            parameters for tracing/scripted saving are missing.
+        ValueError: If the mode is unknown or a trace mode has no example input.
     """
+    # Validate the mode and its required input before creating files.
+    mode_ = AutoForgeModuleSaveMode(save_mode)
+    traced_ = mode_ in (
+        AutoForgeModuleSaveMode.TRACED_DINAMO, AutoForgeModuleSaveMode.SCRIPTED_TORCHSCRIPT,
+    )
+    if traced_ and example_input is None:
+        raise ValueError(f"{mode_.value} requires example_input.")
 
-    # Cast modelpath to string
-    model_filename = str(model_filename)
+    # Apply the format and device suffixes to the filename in the requested directory.
+    model_path_ = pathlib.Path(model_filename)
+    stem_ = model_path_.stem
+    device_ = torch.device(target_device)
+    if traced_:
+        device_suffix_ = "_" + str(device_).replace(":", "")
+        filename_ = stem_.replace(device_suffix_, "") + device_suffix_ + ".pt"
+    elif mode_ == AutoForgeModuleSaveMode.MODEL_STATE_DICT:
+        filename_ = stem_ + "_statedict.pth"
+    else:
+        filename_ = stem_ + ".pth"
+    model_path_ = model_path_.with_name(filename_)
 
-    # Stip extension if it exists
-    model_filename, _ = os.path.splitext(model_filename)
+    # A bare filename already has the current directory available.
+    if model_path_.parent != pathlib.Path("."):
+        model_path_.parent.mkdir(parents=True, exist_ok=True)
 
-    # Determine extension if not provided
-    traced_or_scripted = False
-
-    if example_input is not None:
-        example_input = example_input.detach()
-        example_input.requires_grad = False
-
-    elif save_mode == AutoForgeModuleSaveMode.TRACED_DINAMO or save_mode == AutoForgeModuleSaveMode.SCRIPTED_TORCHSCRIPT:
-        print('Warning: tracing/scripting requested, but no sample input was provided. Defaulting to save model without.')
-
-    if save_mode == AutoForgeModuleSaveMode.TRACED_DINAMO or save_mode == AutoForgeModuleSaveMode.SCRIPTED_TORCHSCRIPT and example_input is not None:
-
-        extension = '.pt'
-        traced_or_scripted = True
-
-    elif save_mode == AutoForgeModuleSaveMode.MODEL_STATE_DICT:
-        extension = '_statedict.pth'
-
-    else: 
-        extension = '.pth'
-        
-    # Format target device string to remove ':' from name
-    target_device_name = target_device
-    target_device_name = target_device_name.replace(':', '')
-
-    # Form filename for saving
-    # Check if device is in model name and remove it
-    if save_mode == AutoForgeModuleSaveMode.TRACED_DINAMO or save_mode == AutoForgeModuleSaveMode.SCRIPTED_TORCHSCRIPT:
-
-        # Append device for which the traced model was saved on
-        if ("_" + target_device_name) in str(model_filename):
-            model_filename = str(model_filename).replace("_" + target_device_name, "")
-
-        model_filename = model_filename + "_" + target_device_name
-
-    model_filename = model_filename + extension
-
-    # Get directory from modelpath and check it exists
-    saving_dir = os.path.dirname(model_filename)
-    os.makedirs(saving_dir, exist_ok=True)
-
+    # Save the selected format with the model in evaluation mode.
     model.eval()
-    if traced_or_scripted == True and example_input is not None:
-        
-        if save_mode == AutoForgeModuleSaveMode.TRACED_DINAMO:
-            from torch.export import export, save
-            exported_program = export(model.to(target_device), (example_input.to(target_device),))
-            save(exported_program, model_filename)
-
-            print("Saving traced_dynamo torch model as file:", model_filename)
-
-        elif save_mode == AutoForgeModuleSaveMode.SCRIPTED_TORCHSCRIPT:
-            
-            traced_model = torch.jit.trace(model.to(target_device), example_input.to(target_device))
-            torch.jit.save(traced_model, model_filename)
-            print("Saving scripted_torchscript torch model as file:", model_filename)
-
+    if traced_ and example_input is not None:
+        sample_ = example_input.detach().to(device_)
+        if mode_ == AutoForgeModuleSaveMode.TRACED_DINAMO:
+            exported_program_ = torch.export.export(model.to(device_), (sample_,))
+            torch.export.save(exported_program_, model_path_)
         else:
-            raise ValueError('Invalid save mode for traced model. Valid options: traced_dynamo, scripted_torchscript')
-        
-        return
-    
-    elif traced_or_scripted == False:
-        
-        if save_mode == AutoForgeModuleSaveMode.MODEL_STATE_DICT:
-            
-            print("Saving state dict of torch model as file:", model_filename)
-            # Save model as internal torch representation
-            torch.save(model.state_dict(), model_filename)
-
-        else:
-
-            print("Saving torch model as file:", model_filename)
-            # Save model as internal torch representation
-            torch.save(model, model_filename)
-
-        return
+            traced_model_ = torch.jit.trace(model.to(device_), sample_)
+            torch.jit.save(traced_model_, model_path_)
+        print(f"Saving {mode_.value} torch model as file:", model_path_)
+    elif mode_ == AutoForgeModuleSaveMode.MODEL_STATE_DICT:
+        print("Saving state dict of torch model as file:", model_path_)
+        torch.save(model.state_dict(), model_path_)
+    else:
+        print("Saving torch model as file:", model_path_)
+        torch.save(model, model_path_)
 
 
 # %% Function to load model state into empty model- 04-05-2024, updated 11-06-2024
 def LoadModel(model: torch.nn.Module | None, 
-              model_filename: str, 
+              model_filename: str | os.PathLike[str],
               load_as_traced: bool = False, 
               load_strict : bool = False) -> torch.nn.Module:
+    """Load a saved model or restore weights into a supplied model.
 
-    # Check if input name has extension
-    modelNameCheck, extension = os.path.splitext(str(model_filename))
+    Args:
+        model: Model that receives the weights, or None to load a complete model.
+        model_filename: Checkpoint path, with an optional .pt or .pth suffix.
+        load_as_traced: Load a TorchScript or torch.export model.
+        load_strict: Require matching keys when restoring weights.
 
-    # TODO improve this section of LoadModel using enumeration class
-    if extension != '.pt' and extension != '.pth':
-        if load_as_traced:
-            extension = '.pt'
-        else:
-            extension = '.pth'
-    else:
-        extension = ''
+    Returns:
+        Module ready for inference. Dynamo exports load as inference-only modules.
+        Their ``.train()`` and ``.eval()`` methods raise ``NotImplementedError``.
 
-    # Contatenate file path
-    model_filepath = model_filename + extension
+    Raises:
+        FileNotFoundError: If the checkpoint path does not exist.
+        RuntimeError: If the model or strict weight loading fails.
+        ValueError: If the checkpoint does not contain a recognized model or weights.
+    """
+    # Append the implied suffix to paths without a recognized extension.
+    model_filepath_ = os.fspath(model_filename)
+    _, extension_ = os.path.splitext(model_filepath_)
+    if extension_ not in (".pt", ".pth"):
+        model_filepath_ += ".pt" if load_as_traced else ".pth"
 
-    if not (os.path.isfile(model_filepath)):
-        raise FileNotFoundError('No file found at:', model_filepath)
+    if not os.path.isfile(model_filepath_):
+        raise FileNotFoundError('No file found at:', model_filepath_)
 
     if load_as_traced:
-        print('Loading traced model from filename: ', model_filepath)
-        # Load traced model using torch.jit
+        print('Loading traced model from filename: ', model_filepath_)
 
         if model is not None:
             print('\033[38;5;208mload_as_traced is specified as true, but model has been provided. Model will be overwritten by checkpoint load.\033[0m')
 
-        model = torch.jit.load(model_filepath)
+        # Try both trace formats because SaveModel gives them the same suffix.
+        try:
+            model = torch.jit.load(model_filepath_)
+        except RuntimeError as trace_error_:
+            try:
+                # Use the inference graph as exported, since it cannot switch to eval mode.
+                exported_model_: torch.nn.Module = torch.export.load(model_filepath_).module()
+            except (BadZipFile, KeyError) as export_error_:
+                raise trace_error_ from export_error_
+            return exported_model_
 
         if model is None:
             raise ValueError('Model loaded from file failed: found to be None.')
@@ -193,11 +152,11 @@ def LoadModel(model: torch.nn.Module | None,
         return model.eval()
     
     else:
-        print(f'Loading model, load_strict={load_strict}, from file: {model_filepath}')
+        print(f'Loading model, load_strict={load_strict}, from file: {model_filepath_}')
 
         if model is not None:
             print("Selected mode: 'state dict only'.")
-            loaded_model_ = torch.load(model_filepath, map_location="cpu", weights_only=False)
+            loaded_model_ = torch.load(model_filepath_, map_location="cpu", weights_only=False)
 
             # Handle different input formats (state dict only, model with state dict)
             if hasattr(loaded_model_, "state_dict"):
@@ -238,7 +197,7 @@ def LoadModel(model: torch.nn.Module | None,
                 
         else:
             print("Selected mode: 'model with state dict'.")
-            model = torch.load(model_filepath, 
+            model = torch.load(model_filepath_,
                                map_location='cpu', 
                                weights_only=False)
             
@@ -283,5 +242,3 @@ def ValidateDictLoading(model: torch.nn.Module | torch.nn.ModuleDict | torch.nn.
 
     else:
         print("All model parameters are correctly loaded.")
-
-

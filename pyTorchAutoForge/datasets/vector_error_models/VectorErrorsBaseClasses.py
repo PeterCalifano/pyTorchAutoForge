@@ -1,3 +1,5 @@
+"""Random error models for keyed 1D vectors, and the module that applies them to a batch."""
+
 from dataclasses import dataclass, field
 from typing import TypeAlias, Callable, Sequence, cast
 import torch
@@ -7,9 +9,12 @@ from enum import Enum
 from pyTorchAutoForge.datasets.LabelsClasses import PTAF_Datakey
 
 ValueType: TypeAlias = float | int | torch.Tensor | np.ndarray
+NdArrayOrTensor: TypeAlias = torch.Tensor | np.ndarray
 
 
 class DistributionType(Enum):
+    """Distribution an error is drawn from."""
+
     GAUSSIAN = 0
     POISSON = 1
     UNIFORM = 2
@@ -42,7 +47,7 @@ class UniformParams:
 
 @dataclass(frozen=True, slots=True)
 class NegExponentialParams:
-    """Parameters for NegExponential noise."""
+    """Parameters for negated exponential noise: samples are zero or negative, with mean -1/rate."""
 
     rate: ValueType
 
@@ -74,13 +79,11 @@ class Vector1dErrorModel:
                         torch.dtype], torch.Tensor] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        """
-        __post_init__ _summary_
+        """Check the parameters, normalize the targets and select the sampler.
 
-        _extended_summary_
-
-        :raises ValueError: _description_
-        :raises TypeError: _description_
+        Raises:
+            ValueError: If the error type, a parameter value or a target key is not valid.
+            TypeError: If the parameters do not match the error type, or a value has the wrong type.
         """
         type_map = {
             DistributionType.GAUSSIAN: GaussianParams,
@@ -119,6 +122,16 @@ class Vector1dErrorModel:
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
+        """Draw one error sample.
+
+        Args:
+            shape: Shape of the sample. None uses the shape of the model.
+            device: Device of the sample. None uses the CPU.
+            dtype: Data type of the sample. None uses float32.
+
+        Returns:
+            Error values, drawn independently for each element.
+        """
         sample_shape = self.shape if shape is None else shape
         if device is None:
             device = torch.device("cpu")
@@ -241,6 +254,18 @@ class Vector1dErrorStackModel:
     def apply(
         self, values: torch.Tensor, return_error: bool = False
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Add the errors of all models to a vector or a batch of vectors.
+
+        Args:
+            values: Tensor whose last dimension follows the layout of the keys. It is not modified.
+            return_error: Also return the total error.
+
+        Returns:
+            The perturbed values, or a pair of perturbed values and total error.
+
+        Raises:
+            ValueError: If the last dimension does not match the total size of the keys.
+        """
         if values.shape[-1] != self._total_size:
             raise ValueError(
                 f"Expected last dimension size {self._total_size} based on keys, "
@@ -297,20 +322,102 @@ class Vector1dErrorStackModel:
         return indices
 
 
+@dataclass(frozen=True, slots=True)
+class Vector1dAugmentationConfig:
+    """Configuration of Vector1dAugmentationHelper.
+
+    Attributes:
+        keys: Layout of the vector, in order.
+        error_models: Errors to add. Errors on the same element are summed.
+        key_sizes: Size of each key. Required only when a key has no fixed size.
+        target_input_index: Position of the vector among the inputs of AugmentationsManager.
+            The helper itself does not use it.
+        strict_key_check: Raise an error if a model targets a key that is not in the layout.
+            If False, ignore that key.
+    """
+
+    keys: tuple[PTAF_Datakey | str, ...]
+    error_models: tuple[Vector1dErrorModel, ...] = ()
+    key_sizes: tuple[int, ...] | None = None
+    target_input_index: int = 1
+    strict_key_check: bool = True
+
+    def __post_init__(self) -> None:
+        """Check that target_input_index is a valid position."""
+        if not isinstance(self.target_input_index, int) or self.target_input_index < 0:
+            raise ValueError("target_input_index must be a non-negative int.")
+
+
+class Vector1dAugmentationHelper(torch.nn.Module):
+    """Torch module that adds the configured errors to a tensor or a NumPy array."""
+
+    def __init__(self, config: Vector1dAugmentationConfig) -> None:
+        """Build the error models described by the configuration."""
+        super().__init__()
+        self.config = config
+        self.error_stack = Vector1dErrorStackModel(
+            keys=config.keys,
+            error_models=config.error_models,
+            key_sizes=config.key_sizes,
+            strict_key_check=config.strict_key_check,
+        )
+        self._last_error: torch.Tensor | None = None
+
+    def forward(self, values: NdArrayOrTensor,
+                return_error: bool = False,
+                ) -> NdArrayOrTensor | tuple[NdArrayOrTensor, NdArrayOrTensor]:
+        """Add the configured errors to the last dimension of the values.
+
+        Args:
+            values: Vector or batch of vectors. It is not modified. Integers become float32.
+            return_error: Also return the error that was added.
+
+        Returns:
+            The perturbed values, or a pair of perturbed values and error. NumPy input gives
+            NumPy output.
+        """
+        values_tensor_, return_numpy_ = self._to_tensor(values)
+        output_tensor_, error_tensor_ = self.error_stack.apply(
+            values_tensor_, return_error=True)
+        self._last_error = error_tensor_.detach().clone()
+
+        output_ = self._restore_type(output_tensor_, return_numpy_)
+        if return_error:
+            return output_, self._restore_type(error_tensor_, return_numpy_)
+
+        return output_
+
+    def get_last_error(self) -> torch.Tensor | None:
+        """Return the error added by the last call, or None before the first call."""
+        return self._last_error
+
+    @staticmethod
+    def _to_tensor(values: NdArrayOrTensor) -> tuple[torch.Tensor, bool]:
+        if torch.is_tensor(values):
+            values_tensor_ = values
+            return_numpy_ = False
+        elif isinstance(values, np.ndarray):
+            values_tensor_ = torch.as_tensor(values)
+            return_numpy_ = True
+        else:
+            raise TypeError(
+                f"values must be a torch.Tensor or np.ndarray, got {type(values).__name__}"
+            )
+
+        if not torch.is_floating_point(values_tensor_):
+            values_tensor_ = values_tensor_.to(torch.float32)
+
+        return values_tensor_, return_numpy_
+
+    @staticmethod
+    def _restore_type(values: torch.Tensor, return_numpy: bool) -> NdArrayOrTensor:
+        if return_numpy:
+            return values.detach().cpu().numpy()
+        return values
+
+
 def _normalize_datakeys(keys: Sequence[PTAF_Datakey | str]) -> tuple[PTAF_Datakey, ...]:
-    """
-    _normalize_datakeys _summary_
-
-    _extended_summary_
-
-    :param keys: _description_
-    :type keys: Sequence[PTAF_Datakey  |  str]
-    :raises ValueError: _description_
-    :raises TypeError: _description_
-    :return: _description_
-    :rtype: tuple[PTAF_Datakey, ...]
-    """
-
+    """Convert key names to PTAF_Datakey. Names are not case sensitive."""
     normalized: list[PTAF_Datakey] = []
     # Iterate over input keys and normalize
     for key in keys:

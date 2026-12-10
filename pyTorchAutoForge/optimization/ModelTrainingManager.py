@@ -1920,8 +1920,6 @@ def TrainAndValidateModel(dataloaderIndex: DataloaderIndex,
     if config['loadCheckpoint'] == True:
         raise NotImplementedError(
             'Training restart from checkpoint REMOVED. Not updated with mlflow yet.')
-        model = LoadModelAtCheckpoint(
-            model, config['checkpointsInDir'], modelName, epochStart)
 
     # Move model to device if possible (check memory)
     try:

@@ -29,6 +29,7 @@ required_modules_ = (
     "myst_parser",
     "autoapi",
     "sphinx_copybutton",
+    "sphinx_design",
 )
 missing_modules_ = [
     module_name_

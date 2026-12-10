@@ -1,31 +1,33 @@
-# API Reference
+# API reference
 
-Public API pages are generated from source with `sphinx-autoapi`.
-Google-style docstrings are parsed through `sphinx.ext.napoleon`.
+Sphinx AutoAPI generates these pages from the source code. Docstrings follow the Google style.
 
-## Main Entry Points
+## Main entry points
 
-- {mod}`pyTorchAutoForge.model_building`: neural-network blocks, backbones, model assembly, and model mutation utilities.
-- {mod}`pyTorchAutoForge.datasets`: dataset containers, labels, image augmentations, and vector error models.
-- {mod}`pyTorchAutoForge.optimization`: training-manager utilities and loss functions.
-- {mod}`pyTorchAutoForge.evaluation`: model evaluation, plotting, profiling, and explainability entry points.
-- {mod}`pyTorchAutoForge.evaluation.explainability`: typed SHAP/Captum explainer subsystem.
-- {mod}`pyTorchAutoForge.api`: ONNX, TensorRT, Torch, MATLAB, TCP, runtime, and MLflow integration surfaces.
-- {mod}`pyTorchAutoForge.monitoring`: run logging helpers.
-- {mod}`pyTorchAutoForge.utils`: device, conversion, timing, and general utility helpers.
+- {mod}`pyTorchAutoForge.model_building`: network blocks, backbones, model assembly and model mutation.
+- {mod}`pyTorchAutoForge.datasets`: datasets, labels, image augmentations and error models for label vectors.
+- {mod}`pyTorchAutoForge.optimization`: the training loop and loss functions.
+- {mod}`pyTorchAutoForge.evaluation`: model evaluation, plots, profiling and explainability.
+- {mod}`pyTorchAutoForge.api`: saving and loading models, ONNX and TensorRT export and inference, MATLAB, TCP and MLflow interfaces.
+- {mod}`pyTorchAutoForge.classical_ml`: XGBoost regressors for tabular data and PySR symbolic regression.
+- {mod}`pyTorchAutoForge.monitoring`: run loggers for MLflow and TensorBoard.
+- {mod}`pyTorchAutoForge.hparams_optim`: Optuna study helpers.
+- {mod}`pyTorchAutoForge.utils`: device selection, tensor and array conversion, timing.
+- {mod}`pyTorchAutoForge.setup`: the base class of configuration dataclasses and PyTorch setup.
 
-## Explainability Shortcuts
+## Explainability shortcuts
 
-- {class}`pyTorchAutoForge.evaluation.explainability.ModelExplainer`
-- {class}`pyTorchAutoForge.evaluation.explainability.ExplainerConfig`
-- {class}`pyTorchAutoForge.evaluation.explainability.ExplainerRequest`
-- {class}`pyTorchAutoForge.evaluation.explainability.ShapExplainerConfig`
-- {class}`pyTorchAutoForge.evaluation.explainability.CaptumIntegratedGradientsConfig`
-- {class}`pyTorchAutoForge.evaluation.explainability.ExplainerResult`
+Import these names from `pyTorchAutoForge.evaluation`.
 
-See [](../model_explainer.md) for runnable usage.
+- {class}`~pyTorchAutoForge.evaluation.explainability.explainer.ModelExplainer`
+- {class}`~pyTorchAutoForge.evaluation.explainability.result.ExplainerResult`
+- {class}`~pyTorchAutoForge.evaluation.explainability.result.DeletionTestResult`
+- {func}`~pyTorchAutoForge.evaluation.explainability.groups.Patch_groups`
+- {func}`~pyTorchAutoForge.evaluation.explainability.groups.Time_groups`
 
-## Generated API Tree
+See the [model explainability guide](../model_explainer.md) for runnable examples.
+
+## Generated API tree
 
 ```{toctree}
 :maxdepth: 2

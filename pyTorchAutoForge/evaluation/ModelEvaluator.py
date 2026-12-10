@@ -127,17 +127,15 @@ class ModelEvaluator():
         os.makedirs(self.base_output_folder, exist_ok=True)
 
     def evaluateRegressor(self) -> dict:
-        """
-        evaluateRegressor _summary_
+        """Evaluate the model on the validation dataset.
 
-        _extended_summary_
+        Returns:
+            Statistics with residuals of shape (samples, outputs) and the sample
+            mean of the batch losses, if a loss function was supplied.
 
-        :raises ValueError: _description_
-        :raises ValueError: _description_
-        :raises ValueError: _description_
-        :raises ValueError: _description_
-        :return: _description_
-        :rtype: dict
+        Raises:
+            ValueError: If the loader is missing, unbatched, or empty, or a loss
+                dict has neither lossValue nor loss_value.
         """
 
         self.model.eval()
@@ -168,8 +166,14 @@ class ModelEvaluator():
         batch_size: int = tmp_dataloader.batch_size
         residuals = None
 
-        # Perform model evaluation on all batches
-        total_loss = 0.0
+        # Retain predictions only for plots that use individual samples.
+        capture_plot_samples_ = (
+            self.make_plot_predict_vs_target
+            or self.indep_variable_boxplot is not None
+            or self.indep_variable_dependenceplot is not None
+        )
+        total_loss_ = 0.0
+        loss_sample_count_ = 0
         print('\nEvaluating model on validation dataset...\n')
         with torch.no_grad():
             for batch_idx, (X, Y) in enumerate(tmp_dataloader):
@@ -189,7 +193,7 @@ class ModelEvaluator():
                 # Perform forward pass
                 Y_hat = self.model(X)
 
-                if self.make_plot_predict_vs_target:
+                if capture_plot_samples_:
 
                     if self.predicted_values is None or self.target_values is None:
                         # Initialize arrays for storing predicted values and target values
@@ -212,18 +216,21 @@ class ModelEvaluator():
                     error_per_component = Y_hat - Y
 
                 if self.loss_fcn is not None:
-                    # Compute loss for ith batch
-                    batch_loss = self.loss_fcn(Y_hat, Y)
-
-                    # Accumulate loss
-                    if isinstance(batch_loss, dict):
-                        if "loss_value" not in batch_loss.keys():
+                    # Read the batch mean from the tensor or loss dictionary.
+                    batch_loss_ = self.loss_fcn(Y_hat, Y)
+                    if isinstance(batch_loss_, dict):
+                        loss_value_ = batch_loss_.get("lossValue", batch_loss_.get("loss_value"))
+                        if loss_value_ is None:
                             raise ValueError(
-                                "Loss function must return a dictionary with 'loss_value' key or a torchTensor.")
-
-                        total_loss += batch_loss.get('loss_value')
+                                "Loss function must return a tensor or a dict with 'lossValue' or 'loss_value'."
+                            )
                     else:
-                        total_loss += batch_loss.item()
+                        loss_value_ = batch_loss_.item()
+
+                    # Weight the batch mean by the number of samples in this batch.
+                    batch_samples_ = Y.shape[0]
+                    total_loss_ += float(loss_value_) * batch_samples_
+                    loss_sample_count_ += batch_samples_
 
                 # Store residuals
                 if residuals is None:
@@ -238,12 +245,6 @@ class ModelEvaluator():
                 print(progress_info, end='\r')
 
             print('\n')
-            if self.loss_fcn is not None:
-                # Compute average loss value
-                avg_loss = total_loss/dataset_size
-            else:
-                avg_loss = None
-
             if residuals is None:
                 raise ValueError(
                     'Residuals are None. Something has gone wrong during evaluation. Cannot compute statistics.')
@@ -303,7 +304,7 @@ class ModelEvaluator():
         self.stats["error_labels"] = tuple(error_labels)[:residuals.shape[1]]
 
         if self.loss_fcn is not None:
-            self.stats['avg_loss'] = avg_loss
+            self.stats['avg_loss'] = total_loss_ / loss_sample_count_
 
         self.printAndSaveStats(self.stats,
                                output_folder=self.base_output_folder)
@@ -347,10 +348,17 @@ class ModelEvaluator():
                         unit_scalings: dict | tuple | float | None = None,
                         colours: list | None = None,
                         num_of_bins: int = 100) -> None:
-        """
-         _summary_
+        """Plot residual histograms and any requested sample plots.
 
-        _extended_summary_
+        Args:
+            entriesNames: Label for each output.
+            units: Physical unit for each output.
+            unit_scalings: Factors that convert each output to its plot units.
+            colours: Histogram color for each output.
+            num_of_bins: Number of histogram bins per output.
+
+        Raises:
+            ValueError: If a sample plot was requested before collecting predictions.
         """
 
         # Plot histograms of prediction errors
@@ -361,17 +369,24 @@ class ModelEvaluator():
                                           colours=colours,
                                           num_of_bins=num_of_bins)
 
-        # Predictions vs targets scatter plot
-        n_samples, n_outputs = self.predicted_values.shape
+        # Stop after the histograms when no plot needs the saved samples.
+        if (
+            not self.make_plot_predict_vs_target
+            and self.indep_variable_boxplot is None
+            and self.indep_variable_dependenceplot is None
+        ):
+            return
+
+        preds = self.predicted_values
+        targets = self.target_values
+        if preds is None or targets is None:
+            raise ValueError("Run evaluateRegressor() before making prediction plots.")
+        n_samples, n_outputs = preds.shape
+        errors = preds - targets
 
         # Define grid layout sizes
         n_cols = int(math.ceil(math.sqrt(n_outputs)))
         n_rows = int(math.ceil(n_outputs / n_cols))
-
-        targets = self.target_values
-        preds = self.predicted_values
-        errors = preds - targets
-        # TODO add check on values, must be assigned before this code can run!
 
         try:
             # Determine scale factors
@@ -402,15 +417,13 @@ class ModelEvaluator():
                 '\033[93mNo unit scalings provided. Using default scale factors of 1.0.\033[0m')
             unit_scale_values = None
 
-        # Scale each size of errors if unit_scalings are provided
+        # Scale temporary arrays so repeated plots use the same stored samples.
         if unit_scale_values is not None:
+            preds = preds.copy()
+            targets = targets.copy()
             preds *= unit_scale_values
             targets *= unit_scale_values
             errors *= unit_scale_values
-
-        if preds is None or targets is None:
-            raise ValueError(
-                'Predicted values or target values are None. Cannot plot results.')
 
         # OPTIONAL PLOTS
         # Optional predicted vs target scatter plot

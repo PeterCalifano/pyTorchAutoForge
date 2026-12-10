@@ -106,13 +106,8 @@ def defineModelForEval_OPNAVlimbBased() -> nn.Module:
     else:
         raise ValueError("No matching file found.")
 
-    model = ReloadModelFromOptuna(
-        evaluation_trial, {}, matching_file.replace('.pth', ''), filepath)
-    
-    device = GetDevice()
-    print('Loaded model on device: ', device)
-    
-    return model.to(device=device)
+    # The function that rebuilt a model from an Optuna trial no longer exists
+    raise NotImplementedError(f"Rebuilding the model of an Optuna trial is no longer available. Load {matching_file} directly.")
 
 class EnumFeatureMatchingType(Enum):
     SUPERPOINT_SUPERGLUE = 'SuperPoint_SuperGlue'
@@ -400,7 +395,8 @@ def main() -> None:
     tracedModelName = tracedModelSavePath + ""
 
     # Load torch traced model from file
-    torchWrapper = pyTorchAutoForge.api.matlab.TorchModelMATLABwrapper(tracedModelName)
+    from pyTorchAutoForge.api.matlab import TorchModelMATLABwrapper
+    torchWrapper = TorchModelMATLABwrapper(tracedModelName)
 
     # %% TCP SERVER INITIALIZATION
     HOST, PORT = "127.0.0.1", 50000 # Define host and port (random is ok)
