@@ -172,10 +172,15 @@ cython_debug/
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
-.vscode/browse.vc.db
-.vscode/browse.vc.db-shm
-.vscode/browse.vc.db-wal
-CONTEXT.md
+.vscode/browse.*
+
+# Local editor settings: include paths and workspace folders differ per machine
+.vscode/c_cpp_properties.json
+pyTorchAutoForge.code-workspace
+
+# Local agent context and private working notes
+CONTEXT*.md
+doc/developments/private_notes.md
 
 # Documentation ignore
 doc/_autoapi_templates/*
@@ -183,3 +188,6 @@ doc/_static/*
 
 # Telegram bot token. Keep tokens outside the repository.
 pyTorchAutoForge/api/telegram/bot_token_private.json
+
+# PySR writes its checkpoints and hall of fame to ./outputs by default
+outputs/

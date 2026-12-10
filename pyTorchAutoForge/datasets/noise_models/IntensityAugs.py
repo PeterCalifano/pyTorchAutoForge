@@ -71,9 +71,7 @@ class RandomNoiseTexturePattern(IntensityAugmentationBase2D):
         img_mask = (brightness > brightness_thr).float()
 
         # TODO implement noise patterns to apply to image patches
-
-        # Re-attach mask channel for downstream modules
-        return out_imgs
+        raise NotImplementedError("RandomNoiseTexturePattern does not apply noise patterns yet.")
 
 
 class RandomSoftBinarizeImage(IntensityAugmentationBase2D):

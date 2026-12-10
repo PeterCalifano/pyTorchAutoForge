@@ -83,13 +83,34 @@ class StopParsingAction(argp.Action):
 
 ###################################################
 # %% PTAF Optimization and Hyperparameters tuning modules parser
+
+def _Parse_boolean(value: str) -> bool:
+    """Parse a case-insensitive boolean option.
+
+    Args:
+        value: One of true, false, 1, 0, yes, or no.
+
+    Returns:
+        Boolean represented by the option.
+
+    Raises:
+        argparse.ArgumentTypeError: If the option is not a recognized boolean.
+    """
+    # Match the accepted spellings after normalizing case.
+    normalized_ = value.strip().lower()
+    if normalized_ in ("true", "1", "yes"):
+        return True
+    if normalized_ in ("false", "0", "no"):
+        return False
+    raise argp.ArgumentTypeError("Expected true/false, 1/0, or yes/no.")
+
+
 PTAF_training_parser = ModelOptimizationParser(
     description="CLI configuration options for pyTorchAutoForge Optimization and Hyperparameters tuning module.")
 
 PTAF_training_parser.add_argument(
     '--config_file', type=str, default=None,
-    action=StopParsingAction,
-    help='Path to the configuration file; stops further argument parsing if provided')
+    help='Path to a training configuration file for the caller to load. --num_epochs is still required.')
 
 # Parser base arguments
 # Dataset processing
@@ -131,7 +152,7 @@ PTAF_training_parser.add_argument(
 
 # Keep best strategy
 PTAF_training_parser.add_argument(
-    '--keep_best', type=bool, default=True, help='Keep the best model during training')
+    '--keep_best', type=_Parse_boolean, default=True, help='Keep the best model during training')
 
 ## Tracking and storage
 # Checkpoint path
@@ -153,7 +174,7 @@ PTAF_training_parser.add_argument('--device', type=str, default=None,
                                   help='Device to use for training (e.g., "cuda" or "cpu")')
 
 PTAF_training_parser.add_argument(
-    '--save_sample_predictions', type=bool, default=True, help='Save sample predictions during training')
+    '--save_sample_predictions', type=_Parse_boolean, default=True, help='Save sample predictions during training')
 
 ## Hyperparameters tuning
 PTAF_training_parser.add_argument('--auto_hypertuning', action='store_true',

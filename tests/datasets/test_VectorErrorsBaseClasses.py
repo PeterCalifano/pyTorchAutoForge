@@ -1,10 +1,13 @@
 import pytest
+import numpy as np
 import torch
 
 from pyTorchAutoForge.datasets.LabelsClasses import PTAF_Datakey
 from pyTorchAutoForge.datasets.vector_error_models.VectorErrorsBaseClasses import (
     Vector1dErrorModel,
     Vector1dErrorStackModel,
+    Vector1dAugmentationConfig,
+    Vector1dAugmentationHelper,
     DistributionType,
     GaussianParams,
     PoissonParams,
@@ -162,6 +165,64 @@ def test_return_error_shapes() -> None:
 
     assert out.shape == values.shape
     assert err.shape == values.shape
+
+
+def test_vector_augmentation_helper_torch_return_error() -> None:
+    model = _uniform_model(
+        low=1.5,
+        high=1.5,
+        target_keys=(PTAF_Datakey.RANGE_TO_COM,),
+    )
+    helper = Vector1dAugmentationHelper(
+        Vector1dAugmentationConfig(
+            keys=(PTAF_Datakey.BBOX_XYWH, PTAF_Datakey.RANGE_TO_COM),
+            error_models=(model,),
+        )
+    )
+    values = torch.zeros((2, 5), dtype=torch.float32)
+
+    out, err = helper(values, return_error=True)
+
+    expected_err = torch.zeros_like(values)
+    expected_err[:, 4] = 1.5
+    assert torch.allclose(err, expected_err)
+    assert torch.allclose(out, expected_err)
+    assert helper.get_last_error() is not None
+    assert torch.allclose(helper.get_last_error(), expected_err)
+
+
+def test_vector_augmentation_helper_numpy_roundtrip() -> None:
+    model = _uniform_model(
+        low=2.0,
+        high=2.0,
+        target_keys=(PTAF_Datakey.BBOX_XYWH,),
+        target_indices=(0, 2),
+    )
+    helper = Vector1dAugmentationHelper(
+        Vector1dAugmentationConfig(
+            keys=(PTAF_Datakey.BBOX_XYWH,),
+            error_models=(model,),
+        )
+    )
+    values = np.zeros((3, 4), dtype=np.float32)
+
+    out = helper(values)
+
+    assert isinstance(out, np.ndarray)
+    expected = np.zeros_like(values)
+    expected[:, 0] = 2.0
+    expected[:, 2] = 2.0
+    assert np.allclose(out, expected)
+    assert helper.get_last_error() is not None
+    assert torch.allclose(helper.get_last_error(), torch.from_numpy(expected))
+
+
+def test_vector_augmentation_config_rejects_negative_target_index() -> None:
+    with pytest.raises(ValueError):
+        Vector1dAugmentationConfig(
+            keys=(PTAF_Datakey.BBOX_XYWH,),
+            target_input_index=-1,
+        )
 
 
 def test_param_validation_gaussian_std_negative() -> None:

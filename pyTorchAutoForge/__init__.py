@@ -23,12 +23,15 @@ _SUBPACKAGES: tuple[str, ...] = (
     "evaluation",
     "datasets",
     "setup",
+    "monitoring",
+    "classical_ml",
 )
 _PACKAGE_DIR = Path(__file__).resolve().parent
 _WARNED_IMPORTS: set[tuple[str, str]] = set()
 
 
 def _extract_all_symbols(init_file: Path) -> tuple[str, ...]:
+    """Read the literal ``__all__`` of a subpackage without importing it."""
     if not init_file.exists():
         return ()
 
@@ -58,7 +61,10 @@ def _extract_all_symbols(init_file: Path) -> tuple[str, ...]:
 
 
 def _build_symbol_map() -> dict[str, str]:
+    """Build lazy-export map from symbol name to owning subpackage."""
     symbol_to_subpackage_: dict[str, str] = {}
+
+    # Register each subpackage name and its public symbols for lazy access.
     for subpackage_ in _SUBPACKAGES:
         symbol_to_subpackage_[subpackage_] = subpackage_
         exported_symbols_ = _extract_all_symbols(
@@ -79,12 +85,11 @@ except PackageNotFoundError:
     __version__ = "unknown"
 
 
-def _warn_missing_dependency_once(
-    *,
-    symbol_name: str,
-    subpackage_name: str,
-    import_error: ImportError,
-) -> None:
+def _warn_missing_dependency_once(*, symbol_name: str,
+                                  subpackage_name: str,
+                                  import_error: ImportError,
+                                  ) -> None:
+    """Emit one warning per missing dependency and requested symbol."""
     missing_dep_name_ = getattr(import_error, "name", "") or "<unknown>"
     warning_key_ = (symbol_name, missing_dep_name_)
     if warning_key_ in _WARNED_IMPORTS:
@@ -101,6 +106,7 @@ def _warn_missing_dependency_once(
 
 
 def __getattr__(name: str) -> Any:
+    """Resolve top-level exports lazily on first access."""
     subpackage_name_ = _SYMBOL_TO_SUBPACKAGE.get(name)
     if subpackage_name_ is None:
         raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
@@ -125,4 +131,5 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
+    """Return dynamic dir listing including lazy exports."""
     return sorted(set(globals().keys()) | set(__all__) | {"__version__"})

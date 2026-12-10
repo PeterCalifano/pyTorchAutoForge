@@ -117,15 +117,16 @@ class ResultsPlotterHelper():
         else:
             mean_errors = None
 
-        # Assumes that the number of entries is always smaller that the number of samples
-        num_of_entries = min(prediction_errors.shape) 
+        # Use the output dimension even when a batch has fewer samples than outputs.
+        num_of_entries = prediction_errors.shape[1]
         grid_cols = int(np.ceil(np.sqrt(num_of_entries)))
         grid_rows = int(np.ceil(num_of_entries / grid_cols))
 
-        # Create combined figure and axes
+        # Keep an array of axes for single-output plots.
         fig, axes = plt.subplots(grid_rows, 
                                  grid_cols, 
-                                 figsize=(grid_cols * 10, grid_rows * 10))
+                                 figsize=(grid_cols * 10, grid_rows * 10),
+                                 squeeze=False)
         axes = axes.flatten()
 
         # COLOURS: Check that number of colours is equal to number of entries
@@ -143,8 +144,9 @@ class ResultsPlotterHelper():
 
         elif (colours == None and self.colours == []) or override_condition:
             if self.backend_module == backend_module.MATPLOTLIB:
-                # Get colour palette from matplotlib
-                colours = plt.cm.get_cmap('viridis', num_of_entries)
+                # Sample the colormap once per output to build an indexable palette.
+                colormap_ = plt.get_cmap("viridis", num_of_entries)
+                colours = list(colormap_(np.arange(num_of_entries)))
 
             elif self.backend_module == backend_module.SEABORN:
                 # Get colour palette from seaborn

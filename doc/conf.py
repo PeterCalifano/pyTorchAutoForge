@@ -43,6 +43,7 @@ extensions = [
     "sphinx.ext.todo",
     "sphinx.ext.viewcode",
     "sphinx_copybutton",
+    "sphinx_design",
     "autoapi.extension",
 ]
 
@@ -86,7 +87,7 @@ napoleon_include_special_with_doc = False
 napoleon_use_admonition_for_examples = False
 napoleon_use_admonition_for_notes = False
 napoleon_use_admonition_for_references = False
-napoleon_use_ivar = False
+napoleon_use_ivar = True
 napoleon_use_param = True
 napoleon_use_rtype = True
 napoleon_preprocess_types = True
@@ -126,12 +127,30 @@ intersphinx_mapping = {
 
 html_theme = "pydata_sphinx_theme"
 html_logo = "assets/ptaf_logo_small.jpg"
+html_favicon = "assets/ptaf_logo_small.jpg"
 html_static_path = ["_static"]
+html_css_files = ["custom.css"]
 html_title = "pyTorchAutoForge"
+# The edit button of each page replaces the link to the page source
+html_show_sourcelink = False
+html_context = {
+    "github_user": "PeterCalifano",
+    "github_repo": "pyTorchAutoForge",
+    "github_version": "main",
+    "doc_path": "doc",
+}
 html_baseurl = os.environ.get("PTAF_DOC_BASE_URL", "")
 doc_version = os.environ.get("PTAF_DOC_VERSION", "stable")
 switcher_json_url = os.environ.get("PTAF_DOC_SWITCHER_JSON_URL", "_static/switcher.json")
 html_theme_options = {
+    "logo": {"text": "pyTorchAutoForge", "alt_text": "pyTorchAutoForge logo"},
+    "use_edit_page_button": True,
+    # Generated API pages have no source file to edit
+    "secondary_sidebar_items": {
+        "*": ["page-toc", "edit-this-page"],
+        "api/*": ["page-toc", "edit-this-page"],
+        "api/generated/**": ["page-toc"],
+    },
     "show_toc_level": 2,
     "navbar_align": "left",
     "navigation_depth": 3,

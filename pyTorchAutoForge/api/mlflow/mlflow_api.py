@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-import time
 import sys
 import mlflow
 from dataclasses import is_dataclass, MISSING, field, dataclass, fields
@@ -34,32 +33,20 @@ def _serialize_dataclass(dataclass_obj: object) -> dict:
 # %% Auxiliary functions for mlflow tracking API
 
 
-def StartMLflowUI(port: int = 8080):
+def StartMLflowUI(port: int = 8080) -> subprocess.Popen[bytes]:
+    """Start the MLflow UI in a child process.
+
+    Args:
+        port: TCP port on which the UI should listen.
+
+    Returns:
+        Process handle, available before the UI starts listening.
+
+    Raises:
+        OSError: If the MLflow command cannot be started.
     """
-    StartMLflowUI _summary_
-
-    _extended_summary_
-
-    :param port: _description_, defaults to 8080
-    :type port: int, optional
-    :raises RuntimeError: _description_
-    :return: _description_
-    :rtype: _type_
-    """
-
-    # Start MLflow UI
-    os.system('mlflow ui --port ' + str(port))
-    process = subprocess.Popen(['mlflow', 'ui', '--port ' + f'{port}', '&'],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    print(f'MLflow UI started with PID: {process.pid}, on port: {port}')
-    time.sleep(1)  # Ensure the UI has started
-
-    if process.poll() is None:
-        print('MLflow UI is running OK.')
-    else:
-        raise RuntimeError('MLflow UI failed to start. Run stopped.')
-
-    return process
+    # Inherit stdout and stderr so logging can proceed without a pipe reader.
+    return subprocess.Popen(["mlflow", "ui", "--port", str(port)])
 
 
 def RecursiveLogParamsInDict(log_dict: dict | object, 

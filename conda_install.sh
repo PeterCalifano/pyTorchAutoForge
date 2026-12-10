@@ -51,7 +51,7 @@ Install:
       --with-classical-ml      Add classical-ml extra
       --with-xgboost           Add xgboost extra
       --with-pysr              Add pysr extra
-      --build-docs             Build MkDocs after install
+      --build-docs             Build Sphinx documentation after install
       --check                  Run tests/.configuration/test_env.py after install
 
 ARM / Jetson:

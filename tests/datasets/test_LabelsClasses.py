@@ -243,6 +243,36 @@ def test_to_yaml_uses_yaml_aliases():
     assert "ui32HeatmapSize" in yaml_dict["kpts_heatmaps"]
 
 
+def test_missing_fields_of_a_label_file_keep_their_defaults(tmp_path):
+    file_path = tmp_path / "labels.yaml"
+    file_path.write_text("""
+geometric: {dDistanceToObjCentre: 1250000, dCentreOfFigure: [510.25, 380.5]}
+auxiliary: {dPhaseAngleInDeg: 73.5}
+""")
+    labels = LabelsContainer.load_from_yaml(file_path)
+
+    # Fields in the file
+    assert labels.geometric.distance_to_obj_centre == 1250000.0
+    assert labels.geometric.centre_of_figure == (510.25, 380.5)
+    assert labels.auxiliary.phase_angle_in_deg == 73.5
+
+    # Fields that are not in the file keep their defaults. Before the fix they took the value of the previous field.
+    assert labels.geometric.ui32_image_size == (0, 0)
+    assert labels.geometric.length_units == ""
+    assert labels.geometric.obj_apparent_size_in_pix == 0.0
+    assert labels.auxiliary.light_direction_rad_angle_from_x == -1.0
+    assert labels.kpts_heatmaps == KptsHeatmapsLabels()
+
+    # The same labels come back after saving
+    labels.save_to_yaml(str(file_path))
+    assert LabelsContainer.load_from_yaml(file_path) == labels
+
+    # A YAML file of another kind raises an error instead of giving labels with default values
+    file_path.write_text("camera: {focal_length: 35.0}")
+    with pytest.raises(ValueError, match="No field of LabelsContainer"):
+        LabelsContainer.load_from_yaml(file_path)
+
+
 def test_from_dict_with_yaml_aliases_converts_types():
     data = {
         "geometric": {

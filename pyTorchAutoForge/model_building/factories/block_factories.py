@@ -1,4 +1,6 @@
 from multiprocessing import pool
+# Import torch before its submodules. Otherwise two threads that import at the same time can each load half of it.
+import torch
 import torch.nn as nn
 from typing import Literal
 

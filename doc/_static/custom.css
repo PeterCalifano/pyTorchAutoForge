@@ -1,0 +1,4 @@
+/* Break long dotted module names in API page titles instead of letting them overflow the page */
+.bd-article h1 {
+    overflow-wrap: anywhere;
+}

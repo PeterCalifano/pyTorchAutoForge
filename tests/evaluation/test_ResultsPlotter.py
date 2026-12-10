@@ -1,3 +1,4 @@
+import matplotlib.pyplot as plt
 import pytest
 import numpy as np
 import os
@@ -83,3 +84,27 @@ def test_save_figs(setup_plotter):
     plotter.histPredictionErrors(stats=plotter.loaded_stats)
     assert os.path.isdir(plotter.output_folder)
     assert os.path.isfile(os.path.join(plotter.output_folder, "prediction_errors_all_components.png"))
+
+
+@pytest.mark.parametrize("expected_means", [(1.0,), (1.0, 12.0)])
+def test_matplotlib_histogram_uses_generated_palette(
+    tmp_path: Path, expected_means: tuple[float, ...],
+) -> None:
+    # Exercise one axis and multiple axes with nonoverlapping ranges.
+    plotter_ = ResultsPlotterHelper(
+        backend_module_=backend_module.MATPLOTLIB,
+        config=ResultsPlotterConfig(output_folder=str(tmp_path), save_figs=True, colours=[]),
+    )
+    stats_ = {
+        "prediction_err": np.array([[0.0, 9.0], [1.0, 12.0], [2.0, 15.0]])[:, :len(expected_means)],
+        "mean_prediction_err": np.array(expected_means),
+    }
+
+    try:
+        plotter_.histPredictionErrors(stats=stats_, num_of_bins=3)
+        plot_path_ = tmp_path / "prediction_errors_all_components.png"
+        assert plot_path_.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        mean_lines_ = [np.asarray(line_.get_xdata())[0] for ax_ in plt.gcf().axes for line_ in ax_.lines]
+        assert mean_lines_ == list(expected_means)
+    finally:
+        plt.close()

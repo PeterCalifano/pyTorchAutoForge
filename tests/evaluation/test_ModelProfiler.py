@@ -1,3 +1,6 @@
+import json
+from pathlib import Path
+
 import numpy as np
 import torch
 import pytest
@@ -42,28 +45,18 @@ def test_invalid_input(dummy_model):
     with pytest.raises(TypeError):
         ModelProfilerHelper(dummy_model, {"invalid": "input"})
 
-def test_export_trace(tmp_path, dummy_model, monkeypatch):
-    # Test that the profiler attempts to export a chrome trace when output filename is provided.
-    outfile = str(tmp_path / "trace.json")
-    profiler = ModelProfilerHelper(dummy_model, (2, 3), output_prof_filename=outfile)
-    
-    # Prepare a flag to check whether export_chrome_trace gets called.
-    trace_exported = {"called": False}
-    def fake_export_chrome_trace(path):
-        trace_exported["called"] = True
-        # Do nothing instead of writing a file.
-    
-    # Run the profiler and monkeypatch the export_chrome_trace method on the returned profile object.
-    original_run_prof = profiler.run_prof
-    def fake_run_prof(*args, **kwargs):
-        prof = original_run_prof(*args, **kwargs)
-        setattr(prof, "export_chrome_trace", fake_export_chrome_trace)
-        prof.export_chrome_trace(profiler.output_prof_filename)
-        return prof
-    monkeypatch.setattr(profiler, "run_prof", fake_run_prof)
-    
-    profiler.run_prof()
-    assert trace_exported["called"] == True
+def test_export_trace(tmp_path: Path, dummy_model: DummyModel) -> None:
+    trace_path_ = tmp_path / "trace.json"
+    profiler_ = ModelProfilerHelper(
+        dummy_model, torch.ones(2, 3), device="cpu",
+        activities=(torch.profiler.ProfilerActivity.CPU,), output_prof_filename=str(trace_path_),
+    )
+    profiler_.run_prof()
+
+    # Read the trace and check that it contains the profiled forward pass.
+    assert trace_path_.is_file()
+    trace_ = json.loads(trace_path_.read_text(encoding="utf-8"))
+    assert any(event_.get("name") == "model_inference" for event_ in trace_["traceEvents"])
 
 
 def test_profiler_with_numpy_dump_trace(dummy_model):
@@ -81,6 +74,22 @@ def test_profiler_with_numpy_dump_trace(dummy_model):
     # Clean up
     os.remove(outfile)
 
+
+
+def test_run_prof_records_configured_shapes_on_indexed_cpu() -> None:
+    # Use an indexed device to exercise table sorting without CUDA.
+    profiler_ = ModelProfilerHelper(
+        torch.nn.Linear(3, 2, bias=True), torch.ones(2, 3), device="cpu:0",
+        activities=(torch.profiler.ProfilerActivity.CPU,), record_shapes=True,
+    )
+    result_ = profiler_.run_prof()
+
+    # Verify the profiled operation received the sample, weight, and bias shapes.
+    linear_ = next(
+        event_ for event_ in result_.key_averages(group_by_input_shape=True)
+        if event_.key == "aten::linear"
+    )
+    assert linear_.input_shapes == [[2, 3], [2, 3], [2]]
 
 
 if __name__ == '__main__':

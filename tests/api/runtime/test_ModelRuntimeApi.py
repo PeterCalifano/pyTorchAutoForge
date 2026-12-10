@@ -66,18 +66,20 @@ def test_model_runtime_api_tensorrt_forward_delegates_to_tensorrt_api() -> None:
 
 
 def test_model_runtime_api_forward_dispatch_with_enum_and_string() -> None:
-    runtime_api = ModelRuntimeApi()
+    from pyTorchAutoForge.api import ModelRuntimeApi as PublicModelRuntimeApi
+
+    runtime_api_ = PublicModelRuntimeApi()
     fake_onnx_api = FakeOnnxApi()
     fake_tensorrt_api = FakeTensorrtApi()
-    runtime_api._onnx_api = fake_onnx_api
-    runtime_api._tensorrt_api = fake_tensorrt_api
+    runtime_api_._onnx_api = fake_onnx_api
+    runtime_api_._tensorrt_api = fake_tensorrt_api
 
-    output_onnx = runtime_api.forward(
+    output_onnx = runtime_api_.forward(
         backend=RuntimeBackend.ONNX,
         model_inputs=torch.randn(1, 3),
         onnx_model=onnx.ModelProto(),
     )
-    output_tensorrt = runtime_api.forward(
+    output_tensorrt = runtime_api_.forward(
         backend="tensorrt",
         model_inputs=torch.randn(1, 3),
         engine_bytes=b"serialized_engine",

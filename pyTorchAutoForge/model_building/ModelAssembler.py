@@ -69,7 +69,7 @@ class ModelAssembler(nn.Module):
     # DEVNOTE: behaviour for each type is TBC
     def __init__(self, 
                  device: torch.device | str | None= None,  
-                 *args: AutoForgeModule | nn.Module | nn.ModuleList | nn.ModuleDict):
+                 *args: AutoForgeModule | nn.Module | nn.ModuleList | nn.ModuleDict) -> None:
         super().__init__()
 
         self.device = device if device is not None else GetDeviceMulti()
@@ -92,7 +92,6 @@ class ModelAssembler(nn.Module):
                     setattr(self, module_name, module)
             else:
                 raise TypeError(f"Module type {type(module)} is not supported")
-        return self
 
     def forward(self, X):
         pass # TODO --> Optional

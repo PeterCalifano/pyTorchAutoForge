@@ -176,6 +176,13 @@ class EfficientNetConfig(FeatureExtractorConfig):
             self.feature_tapping_channel_input_size = {str(
                 i): feature_tapping_channel_out[i] for i in range(len(feature_tapping_channel_out))}
 
+# Register the builder here and not in efficient_net.py, because the factory must also work if nobody imported that module.
+@FeatureExtractorFactory.register
+def _(model_cfg: EfficientNetConfig) -> nn.Module:
+    from pyTorchAutoForge.model_building.backbones.efficient_net import EfficientNetBackbone
+
+    return EfficientNetBackbone(model_cfg)
+
 ### ResNet
 @dataclass
 class ResNetConfig(FeatureExtractorConfig):

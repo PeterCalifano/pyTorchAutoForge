@@ -1,143 +1,121 @@
-# Getting Started
+# Getting started
 
-This page covers first install, local development setup, and basic validation.
+This page shows how to install pyTorchAutoForge (PTAF), check the installation, and set up a development
+environment.
 
-## Install From PyPI
+## Requirements
 
-Use this path when you only need the released library:
+- Python 3.10 or newer. `conda_install.sh` creates environments with Python 3.12.
+- Linux. The package metadata and the CI target Linux only.
+- PyTorch. On x86_64, pip installs `torch>=2.7,<2.12` and `torchvision` together with PTAF. On ARM boards such as
+  the Jetson Orin, pip skips them: install the PyTorch wheels for your board first.
+
+## Install from PyPI
 
 ```bash
 python -m pip install pyTorchAutoForge
 ```
 
-Optional feature groups are explicit:
+This installs the core package. Add optional packages with extras:
 
 ```bash
-python -m pip install "pyTorchAutoForge[explain]"
-python -m pip install "pyTorchAutoForge[classical-ml]"
+python -m pip install "pyTorchAutoForge[explain,classical-ml]"
 ```
 
-`explain` installs SHAP and Captum support. `classical-ml` installs optional XGBoost and PySR wrappers.
+| Extra | Installs | Needed for |
+| --- | --- | --- |
+| `explain` | `shap`, `captum` | model explainers in `pyTorchAutoForge.evaluation` |
+| `explain-shap` | `shap` | SHAP explainers only |
+| `explain-captum` | `captum` | Captum explainers only |
+| `explain-interactions` | `shapiq` | interaction values in `ModelExplainer` |
+| `xgboost` | `xgboost` | `XGBoostTabularDataRegressor` |
+| `pysr` | `pysr` | PySR symbolic regression |
+| `classical-ml` | `xgboost`, `pysr` | both classical-ML backends |
+| `cuda_all` | `pynvml` (x86_64 only) | GPU memory checks in `GetDeviceMulti` |
+| `test` | `coverage`, `pytest-cov` | coverage reports |
+| `docs` | Sphinx and its extensions | building this documentation |
 
-## Install From Source
+`import pyTorchAutoForge` loads neither the optional packages nor PyTorch. Each subpackage is imported the first
+time you use one of its names. Code that needs a missing optional package raises `ImportError` when it runs, and
+the message names the extra to install.
 
-Use this path for local development or when testing unreleased changes:
+## Install from source
+
+Use an editable install to work on PTAF or to test unreleased changes:
 
 ```bash
-git clone git@github.com:PeterCalifano/pyTorchAutoForge.git
+git clone https://github.com/PeterCalifano/pyTorchAutoForge.git
 cd pyTorchAutoForge
-python -m pip install -e .
-```
-
-Install development extras:
-
-```bash
 python -m pip install -e ".[test,docs]"
 ```
 
-Install documentation and explainer extras together:
+### Conda environment
+
+`conda_install.sh` creates or reuses a conda environment and installs PTAF in it. This command creates the
+environment `autoforge` with Python 3.12 and installs PTAF in editable mode with the test and docs extras:
 
 ```bash
-python -m pip install -e ".[test,docs,explain]"
+./conda_install.sh --create-env --editable --with-test --with-docs
 ```
 
-## Conda Development Environment
+Main options:
 
-Recommended local environment name: `autoforge`.
+- `-n NAME` selects the environment. The default is `$CONDA_ENV`, or `autoforge` if that is not set.
+- `--create-env` creates the environment if it does not exist. Without it, the script stops if the environment is
+  missing.
+- `--python-version VERSION` sets the Python version of a new environment.
+- `--extras test,docs,explain` adds extras by name. Each `--with-*` flag adds one extra.
+- `--build-docs` builds the documentation after the install. `--check` runs `tests/.configuration/test_env.py`.
+
+On a Jetson, pass the wheels for the board:
 
 ```bash
-conda create -n autoforge python=3.12
-conda activate autoforge
-python -m pip install --upgrade pip
-python -m pip install -e ".[test,docs]"
+./conda_install.sh --jetson \
+    --pytorch-url <torch-wheel-or-url> \
+    --torchvision-url <torchvision-wheel-or-url>
 ```
 
-Repository scripts default to `autoforge` when no conda environment is active. To use a different active environment:
+Run `./conda_install.sh --help` for all options.
 
-```bash
-conda activate my_ptaf_env
-bash doc/makedoc.sh
-```
+## Check the installation
 
-To force a specific environment:
-
-```bash
-CONDA_ENV=my_ptaf_env bash doc/makedoc.sh
-```
-
-## Verify Install
-
-Run a minimal import check:
-
-```bash
-python - <<'PY'
+```python
 import pyTorchAutoForge
+from pyTorchAutoForge import GetDevice
 
-print("pyTorchAutoForge import ok")
-PY
+print(pyTorchAutoForge.__version__)
+print(GetDevice())
 ```
 
-Expected output:
+The first line is the installed version. The second is the device PTAF would use: `cuda:0`, `mps` or `cpu`.
 
-```text
-pyTorchAutoForge import ok
-```
+## Run the tests
 
-Check PyTorch availability separately:
+`run_tests.sh` runs pytest with the Python of a conda environment. Pass pytest arguments after `--`:
 
 ```bash
-python - <<'PY'
-import torch
-
-print(torch.__version__)
-print("CUDA available:", torch.cuda.is_available())
-PY
+./run_tests.sh -e autoforge -- -q
 ```
 
-## Run Tests
+See [Testing](testing.md) for the script options, the opt-in markers and coverage.
 
-Default local test run:
+## Build the documentation
+
+`doc/makedoc.sh` builds the HTML pages into `site/`:
 
 ```bash
-./run_tests.sh -- -q
+bash doc/makedoc.sh       # build
+bash doc/makedoc.sh -s    # build and treat warnings as errors
+bash doc/makedoc.sh -a    # build, then serve at http://127.0.0.1:8000
 ```
 
-Use another conda environment:
+`-h HOST` and `-p PORT` change the address of the server. The script uses the conda environment named in
+`$CONDA_ENV`, else the active environment, else `autoforge`. If a docs package is missing, it installs
+`doc/requirements.txt` into that environment.
 
-```bash
-./run_tests.sh -e my_ptaf_env -- -q
-```
+## Next steps
 
-Slow, GPU, and visual tests are opt-in:
-
-```bash
-./run_tests.sh -- --run-slow -q
-./run_tests.sh -- --run-gpu -q
-./run_tests.sh -- --run-visual -q
-```
-
-## Build Documentation
-
-Build the Sphinx site:
-
-```bash
-bash doc/makedoc.sh
-```
-
-Serve locally:
-
-```bash
-bash doc/makedoc.sh -a
-```
-
-Open:
-
-```text
-http://127.0.0.1:8000
-```
-
-## Next Steps
-
-- Use the API reference for model-building, datasets, optimization, evaluation, and deployment modules.
-- Use examples under `examples/` for runnable workflows.
-- Install optional extras only for the backends you need.
+- [Model building](model_building.md): blocks, template networks, backbones and adapters.
+- [Datasets](datasets.md): image datasets, labels and augmentations.
+- [Runtime and export](runtime_export.md): saving models, ONNX and TensorRT.
+- `examples/`: complete scripts, such as training a regression model in `example_RegressionSupervised.py`.

@@ -1,3 +1,4 @@
+import pytest
 import torch
 from torchvision import models
 from pyTorchAutoForge.model_building.backbones.efficient_net import EfficientNetConfig, FeatureExtractorFactory, EfficientNetBackbone
@@ -8,7 +9,7 @@ def test_efficientnet_backbone_basic():
     cfg = EfficientNetConfig(
         model_name='b0',
         input_resolution=(224, 224),
-        pretrained=True,
+        pretrained=False,
         output_size=10,
         remove_classifier=True,
         device='cpu',
@@ -37,7 +38,7 @@ def test_efficientnet_backbone_intermediatefeats():
     cfg = EfficientNetConfig(
         model_name='b0',
         input_resolution=(224, 224),
-        pretrained=True,
+        pretrained=False,
         output_size=10,
         remove_classifier=True,
         device='cpu',
@@ -65,6 +66,31 @@ def test_efficientnet_backbone_intermediatefeats():
     assert len(output_list) == 11  # Number of layers in EfficientNetB0
     # Adjust based on your model's output size
     assert output_list[-1].shape == (2, 10)
+
+
+@pytest.mark.parametrize(
+    ("pretrained", "expected_weights"),
+    [(True, models.EfficientNet_B0_Weights.IMAGENET1K_V1), (False, None)],
+)
+def test_efficientnet_selects_weights_without_downloading(
+    monkeypatch: pytest.MonkeyPatch,
+    pretrained: bool,
+    expected_weights: models.EfficientNet_B0_Weights | None,
+) -> None:
+    # Check the factory argument and return a backbone with an identity feature stage.
+    def Build_backbone(*, weights: models.EfficientNet_B0_Weights | None) -> torch.nn.Module:
+        assert weights is expected_weights
+        return torch.nn.Sequential(torch.nn.Identity(), torch.nn.Identity())
+
+    monkeypatch.setattr(models, "efficientnet_b0", Build_backbone)
+    config_ = EfficientNetConfig(
+        model_name="b0", input_resolution=(2, 2), pretrained=pretrained, output_size=None,
+        device="cpu", output_type="last", feature_tapping_output_resolution_channels=None,
+    )
+    backbone_ = EfficientNetBackbone(config_)
+    input_ = torch.ones(1, 3, 2, 2)
+
+    torch.testing.assert_close(backbone_(input_), torch.ones(1, 3, 2, 2))
 
 
 # Manual run

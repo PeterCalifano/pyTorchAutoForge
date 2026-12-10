@@ -25,8 +25,7 @@
     Notes:
         - The GetDeviceMulti function uses NVML to query GPU memory information.
         - For Jetson devices, the device selection is simplified to either CUDA or CPU.
-        - In the ReadTheDocs environment, a dummy version of GetDeviceMulti is provided
-          that always returns "cpu".
+        - The ReadTheDocs stub honors torch.device overrides and otherwise returns "cpu".
 
     Todo:
         - Improve the Jetson device detection logic for better clarity and accuracy.
@@ -53,19 +52,21 @@ else:
 
 
 def _handle_selection_override(selection_override: torch.device | str | None) -> torch.device | Literal['cuda'] | Literal['cpu'] | Literal['mps'] | Literal['xpu'] | None:
-    """
-    _handle_selection_override _summary_
+    """Resolve an explicit device selection.
 
-    _extended_summary_
+    Args:
+        selection_override: Requested device, device string, or None for auto-selection.
 
-    :param selection_override: _description_
-    :type selection_override: torch.device | str | None
-    :raises ValueError: _description_
-    :return: _description_
-    :rtype: torch.device | str | None
+    Returns:
+        The requested device, or None if no override was supplied.
+
+    Raises:
+        ValueError: If the device string is unsupported.
     """
-    if selection_override is not None and isinstance(selection_override, str):
-        # If a specific device is requested, return it directly
+    # Keep explicit torch.device selections, including their index.
+    if isinstance(selection_override, torch.device):
+        return selection_override
+    if isinstance(selection_override, str):
         if "cuda" in selection_override:
             return torch.device(selection_override)
         elif selection_override.lower() in ['cpu']:
@@ -77,6 +78,7 @@ def _handle_selection_override(selection_override: torch.device | str | None) ->
         else:
             raise ValueError(
                 f"Invalid device selection override: {selection_override}")
+    return None
 
 if not on_rtd:
     if is_jetson:
@@ -261,7 +263,7 @@ if not on_rtd:
 
                 if expected_max_vram_gb is not None and not (isinstance(expected_max_vram_gb, (float, int))):
                     raise TypeError(
-                        f"Expected expected_max_vram to be float or int, got {type(expected_max_vram_gb)} instead.")
+                        f"Expected expected_max_vram_gb to be float or int, got {type(expected_max_vram_gb)} instead.")
 
                 MIN_FREE_MEM_RATIO = 0.3
                 # Minimum free memory in GB
@@ -337,7 +339,7 @@ if not on_rtd:
 
             @functools.lru_cache(maxsize=1)
             def GetDeviceMulti(selection_override: torch.device | str | None = None,
-                               expected_max_vram: float | None = None) -> torch.device | Literal['cuda'] | Literal['cpu'] | Literal['mps'] | Literal['xpu']:
+                               expected_max_vram_gb: float | None = None) -> torch.device | Literal['cuda'] | Literal['cpu'] | Literal['mps'] | Literal['xpu']:
                 
                 selection_override = _handle_selection_override(selection_override)
                 if selection_override is not None:
@@ -356,7 +358,7 @@ else:
     @functools.lru_cache(maxsize=1)
     def GetDeviceMulti(selection_override: torch.device | str | None = None,
                        expected_max_vram_gb: float | None = None) -> torch.device | Literal['cuda'] | Literal['cpu'] | Literal['mps'] | Literal['xpu']:
-        return "cpu"    
+        return selection_override if isinstance(selection_override, torch.device) else "cpu"
 
     def GetCudaAvailability(expected_max_vram_gb: float | None = None,
                             min_mem_free_ratio: float | None = None) -> tuple[Literal[False], torch.device] | tuple[Literal[True], torch.device]:

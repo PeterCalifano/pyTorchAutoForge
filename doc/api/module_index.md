@@ -1,14 +1,12 @@
-# Module Index
+# Module index
 
-This page links generated module pages in the current public documentation
-surface. AutoAPI still owns the generated pages; this page is only a curated
-index for scanning.
+This page lists the generated module pages by area. Sphinx AutoAPI generates the pages from the source code.
 
-## Package Root
+## Package root
 
 - {mod}`pyTorchAutoForge`
 
-## Runtime And External APIs
+## Runtime and external interfaces
 
 - {mod}`pyTorchAutoForge.api`
 - {mod}`pyTorchAutoForge.api.matlab`
@@ -49,27 +47,24 @@ index for scanning.
 - {mod}`pyTorchAutoForge.datasets.vector_error_models`
 - {mod}`pyTorchAutoForge.datasets.vector_error_models.VectorErrorsBaseClasses`
 
-## Evaluation And Explainability
+## Evaluation and explainability
 
 - {mod}`pyTorchAutoForge.evaluation`
 - {mod}`pyTorchAutoForge.evaluation.ModelEvaluator`
-- {mod}`pyTorchAutoForge.evaluation.ModelExplainer`
 - {mod}`pyTorchAutoForge.evaluation.ModelProfiler`
 - {mod}`pyTorchAutoForge.evaluation.ResultsPlotter`
 - {mod}`pyTorchAutoForge.evaluation.explainability`
-- {mod}`pyTorchAutoForge.evaluation.explainability.adapters`
-- {mod}`pyTorchAutoForge.evaluation.explainability.adapters.captum_adapter`
-- {mod}`pyTorchAutoForge.evaluation.explainability.adapters.shap_adapter`
-- {mod}`pyTorchAutoForge.evaluation.explainability.configs`
 - {mod}`pyTorchAutoForge.evaluation.explainability.explainer`
-- {mod}`pyTorchAutoForge.evaluation.explainability.method_configs`
-- {mod}`pyTorchAutoForge.evaluation.explainability.predictors`
-- {mod}`pyTorchAutoForge.evaluation.explainability.registry`
-- {mod}`pyTorchAutoForge.evaluation.explainability.results`
-- {mod}`pyTorchAutoForge.evaluation.explainability.schemas`
-- {mod}`pyTorchAutoForge.evaluation.explainability.targets`
+- {mod}`pyTorchAutoForge.evaluation.explainability.groups`
+- {mod}`pyTorchAutoForge.evaluation.explainability.result`
 
-## Model Building
+## Classical machine learning
+
+- {mod}`pyTorchAutoForge.classical_ml`
+- {mod}`pyTorchAutoForge.classical_ml.symbolic_regression`
+- {mod}`pyTorchAutoForge.classical_ml.xgboost_regression`
+
+## Model building
 
 - {mod}`pyTorchAutoForge.model_building`
 - {mod}`pyTorchAutoForge.model_building.ModelAssembler`
@@ -86,7 +81,7 @@ index for scanning.
 - {mod}`pyTorchAutoForge.model_building.modelBuildingBlocks`
 - {mod}`pyTorchAutoForge.model_building.poolingBlocks`
 
-## Optimization And Experiments
+## Optimization and experiments
 
 - {mod}`pyTorchAutoForge.optimization`
 - {mod}`pyTorchAutoForge.optimization.ModelTrainingManager`
@@ -99,7 +94,7 @@ index for scanning.
 - {mod}`pyTorchAutoForge.monitoring`
 - {mod}`pyTorchAutoForge.monitoring.run_loggers`
 
-## Setup And Utilities
+## Setup and utilities
 
 - {mod}`pyTorchAutoForge.setup`
 - {mod}`pyTorchAutoForge.setup.AutoForgeInit`

@@ -13,6 +13,7 @@ class OptionalDependencyImportWarning(UserWarning):
 
 _SYMBOL_TO_MODULE: dict[str, str] = {
     "ModelHandlerONNx": ".onnx",
+    "ModelRuntimeApi": ".runtime",
     "DataProcessor": ".tcp",
     "pytcp_server": ".tcp",
     "pytcp_requestHandler": ".tcp",
