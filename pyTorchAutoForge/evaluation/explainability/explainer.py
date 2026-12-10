@@ -265,7 +265,7 @@ class ModelExplainer:
         # Compute the mean output of the background too. The values add up to the difference from it on average.
         with call_.isolated(seed=seed, gradients=True):
             values_ = _captum_backend.Compute_gradient_shap(call_, background_, samples=samples, batch_size=batch_size)
-            base_values_ = call_.predict(background_, batch_size=batch_size).double().mean().expand(call_.num_samples)
+            base_values_ = call_.predict(background_, batch_size=batch_size).cpu().double().mean().expand(call_.num_samples)
 
         return self._build_result("gradient_shap", call_, values_, base_values=base_values_, batch_size=batch_size,
                                   settings={"samples": samples, "seed": seed, "background_samples": len(background_[0])})
@@ -407,12 +407,13 @@ class ModelExplainer:
         if feature_names is None and call.inputs[0].ndim == 2 and not call.is_tuple:
             feature_names = self.feature_names or call.column_names or tuple(f"x{i_}" for i_ in range(call.inputs[0].shape[1]))
 
+        # Move to the CPU before converting to float64, which MPS does not support.
         result_ = ExplainerResult(
             method=method,
             values=values if isinstance(values, np.ndarray) else to_numpy_(values),
-            predictions=predictions_.double().cpu().numpy(),
+            predictions=predictions_.cpu().double().numpy(),
             inputs=to_numpy_(call.inputs),
-            base_values=None if base_values is None else torch.as_tensor(base_values).double().cpu().numpy().copy(),
+            base_values=None if base_values is None else torch.as_tensor(base_values).cpu().double().numpy().copy(),
             standard_errors=standard_errors,
             groups=None if groups is None else to_numpy_(groups),
             feature_names=feature_names,

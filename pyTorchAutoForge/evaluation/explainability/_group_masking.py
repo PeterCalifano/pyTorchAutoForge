@@ -125,11 +125,12 @@ class GroupMasking:
             rows_ = torch.arange(rows.start, rows.stop, device=device_)
             combination_ = rows_ // num_background_
             masked_ = self._mask(visible_[combination_], sample_index_[combination_], rows_ % num_background_)
-            return self._call(*masked_).double()
+            # Average on the CPU, since MPS does not support float64.
+            return self._call(*masked_).cpu().double()
 
         # Average over the background in double precision.
         outputs_ = torch.cat(tuple(Run_batched(len(visible_) * num_background_, self.batch_size, evaluate_)))
-        return outputs_.reshape(-1, num_background_).mean(dim=1).cpu().numpy()
+        return outputs_.reshape(-1, num_background_).mean(dim=1).numpy()
 
     def _mask(self, visible: torch.Tensor,
               sample_index: torch.Tensor,

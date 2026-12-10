@@ -138,8 +138,9 @@ class ModelCall:
                 inputs are integers of a type that cannot hold the reference.
         """
         # Fill one sample with the number. Use float64 first, so that _match_dtype sees the exact value.
+        # Build it on the CPU, since MPS does not support float64.
         if isinstance(reference, (int, float)):
-            tensors_ = tuple(torch.full_like(input_[:1], reference, dtype=torch.float64) for input_ in self.inputs)
+            tensors_ = tuple(torch.full_like(input_[:1], reference, dtype=torch.float64, device="cpu") for input_ in self.inputs)
             return self._match_dtype(tensors_, name=name)
 
         # Put the columns in the order of the inputs. Extra columns are ignored.
@@ -252,7 +253,7 @@ class ModelCall:
 
         # Compare before and after. Torch cuts off fractions and wraps large numbers without an error: 256 becomes 0 in uint8.
         for tensor_, converted_ in zip(tensors, matched_):
-            is_same_ = torch.equal(converted_.double(), tensor_.to(converted_.device).double())
+            is_same_ = torch.equal(converted_.cpu().double(), tensor_.cpu().double())
             if not converted_.is_floating_point() and not is_same_:
                 raise ValueError(f"The inputs have type {converted_.dtype}, which cannot hold the values of {name}. "
                                  "Convert the inputs to floating point.")
