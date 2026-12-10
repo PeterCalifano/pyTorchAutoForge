@@ -53,6 +53,9 @@ classifiers=[
     'Operating System :: POSIX :: Linux',
 ]
 
+[project.scripts]
+ptaf = "pyTorchAutoForge.cli.main:main"
+
 # pyproject.toml (if using PEP 621)
 [project.optional-dependencies]
 cuda_all = [

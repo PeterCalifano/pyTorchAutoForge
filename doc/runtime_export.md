@@ -144,6 +144,83 @@ model. Call `handler.onnx_validate(onnx_model, test_sample, output_sample)` for 
 with `rtol=1e-3` and `atol=1e-6`. `run_onnx_simplify=True` simplifies the file with `onnxsim` if
 that package is installed. Otherwise the handler prints a message and skips the step.
 
+(export-from-the-command-line)=
+## Export from the command line
+
+Use trusted checkpoints. The command loads TorchScript `.pt` files directly.
+For a `.pth` state dictionary, pass `--loader package.module:Load_model`.
+Importing the loader executes its module and parent packages. It takes a
+`ModelExportRequest` and returns a `ModelExportBundle` with the model, sample
+tensors, and optional dynamic axes. Graph names come from the request.
+
+```bash
+demo_dir=$(mktemp -d)
+cd "$demo_dir"
+
+python - <<'PYTHON'
+import torch
+
+traced_ = torch.jit.trace(torch.nn.ReLU(), torch.zeros(1, 2))
+torch.jit.save(traced_, "relu.pt")
+PYTHON
+
+ptaf model export-onnx \
+  --checkpoint relu.pt --output relu.onnx \
+  --input input:float32:1,2 --output-name prediction
+```
+
+```text
+Exported ONNX model: relu.onnx
+Wrote export report: relu.onnx.json
+```
+
+Every export checks ordered graph names, static input dimensions, and declared
+symbolic axes. The ONNX checker and a CPU inference with ONNX Runtime run by
+default. `--skip-onnx-check` skips the checker and `--skip-runtime-smoke`
+skips the inference and ONNX Runtime import.
+
+The command returns 0 after publishing both files, 2 for invalid requests or
+destinations, and 1 for loading, export, validation, or other write failures.
+
+Schema-1 reports record the UTC timestamp, checkpoint kind and loader, paths,
+sizes and SHA-256 hashes, graph contract, device, opset, tool versions, and
+check results. The ONNX Runtime version is `null` when its check is skipped.
+
+Export accepts one ONNX file below the protobuf size limit with all weights
+embedded. PTAF stages both files beside their destinations and removes staging
+on success or failure. It checks for checkpoint aliases and compares the
+checkpoint hashes from before loading and before publication.
+
+Without `--overwrite`, PTAF refuses existing destinations before loading and
+protects files created during export. It publishes the ONNX file first, so an
+interruption can leave the report missing or older than the model. After
+validation, both files get the mode a new file receives in the model staging
+folder under the current umask and inherited default ACL.
+
+From the same directory, export the checkpoint with the Python API.
+
+```python
+from pathlib import Path
+
+from pyTorchAutoForge.api.export import (
+    Export_model_to_onnx,
+    ModelExportRequest,
+    ModelInputSpec,
+)
+
+request_ = ModelExportRequest(
+    checkpoint_path=Path("relu.pt"),
+    output_path=Path("relu_api.onnx"),
+    input_specs=(ModelInputSpec("input", "float32", (1, 2)),),
+    output_names=("prediction",),
+)
+print(Export_model_to_onnx(request_))
+```
+
+```text
+relu_api.onnx
+```
+
 ## Run ONNX models
 
 {class}`~pyTorchAutoForge.api.onnx.OnnxRuntimeApi.OnnxRuntimeApi` runs an ONNX model from a file
@@ -211,6 +288,8 @@ name.
 
 ## API reference
 
+- {mod}`pyTorchAutoForge.api.export`: `Export_model_to_onnx`, `ModelExportRequest`,
+  `ModelInputSpec`, `ModelExportBundle`.
 - {mod}`pyTorchAutoForge.api.torch`: `SaveModel`, `LoadModel`, `AutoForgeModuleSaveMode`.
 - {mod}`pyTorchAutoForge.api.onnx`: `ModelHandlerONNx`, `OnnxRuntimeApi`.
 - {mod}`pyTorchAutoForge.api.runtime`: `ModelRuntimeApi`, `RuntimeBackend`.
