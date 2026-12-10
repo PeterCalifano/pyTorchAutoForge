@@ -133,6 +133,31 @@ def test_mlflow_run_logger_writes_to_its_tracking_uri_not_the_global_one(tmp_pat
         mlflow.set_tracking_uri(old_tracking_uri)
 
 
+def test_mlflow_run_logger_ends_the_active_run_in_its_own_store(tmp_path: Path) -> None:
+    """Ending the active run writes the status to the logger's store after the global URI changed."""
+    _reset_mlflow()
+    old_tracking_uri = mlflow.get_tracking_uri()
+    logger_uri = f"file://{tmp_path / 'mlruns_logger'}"
+    other_uri = f"file://{tmp_path / 'mlruns_other'}"
+
+    try:
+        mlflow.set_tracking_uri(logger_uri)
+        experiment_id = mlflow.MlflowClient(tracking_uri=logger_uri).create_experiment("logger-store")
+        run_id = mlflow.start_run(experiment_id=experiment_id).info.run_id
+        logger = MlflowRunLogger(run_id=run_id, tracking_uri=logger_uri)
+
+        # Change the global store while the logger's run is still active.
+        mlflow.set_tracking_uri(other_uri)
+        logger.mark_run_finished()
+
+        assert mlflow.MlflowClient(tracking_uri=logger_uri).get_run(run_id).info.status == "FINISHED"
+        assert mlflow.active_run() is None
+        assert mlflow.get_tracking_uri() == other_uri
+    finally:
+        _reset_mlflow()
+        mlflow.set_tracking_uri(old_tracking_uri)
+
+
 def test_tensorboard_run_logger_writes_run_directory_and_event_file(tmp_path: Path) -> None:
     """TensorBoard logger creates run directory and event file."""
     logger = TensorBoardRunLogger(

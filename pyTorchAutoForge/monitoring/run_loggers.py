@@ -371,8 +371,14 @@ class MlflowRunLogger:
 
             active_run_id_ = active_run_.info.run_id
             if active_run_id_ == resolved_run_id_:
-                # Use end_run so the fluent active-run stack is cleared too.
-                mlflow.end_run(status=normalized_status_)
+                # Use end_run so the fluent active-run stack is cleared too. end_run writes to the
+                # global store, so point the global URI at the bound store until it returns.
+                global_uri_ = mlflow.get_tracking_uri()
+                mlflow.set_tracking_uri(self.mlflow_client.tracking_uri)
+                try:
+                    mlflow.end_run(status=normalized_status_)
+                finally:
+                    mlflow.set_tracking_uri(global_uri_)
                 return
 
             print(
