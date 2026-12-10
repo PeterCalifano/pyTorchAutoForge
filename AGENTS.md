@@ -1,35 +1,117 @@
 # AGENTS.md
 
+Guidance for coding agents working in `pyTorchAutoForge`.
+
 ## Session Continuity
 
-- Write the active task context to `CONTEXT.md` before compaction to prevent data loss.
-- After auto-compaction, read `AGENTS.md` and `CONTEXT.md` before restarting work.
-- Treat `CONTEXT.md` as the local restart ledger. Update it only when preserving task state is useful or requested.
-- Do not revert unrelated dirty work. This repository often has broad user-owned modifications.
-- Do not commit unless explicitly asked.
+- Write active task context to `CONTEXT.md` before compaction when doing so prevents
+  material loss of state.
+- After compaction, read `AGENTS.md` and `CONTEXT.md` before resuming work.
+- Treat `CONTEXT.md` as a local restart ledger, not as a replacement for authoritative
+  product documentation or implementation plans.
+- Preserve unrelated dirty work. This repository is often used through multiple
+  branches and worktrees with user-owned modifications.
+
+## Superpowers Usage
+
+Use Superpowers selectively. Prefer the lightest workflow appropriate for the task.
+Simple, unitary, direct tasks can be carried out without loading a skill.
+
+- For simple local changes, inspect, edit, test, and verify directly.
+- For normal features and refactors, use only the skills that add value, especially
+  testing, debugging, and verification.
+- For complex, ambiguous, architectural, or high-risk work, use the full relevant
+  workflow, including design and planning before implementation when appropriate.
+- Use systematic debugging before proposing fixes for bugs with an unknown cause.
+- Use test-driven development when tests provide a meaningful specification; do not
+  force it for trivial or mechanical changes.
+- Always verify implementation work when technically possible. Run relevant tests,
+  builds, and static checks, then inspect the final diff.
+- Use subagents only for meaningfully independent or parallelizable work. Avoid
+  unnecessary context duplication.
+- Use worktrees only when isolation or parallel work provides a concrete benefit.
+- Escalate to a heavier workflow if inspection reveals unexpected complexity, and
+  simplify if the task proves straightforward.
+- Do not create commits, push, open pull requests, or create releases unless the user
+  explicitly requests the corresponding action.
+
+Optional user overrides are:
+
+- `SP:off`: do not use Superpowers
+- `SP:auto`: choose automatically; this is the default
+- `SP:focused`: use only directly relevant skills
+- `SP:full`: use the complete relevant workflow
+- `SP:debug`: use systematic debugging
+- `SP:plan`: investigate and plan only; do not implement
+
+Superpowers should improve engineering quality rather than add process for its own
+sake. Avoid redundant skill calls, repeated exploration, unnecessary planning, and
+unnecessary subagents.
 
 ## Repository Overview
 
-- `pyTorchAutoForge` is a Python ML automation library built around PyTorch.
-- Core workflows include model building, dataset utilities, training/optimization, evaluation, monitoring, MLflow/Optuna integration, ONNX export, TensorRT deployment support, and optional classical/explainability backends.
-- Jetson Orin Nano / JetPack compatibility matters. Avoid adding x86-only assumptions unless guarded by platform markers or optional extras.
-- Main package: `pyTorchAutoForge/`.
-- Tests: `tests/`.
-- Documentation: `doc/` plus README-level usage notes.
+`pyTorchAutoForge` is a Python ML automation library built around PyTorch. Its main
+workflows include:
+
+- model construction, training, optimization, evaluation, and monitoring;
+- dataset and augmentation utilities;
+- MLflow and Optuna integration;
+- Torch and ONNX serialization and export;
+- optional TensorRT conversion and runtime support;
+- optional classical-ML and explainability backends.
+
+The main package is under `pyTorchAutoForge/`, tests are under `tests/`, and user
+documentation is under `doc/`. Vendored or external material is under `lib/` and is
+excluded from ordinary pytest discovery.
+
+Jetson Orin Nano and JetPack compatibility are product requirements. Do not introduce
+unguarded x86-only assumptions. Keep heavyweight and platform-specific dependencies
+optional or platform-qualified where practical.
+
+## Engineering Standards
+
+- Follow the owning component's established conventions and keep each change in the
+  smallest coherent scope that satisfies the requested behavior.
+- Prefer small, cohesive functions and classes with explicit contracts. Add an
+  abstraction only when it clarifies ownership, reuse, or a stable interface.
+- Use descriptive names and keep one authoritative source for each policy or piece of
+  state. Avoid hidden coupling and duplicated decision logic.
+- Validate external input at system boundaries and report actionable failures. Do not
+  silently change an advertised device, datatype, shape, artifact, or backend contract.
+- Test observable behavior, invariants, and failure modes rather than implementation
+  details or tunable defaults.
+- During review and optimization, seek behavior-preserving reductions in complexity.
+  Simplify unnecessary loops, helpers, conditionals, indirection, and abstractions.
+- Keep performance work evidence-driven through profiling, measurement, or algorithmic
+  analysis. Do not complicate non-hot paths for speculative optimization.
+- Use 100 columns as a soft limit. Keep assignments and function calls on one line when
+  readable; otherwise wrap at semantic boundaries and align continuation lines.
+- Treat newlines as logical separators. Keep statements implementing the same small
+  step together and put a blank line between distinct steps.
+- Introduce non-obvious logical blocks with concise purpose-, rationale-, or
+  invariant-oriented comments. Do not translate individual statements into prose.
+- Preserve useful existing documentation and comments unless the change makes them
+  inaccurate. Avoid unrelated legacy cleanup during focused work.
 
 ## Python Standards
 
-- Write new code for Python 3.12, and keep it working on Python 3.10, the minimum in `pyproject.toml`.
-- Use PyTorch for machine learning applications, supported by sklearn where appropriate.
-- ONNX export compatibility is generally required. Avoid model/control-flow changes that break export unless the task explicitly excludes ONNX.
-- Use matplotlib as the backend for most plots.
-- Use PIL and OpenCV for image work when appropriate.
-- For statistics-like plots, prefer seaborn by default.
-- Use dataclasses instead of dicts for structured data.
-- Use enums instead of `Literal` when there are more than two entries.
-- Type hints must always be present.
-- When writing new classes or functions, provide a runnable example with output showing results.
-- Keep optional backends lazy where possible so base imports stay lightweight.
+- Write new code for Python 3.12 or newer, and keep it working on Python 3.10, the
+  minimum in `pyproject.toml`.
+- Follow PEP 8 formatting and PEP 257 Google-style docstrings for modules and public
+  classes, methods, and functions.
+- Add precise type annotations to every function and method signature, class attribute,
+  and dataclass field. Isolate or justify unavoidable `Any` boundaries.
+- Prefer dataclasses for stable records and enums for choices with more than two values.
+- Prefer functions for stateless transformations and classes for state, ownership, or a
+  durable behavioral interface.
+- Use PyTorch for ML implementations and scikit-learn for supporting workflows where
+  appropriate. Preserve ONNX export compatibility unless explicitly excluded.
+- Keep optional backends lazy where possible so base imports and CLI help remain usable
+  without GPU, TensorRT, explainability, or other optional dependencies.
+- Use Matplotlib for general plots, seaborn for statistical plots, and Pillow or OpenCV
+  for image-specific work as appropriate.
+- Provide runnable examples or demos with expected output for new library-scale public
+  functionality.
 
 ## Python Naming
 
@@ -52,6 +134,8 @@ Keep a file in one style, and do not rename a public name without a deprecation 
 | Test function | `test_` followed by the checked behaviour | `test_state_dict_matches_torch` | |
 
 Use explicit, descriptive names. Short names are fine only in a very small scope, such as a comprehension.
+Framework entry points and discovery names, such as CLI `main` functions and pytest fixtures, follow the
+framework's conventions.
 
 Exception: the planned training engine in `pyTorchAutoForge/optimization/training/` follows PEP 8 (see
 `doc/developments/ptaf_training_engine_rework_plan.md`). Its functions are snake_case (`save_model`,
@@ -109,25 +193,19 @@ resizer_ = ImageResizer(ResizeConfig(target_size=(8, 8)))
 print(resizer_.resize(torch.rand(2, 3, 16, 16)).shape)  # torch.Size([2, 3, 8, 8])
 ```
 
-## Testing And Validation
+## Tests And Validation
 
-- Main test runner is pytest.
-- Default useful commands:
+The main test runner is pytest. Preferred commands are:
 
 ```bash
+./run_tests.sh -e autoforge -- -q
 python3 -m pytest -q
 python3 -m pytest -q tests/path/to/test_file.py
-./run_tests.sh -e autoforge -- -q
 ```
 
-- Registered pytest markers include:
-  - `unit`
-  - `integration`
-  - `slow`
-  - `gpu`
-  - `visual`
-  - `export`
-- Tests marked `slow`, `gpu`, or `visual` are skipped by default unless the matching flag is passed:
+Registered markers include `unit`, `integration`, `slow`, `gpu`, `visual`, and
+`export`. Tests marked `slow`, `gpu`, or `visual` are skipped by default unless the
+matching option is supplied:
 
 ```bash
 python3 -m pytest -q --run-slow
@@ -135,12 +213,21 @@ python3 -m pytest -q --run-gpu
 python3 -m pytest -q --run-visual
 ```
 
-- CUDA-sensitive tests should use the shared helpers in `tests/helpers.py`:
-  - `CudaIsUsable()`
-  - `RequireCudaUsable()`
-- Test plotting is headless by default. `tests/conftest.py` forces matplotlib `Agg` and patches `plt.show()` unless `PTAF_ENABLE_TEST_PLOTS=1`.
-- Use `tmp_path` or another isolated pytest temporary directory for generated test artifacts. Do not write new tests that depend on hardcoded `test_output` folders.
-- For export behavior, prefer focused ONNX/TensorRT tests and mark them with `export` when appropriate.
+- Use `tmp_path` or another isolated pytest temporary directory for generated output.
+  Do not write new tests that depend on hardcoded `test_output` folders.
+- Default tests must not require a developer-specific dataset path, environment
+  variable, external service, interactive prompt, display, or usable GPU.
+- Use the shared `CudaIsUsable()` and `RequireCudaUsable()` helpers from
+  `tests/helpers.py` for CUDA-sensitive tests.
+- Plotting is headless by default: `tests/conftest.py` forces the matplotlib `Agg` backend
+  and patches `plt.show()` unless `PTAF_ENABLE_TEST_PLOTS=1`. Do not introduce blocking
+  `plt.show()` calls into automated tests.
+- Mark real export behavior with `export` when appropriate. Prefer small real ONNX
+  exports and runtime checks over tests that inspect production source text.
+- Exercise optional backends through focused behavior tests and clear skip conditions.
+- Do not weaken a repository-wide check merely because unrelated legacy violations
+  exist. Classify active defects, archived exclusions, and changed-path checks
+  explicitly.
 
 ## Model Export And TensorRT
 
@@ -158,29 +245,36 @@ python3 -m pytest -q --run-visual
 
 ## Packaging And Dependencies
 
-- Project metadata is in `pyproject.toml` using Hatch/Hatch VCS.
-- Keep heavyweight or platform-specific dependencies optional when practical.
-- Current optional extras include CUDA support, xgboost, PySR, SHAP/Captum explainability, tests, and docs.
-- Respect existing platform markers for PyTorch, torchvision, norse, tonic, expelliarmus, and similar x86-only dependencies.
-- Documentation dependencies are under the `docs` extra.
+- Project metadata and dependencies are defined in `pyproject.toml` using Hatch and
+  Hatch VCS.
+- Respect existing platform markers for PyTorch, torchvision, norse, tonic,
+  expelliarmus, and other platform-sensitive packages.
+- Keep test and documentation dependencies in their owning optional extras.
+- Do not make an optional runtime dependency mandatory merely to simplify imports or
+  tests.
+- Verify new console entry points from an installed wheel or isolated environment, not
+  only from the repository checkout.
+- Keep generated checkpoints, ONNX models, TensorRT engines, reports, plots, caches,
+  and build output out of source batches unless a small fixture is explicitly approved.
 
 ## Documentation
 
-- README describes the package, installation, documentation, and quick usage.
-- Documentation can be built locally with:
+- Keep the README's package description, installation, documentation links and quick
+  usage current.
+- Update user documentation or examples whenever a public API or command changes.
+- Document public APIs with their arguments, returns, exceptions, invariants, and
+  ownership boundaries where applicable.
+- Runnable examples must show expected output and identify optional prerequisites.
+- Keep implementation plans and future design documents distinct from implemented
+  behavior. Do not present planned formats or backends as available functionality.
+
+Documentation can be built with:
 
 ```bash
 python -m pip install -e ".[docs]"
-doc/makedoc.sh -a
+doc/makedoc.sh -a   # build and serve
+doc/makedoc.sh -s   # strict build, as in the CI
 ```
-
-- Strict documentation build, as in the CI:
-
-```bash
-doc/makedoc.sh -s
-```
-
-- When adding or changing public APIs, update docs or examples if the behavior is user-facing.
 
 ## C++ / CUDA Standards
 
@@ -248,3 +342,62 @@ doc/makedoc.sh -s
 - For ML model changes, consider training behavior, evaluation behavior, serialization/export behavior, and device compatibility.
 - For explainability, optional classical ML, or TensorRT functionality, keep imports lazy unless eager imports are already part of the local pattern.
 - Before finalizing, report what was changed and what validation was run. If validation could not be run, say why.
+
+## Commit And Staged-review Workflow
+
+### Commit-message Style
+
+- Do not use Conventional Commits prefixes such as `feat:`, `fix:`, or `docs:`.
+- Write an imperative, sentence-case subject with no trailing period, normally about
+  50-70 characters. Add a short parenthetical scope only when useful.
+- Use `[MAJOR]` only for a significant capability or broad contract change,
+  `[BUGFIX]` for a correctness defect or regression, and `[HOTFIX]` for an urgent
+  narrow correction. Use no tag for routine work.
+- When a body is useful, use imperative `-` bullets, one blank line between bullets,
+  no terminal periods, and aligned continuation lines.
+- Explain intent, design decisions, and behavioral consequences rather than listing
+  files.
+
+### Authorization And Review Sequence
+
+1. Never create or amend a commit unless the user explicitly instructs the agent to
+   commit. Treat commit, tag, push, pull-request, and release authorization separately.
+   `next`, implement, finish, or stage does not grant commit permission.
+2. Inspect the complete worktree and index before preparing a batch. Preserve and
+   report unrelated user-owned staged and unstaged work.
+3. Partition completed work into coherent functional batches with directly dependent
+   tests and necessary documentation. Avoid micro-batches.
+4. Before staging, review the complete candidate diff for correctness, scope,
+   formatting, comments, documentation, and unnecessary complexity. Run proportionate
+   tests and static checks.
+5. Stage only the reviewed batch through an explicit path or hunk allowlist. Inspect
+   the complete index with `git diff --cached`, run `git diff --cached --check`, and
+   repeat validation affected by the staged representation.
+6. Report staged paths, functional purpose, evidence, caveats, exclusions, and the
+   exact proposed commit subject and body. Stop for user review without preparing
+   another batch.
+7. Advance only after the exact keyword `next`. Before advancing, confirm the previous
+   batch is no longer staged. If it remains staged, stop for an explicit commit or
+   index-clear instruction.
+8. When explicitly asked to `commit and next`, commit the approved batch with the
+   reviewed message, verify the index is clear, and only then prepare the next batch.
+
+### Staged-code Quality Gate
+
+For every new or substantially modified Python source file in a staged batch, review
+the staged result as a reader will receive it:
+
+- Confirm module and public-API Google-style documentation is present and accurate.
+- Confirm every callable and stable field has a precise type annotation.
+- Group related statements into clear logical blocks and comment only non-obvious
+  purpose, rationale, and invariants.
+- Preserve useful existing documentation and avoid broad formatting churn.
+- Check lazy optional imports, error messages, platform guards, and generated-output
+  ownership where applicable.
+- Seek behavior-preserving simplification and inspect likely hot paths for avoidable
+  work, but do not introduce speculative optimizations.
+- Run focused tests, configured static checks, and any relevant installed-package or
+  documentation smoke test.
+
+Limit cleanup to the intended batch. Do not report staged work ready until this pass is
+complete.
