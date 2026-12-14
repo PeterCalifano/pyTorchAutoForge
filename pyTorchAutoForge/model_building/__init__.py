@@ -52,6 +52,13 @@ if TYPE_CHECKING:
         TemplateFullyConnectedNet,
         TemplateFullyConnectedNetConfig,
     )
+    from .sampling2d import (
+        Bilinear_resize2d,
+        BilinearPointSampler2d,
+        BilinearResize2d,
+        PixelTransform2d,
+        Sample_in_chunks,
+    )
 
 # Keep this a literal list: the top-level package parses it to build its lazy exports.
 __all__ = [
@@ -62,6 +69,9 @@ __all__ = [
     "BackboneFactory",
     "BaseAdapter",
     "BaseAdapterConfig",
+    "Bilinear_resize2d",
+    "BilinearPointSampler2d",
+    "BilinearResize2d",
     "Conv2dAdapterConfig",
     "Conv2dResolutionChannelsAdapter",
     "Convert_batchnorm_to_groupnorm",
@@ -83,8 +93,10 @@ __all__ = [
     "MonteCarloDropout",
     "MultiHeadRegressor",
     "NormalizationLayerType",
+    "PixelTransform2d",
     "ResizeAdapterConfig",
     "ResizeCopyChannelsAdapter",
+    "Sample_in_chunks",
     "ScalerAdapter",
     "ScalerAdapterConfig",
     "TemplateConvNet2d",
@@ -137,5 +149,10 @@ Install_lazy_exports(
         "Convert_batchnorm_to_groupnorm": ".factories.block_factories",
         "InvertedResidual2d": ".convolutionalBlocks",
         "NormalizationLayerType": ".factories.block_factories",
+        "Bilinear_resize2d": ".sampling2d",
+        "BilinearPointSampler2d": ".sampling2d",
+        "BilinearResize2d": ".sampling2d",
+        "PixelTransform2d": ".sampling2d",
+        "Sample_in_chunks": ".sampling2d",
     },
 )
