@@ -105,6 +105,8 @@ dropout. The configuration needs `regularization_layer_type="dropout"`, `regular
 dropout active and returns the mean. `get_last_stats()` returns the mean, median and variance of the last call.
 
 `TemplateFullyConnectedDeepNet` is an older version of `TemplateFullyConnectedNet`. Use the latter in new code.
+Template networks inherit the display name from `AutoForgeModule`. Use `SaveModel` and
+`LoadModel` in `pyTorchAutoForge.api.torch` to save or restore weights.
 
 ## Heads
 
@@ -265,14 +267,8 @@ the mutator tries 16, 8, 4 and 2 groups, and raises `ValueError` if none divides
 
 ## Limitations
 
-- `TemplateConvNet2d` ignores `conv_padding`, `conv_dilation` and `regularizer_type`. Set the regularization with
-  `regularization_layer_type`.
-- `TemplateConvNet2d` fails in the forward pass if `linear_input_layer_size` differs from the last entry of
-  `out_channels_sizes`.
 - `ModelAutoBuilder.build()` does nothing.
 - `ResNetConfig` exists, but no ResNet builder is registered.
-- `AutoForgeModule` is the base class of the template networks. Its `save()` and `load()` methods are not
-  implemented.
 
 ## API reference
 

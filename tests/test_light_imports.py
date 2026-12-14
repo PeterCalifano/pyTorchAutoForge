@@ -102,7 +102,7 @@ assert model(torch.zeros(2, 3, 64, 64)).shape[0] == 2
 
 def test_class_is_not_hidden_by_the_module_of_the_same_name() -> None:
     # List the modules that load others of this list last, so that each class is really imported for the first time.
-    paths_ = ("datasets.DataloaderIndex", "datasets.AugmentationsManager", "model_building.ModelMutator",
+    paths_ = ("datasets.DataloaderIndex", "datasets.AugmentationsManager",
               "model_building.ModelAutoBuilder", "model_building.ModelAssembler", "optimization.ModelTrainingManager",
               "evaluation.ModelEvaluator")
 

@@ -17,7 +17,6 @@ from torch.utils.data import DataLoader, TensorDataset
 # Import classes from PTAF
 from pyTorchAutoForge.datasets import DataloaderIndex
 from pyTorchAutoForge.optimization import ModelTrainingManagerConfig, ModelTrainingManager, TaskType
-from pyTorchAutoForge.model_building import ModelMutator
 from pyTorchAutoForge.utils import GetDevice
 
 # First, let's define a super simple NN model.
