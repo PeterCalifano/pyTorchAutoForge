@@ -88,7 +88,7 @@ Most subpackages pass this map to `Install_lazy_exports`; `api` and `monitoring`
 ## Continuous integration
 
 `.github/workflows/build_test_wheel.yml` runs for pull requests to `main`, `develop` and `dev_main`, and for pushes
-to these branches that change the package, the tests or the examples. It fails if flake8 finds syntax errors or
+to these branches that change the package, the tests or the examples. It fails if ruff finds syntax errors or
 undefined names, then runs `python -m pytest` without flags. The slow, GPU and visual tests do not run in CI.
 
 `.github/workflows/docs_pages.yml` builds this documentation for pull requests to `main` and `develop`, and fails on

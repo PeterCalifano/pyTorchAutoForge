@@ -24,7 +24,7 @@ def Setup_matplotlib_backend() -> None:
         return
 
     try:
-        import matplotlib.pyplot as _plt  # noqa: WPS433 (only for backend detection)
+        import matplotlib.pyplot as _plt  # Only for backend detection.
 
         if not _plt.isinteractive():
             matplotlib.use("agg")
