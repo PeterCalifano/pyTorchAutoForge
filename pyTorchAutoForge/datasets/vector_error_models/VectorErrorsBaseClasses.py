@@ -7,9 +7,9 @@ import numpy as np
 from enum import Enum
 
 from pyTorchAutoForge.datasets.LabelsClasses import PTAF_Datakey
+from pyTorchAutoForge.utils.conversion_utils import ArrayOrTensor
 
-ValueType: TypeAlias = float | int | torch.Tensor | np.ndarray
-NdArrayOrTensor: TypeAlias = torch.Tensor | np.ndarray
+ValueType: TypeAlias = float | int | ArrayOrTensor
 
 
 class DistributionType(Enum):
@@ -334,6 +334,8 @@ class Vector1dAugmentationConfig:
             The helper itself does not use it.
         strict_key_check: Raise an error if a model targets a key that is not in the layout.
             If False, ignore that key.
+        return_error: Also return the sampled error when the call leaves
+            ``return_error`` unset.
     """
 
     keys: tuple[PTAF_Datakey | str, ...]
@@ -341,6 +343,7 @@ class Vector1dAugmentationConfig:
     key_sizes: tuple[int, ...] | None = None
     target_input_index: int = 1
     strict_key_check: bool = True
+    return_error: bool = False
 
     def __post_init__(self) -> None:
         """Check that target_input_index is a valid position."""
@@ -363,26 +366,28 @@ class Vector1dAugmentationHelper(torch.nn.Module):
         )
         self._last_error: torch.Tensor | None = None
 
-    def forward(self, values: NdArrayOrTensor,
-                return_error: bool = False,
-                ) -> NdArrayOrTensor | tuple[NdArrayOrTensor, NdArrayOrTensor]:
+    def forward(self, values: ArrayOrTensor,
+                return_error: bool | None = None,
+                ) -> ArrayOrTensor | tuple[ArrayOrTensor, ArrayOrTensor]:
         """Add the configured errors to the last dimension of the values.
 
         Args:
             values: Vector or batch of vectors. It is not modified. Integers become float32.
-            return_error: Also return the error that was added.
+            return_error: Also return the error that was added. None uses the configuration.
 
         Returns:
             The perturbed values, or a pair of perturbed values and error. NumPy input gives
             NumPy output.
         """
+        # The error stack adds out of place, so the caller's values stay unchanged.
         values_tensor_, return_numpy_ = self._to_tensor(values)
         output_tensor_, error_tensor_ = self.error_stack.apply(
             values_tensor_, return_error=True)
         self._last_error = error_tensor_.detach().clone()
 
         output_ = self._restore_type(output_tensor_, return_numpy_)
-        if return_error:
+        return_error_ = self.config.return_error if return_error is None else return_error
+        if return_error_:
             return output_, self._restore_type(error_tensor_, return_numpy_)
 
         return output_
@@ -392,7 +397,7 @@ class Vector1dAugmentationHelper(torch.nn.Module):
         return self._last_error
 
     @staticmethod
-    def _to_tensor(values: NdArrayOrTensor) -> tuple[torch.Tensor, bool]:
+    def _to_tensor(values: ArrayOrTensor) -> tuple[torch.Tensor, bool]:
         if torch.is_tensor(values):
             values_tensor_ = values
             return_numpy_ = False
@@ -410,7 +415,7 @@ class Vector1dAugmentationHelper(torch.nn.Module):
         return values_tensor_, return_numpy_
 
     @staticmethod
-    def _restore_type(values: torch.Tensor, return_numpy: bool) -> NdArrayOrTensor:
+    def _restore_type(values: torch.Tensor, return_numpy: bool) -> ArrayOrTensor:
         if return_numpy:
             return values.detach().cpu().numpy()
         return values
