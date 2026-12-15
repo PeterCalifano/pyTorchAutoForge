@@ -202,13 +202,13 @@ def test_all_operators():
     apply_augs = True
 
     # DEVNOTE test does not work for bbox/masks (not passed)
-    input_data_keys = [DataKey.IMAGE, DataKey.KEYPOINTS]
+    data_keys = [DataKey.IMAGE, DataKey.KEYPOINTS]
 
     # common augmentation setup
-    cfg = AugmentationConfig(input_data_keys=input_data_keys,
-                             max_shift_img_fraction=(0.1, 0.1),
+    cfg = AugmentationConfig(data_keys=data_keys,
+                             max_translate_fraction=(0.1, 0.1),
                              is_normalized=True,
-                             shift_aug_prob=0.75,
+                             translate_prob=0.75,
                              rotation_angle=(-179, 179),
                              rotation_aug_prob=1.0,
                              sigma_gaussian_noise_dn=10.0,

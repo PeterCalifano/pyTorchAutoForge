@@ -996,6 +996,68 @@ def test_optuna_trials_log_separately_and_leave_the_callers_run_active(tmp_path:
         assert run_.data.metrics["valid/loss"] == loss_
 
 
+@pytest.mark.parametrize("use_manager", [False, True])
+def test_image_augmentation_and_validation_use_the_same_target_scale(
+    tmp_path: Path,
+    use_manager: bool,
+) -> None:
+    """Apply the same divisor in either image helper and in validation without transforms."""
+    from kornia.constants import DataKey
+
+    from pyTorchAutoForge.datasets import (
+        AugmentationConfig,
+        AugmentationsManager,
+        AugsManagerConfig,
+        ImageAugmentationsHelper,
+    )
+
+    # Scale both keypoint coordinates by two in the transform during training.
+    scale_ = torch.tensor([2.0, 2.0])
+    settings_ = AugmentationConfig(
+        data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
+        is_torch_layout=True,
+        # A NumPy float64 divisor must preserve float32 labels for MSE backward.
+        target_scale=scale_.double().numpy(),
+        datakey_to_scale=DataKey.KEYPOINTS,
+        device="cpu",
+    )
+    transform_ = (
+        AugmentationsManager(AugsManagerConfig(images_helper_config=settings_))
+        if use_manager
+        else ImageAugmentationsHelper(settings_)
+    )
+    config_ = ModelTrainingManagerConfig(
+        tasktype=TaskType.REGRESSION,
+        target_scale=scale_,
+        augmentation=transform_,
+        augment_validation=False,
+        eval_example=True,
+        checkpoint_dir=tmp_path,
+        epochs=1,
+        device="cpu",
+        mlflow_logging=False,
+        optimizer=torch.optim.SGD,
+        learning_rate=0.5,
+        momentum=0.0,
+    )
+    projection_ = nn.Linear(1, 2, bias=False)
+    with torch.no_grad():
+        projection_.weight.zero_()
+    model_ = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Flatten(), projection_)
+    batches_ = [(torch.ones(2, 1, 4, 4), torch.full((2, 2), 2.0))]
+    trainer_ = ModelTrainingManager(model_, nn.MSELoss(), config_)
+    trainer_.fit(batches_, batches_)
+
+    # The target in training units is (1, 1). Mean squared loss gives gradient
+    # -1 per coordinate, so both predictions are 1/2 and each raw error is -1.
+    torch.testing.assert_close(projection_.weight, torch.tensor([[0.5], [0.5]]))
+    assert trainer_.result is not None
+    validation_ = trainer_.result.history[0].validation
+    assert validation_ is not None
+    assert validation_.loss == 0.25
+    assert validation_.metrics["mean_prediction_err/0"] == -1
+
+
 def test_autocast_updates_the_model_and_learned_loss_together(tmp_path: Path) -> None:
     class WeightedLoss(nn.Module):
         """Learn the coefficient of a squared error under CPU autocast."""

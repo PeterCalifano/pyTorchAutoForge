@@ -1,17 +1,14 @@
 # TODO understand how to use for labels processing
-from kornia.augmentation import AugmentationSequential
-import albumentations
+from kornia.constants import DataKey
 import torch
-from kornia import augmentation as kornia_aug
 from torch import nn
 from abc import ABC, abstractmethod
-import pytest  # For unit tests
 from dataclasses import dataclass
 #import cupy # cupy for general GPU acceleration use (without torch) to test
 import numpy as np
 from enum import Enum
 
-from pyTorchAutoForge.datasets.ImagesAugmentation import build_kornia_augs
+from pyTorchAutoForge.datasets.ImagesAugmentation import AugmentationConfig, ImageAugmentationsHelper
 from pyTorchAutoForge.datasets.AugmentationsBaseClasses import (
     EnumComputeBackend,
     BaseAddErrorModel,
@@ -22,45 +19,6 @@ from pyTorchAutoForge.datasets.AugmentationsBaseClasses import (
 
 
 # %% Error models classes implementations
-def SamplePoissonRV(rates: torch.Tensor | np.ndarray, float, inputShape: list | None = None,
-                    enumComputeBackend: EnumComputeBackend = EnumComputeBackend.TORCH):
-
-    # DEVNOTE: rates determines shape if inputShape is None
-    if enumComputeBackend == EnumComputeBackend.TORCH:
-        # if inputShape is not None and rates is scalar --> rates = torch.ones(inputShape) * rates
-
-        # Generate Poisson random variables
-        return torch.poisson(rates)
-
-    elif enumComputeBackend == EnumComputeBackend.NUMPY:
-        raise NotImplementedError("Compute operation not implemented")
-    elif enumComputeBackend == EnumComputeBackend.CUPY:
-        raise NotImplementedError("Compute operation not implemented")
-    else:
-        raise ValueError("Invalid compute backend")
-
-
-class ShotNoiseModel(BaseAddErrorModel):
-    """
-    Shot noise model for CMOS image sensors. The model is based on Poisson random variables.
-    """
-
-    def __init__(self, inputShape, shotNoiseRates) -> None:
-        super(ShotNoiseModel, self).__init__(inputShape)
-        self.shotNoiseRates = shotNoiseRates
-
-    def realizeError(self, X: torch.Tensor) -> None:
-        """Compute realization of shot noise error model using Poisson random variables.
-
-        Returns:
-            None: None
-        """
-        self.errorRealization = SamplePoissonRV(
-            self.shotNoiseRates, self.inputShape).to(self.device)
-
-        raise NotImplementedError("Compute operation not implemented")
-
-
 class ResponseNonUniformityModel(BaseGainErrorModel):
     """_summary_
 
@@ -217,25 +175,48 @@ class CameraDetectorErrorsModel(AugsBaseClass):
 
         return imageAsDN
     
-# TODO ImagesAugsModule
 class ImagesAugsModule(AugsBaseClass):
-    def __init__(self, sigma_noise: float, sigma_blur: tuple | float = (0.0001, 1.0),
-                 brightness_factor: tuple | float = (0.0001, 0.01),
-                 contrast_factor: tuple | float = (0.0001, 0.01), unnormalize_before: bool = False):
-        super(ImagesAugsModule, self).__init__()
+    """Apply the camera's brightness, contrast, blur and noise settings to images alone."""
 
-        # Store augmentations data
+    def __init__(
+        self,
+        sigma_noise: float,
+        sigma_blur: tuple[float, float] | float = (0.0001, 1.0),
+        brightness_factor: tuple[float, float] | float = (0.0001, 0.01),
+        contrast_factor: tuple[float, float] | float = (0.0001, 0.01),
+        unnormalize_before: bool = False,
+    ) -> None:
+        """Configure the common Kornia pipeline for the camera's intensity units."""
+        super().__init__()
         self.sigma_noise = sigma_noise
         self.sigma_blur = sigma_blur
         self.brightness_factor = brightness_factor
         self.contrast_factor = contrast_factor
         self.unnormalize_before = unnormalize_before
 
-        self.augmentations = build_kornia_augs(
-            sigma_noise, sigma_blur, brightness_factor, contrast_factor)
+        # Keep fixed values and sampled intervals in Kornia's two-endpoint form.
+        def _As_interval(value: float | tuple[float, float]) -> tuple[float, float]:
+            """Represent a fixed factor as an interval of width zero."""
+            return value if isinstance(value, tuple) else (value, value)
+
+        # Use the same image operators without the paired helper's keypoint handling or clamp.
+        config_ = AugmentationConfig(
+            data_keys=[DataKey.IMAGE],
+            min_max_brightness_factor=_As_interval(brightness_factor),
+            brightness_aug_prob=1.0,
+            min_max_contrast_factor=_As_interval(contrast_factor),
+            contrast_aug_prob=1.0,
+            kernel_size=(5, 5),
+            sigma_gaussian_blur=_As_interval(sigma_blur),
+            gaussian_blur_aug_prob=0.75,
+            # Draw the read noise deviation from [0, sigma_noise] for each image.
+            sigma_gaussian_noise_dn=(0.0, sigma_noise),
+            gaussian_noise_aug_prob=0.75,
+        )
+        self.augmentations = ImageAugmentationsHelper(config_).kornia_augs_module
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-
+        """Optionally convert to pixel units for noise and restore the original scale."""
         if self.unnormalize_before:
             x = 255.0 * x
 
