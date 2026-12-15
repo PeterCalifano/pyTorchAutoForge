@@ -1,2123 +1,1192 @@
-"""
-    _summary_
+"""Configure supervised or custom training with the shared stage runner."""
 
-_extended_summary_
+from __future__ import annotations
 
-:raises FileNotFoundError: _description_
-:raises ValueError: _description_
-:raises ValueError: _description_
-:raises ValueError: _description_
-:raises ValueError: _description_
-:raises ValueError: _description_
-:raises TypeError: _description_
-:raises NotImplementedError: _description_
-:raises TypeError: _description_
-:raises ValueError: _description_
-:raises ValueError: _description_
-:raises ValueError: _description_
-:raises NotImplementedError: _description_
-:raises NotImplementedError: _description_
-:raises ValueError: _description_
-:raises ValueError: _description_
-:raises NotImplementedError: _description_
-:raises optuna.TrialPruned: _description_
-:raises optuna.TrialPruned: _description_
-:raises optuna.TrialPruned: _description_
-:raises optuna.TrialPruned: _description_
-:raises ValueError: _description_
-:raises NotImplementedError: _description_
-:raises TypeError: _description_
-:raises ValueError: _description_
-:raises NotImplementedError: _description_
-:raises NotImplementedError: _description_
-:raises ValueError: _description_
-:return: _description_
-:rtype: _type_
-"""
-
-# TODO Add yaml interface for training, compatible with mlflow and optuna
-# The idea is to let the user specify all the parameters in a yaml file, which is then loaded and used
-# to set the configuration class. Default values are specified as the class defaults.
-# Loading methods only modify the parameters the user has specified
-
-# from warnings import deprecated
-from math import isnan
-from typing import Literal
-import pprint
-from typing import Any, IO
-import torch
-import mlflow
-import optuna
-import os
-import sys
-import time
-import colorama
-from pathlib import Path
-import traceback
-from torch import nn
-import numpy as np
-from torch.utils.data import DataLoader
-from dataclasses import dataclass, asdict, fields, field, MISSING
-import math
-
-from pyTorchAutoForge.datasets import DataloaderIndex, ImageAugmentationsHelper
-from pyTorchAutoForge.utils import GetDeviceMulti, AddZerosPadding, GetSamplesFromDataset, ComputeModelParamsStorageSize
-from pyTorchAutoForge.api.torch import SaveModel, LoadModel, AutoForgeModuleSaveMode
-from pyTorchAutoForge.api.mlflow import RecursiveLogParamsInDict
-from pyTorchAutoForge.optimization import CustomLossFcn
-
-from inputimeout import inputimeout, TimeoutOccurred
-
-# import datetime
-import yaml
-import copy
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, fields, replace
 from enum import Enum
+from functools import partial
+from pathlib import Path
+from typing import IO, TYPE_CHECKING, Any, Literal, TypeAlias, cast
+from uuid import uuid4
 
-# Key class to use tensorboard with PyTorch. VSCode will automatically ask if you want to load tensorboard in the current session.
-import torch.optim as optim
-import inspect
+import torch
+from torch import Tensor, nn, optim
+from torch.optim.lr_scheduler import LRScheduler, ReduceLROnPlateau
+from torch.optim.swa_utils import AveragedModel, update_bn
+
+from pyTorchAutoForge.api.torch import LoadModel, SaveModel
+from pyTorchAutoForge.datasets import DataloaderIndex
+from pyTorchAutoForge.evaluation.metrics import (
+    ClassificationAccuracy,
+    RegressionMetrics,
+)
+from pyTorchAutoForge.monitoring import CompositeRunLogger, MlflowRunLogger, RunLogger
+from pyTorchAutoForge.optimization.lossFunctionsClasses import LossOutput
+from pyTorchAutoForge.optimization.training import (
+    AccumulationStrategy,
+    BestCheckpointAction,
+    StartCheckpoint,
+    EngineConfig,
+    EpochRecord,
+    EpochResult,
+    MetricAccumulator,
+    ObserverBinding,
+    RecoverySelection,
+    RunLoggerObserver,
+    RunResult,
+    RunStatus,
+    StageProgress,
+    Stateful,
+    SupportsStep,
+    TrainingEngine,
+    TrainingPlan,
+    TrainingPlanRunner,
+    TrainingStage,
+    TrainingStep,
+)
+from pyTorchAutoForge.optimization.training._detail.phase_state import step_modules
+from pyTorchAutoForge.optimization.training._detail.argument_checks import (
+    require_positive_ints,
+    require_bools,
+    require_nonnegative_floats,
+)
+from pyTorchAutoForge.optimization.training.loss_terms import classification_metric_settings
+from pyTorchAutoForge.utils import ComputeModelParamsStorageSize
+
+if TYPE_CHECKING:
+    from optuna.trial import Trial
+
+# A custom step defines its batch and state types. The manager passes them through.
+_Batches: TypeAlias = Iterable[Any]
+_LoaderFactory: TypeAlias = Callable[[StageProgress], _Batches]
 
 
 class TaskType(Enum):
-    '''Enum class to define task types for training and validation'''
-    CLASSIFICATION = 'classification'
-    REGRESSION = 'regression'
-    SEGMENTATION = 'segmentation'
-    CUSTOM = 'custom'
+    """Select metrics for the prediction problem, independently of its losses."""
+
+    CLASSIFICATION = "classification"
+    REGRESSION = "regression"
+    SEGMENTATION = "segmentation"
+    CUSTOM = "custom"
 
 
-# %% Training and validation manager class - 22-06-2024 (WIP)
-# TODO: Features to include:
-# 1) Multi-process/multi-threading support for training and validation of multiple models in parallel
-# 2) Logging of all relevat config and results to file (either csv or text from std output)
-# 3) Main training logbook to store all data to be used for model selection and hyperparameter tuning, this should be "per project"
-# 4) Training mode: k-fold cross validation leveraging scikit-learn
+class OptimizerType(Enum):
+    """Optimizer choices accepted by the dictionary and YAML readers."""
 
-
-@dataclass
-class LearnRateReductOnPlateauConfig():
-    '''Configuration dataclass for learning rate reduction on plateau. Contains all parameters for learning rate reduction on plateau.'''
-    lr_reduction_plateau_patience: int = 25  # Number of epochs to wait before reducing learning rate
-    lr_reduct_factor: float = 0.2
-    score_mode: Literal['min', 'max'] = 'min'
-    score_eval_thr: float = 1e-3
-    score_eval_thr_mode: Literal['rel', 'abs'] = 'rel'
-    min_lr: float = 1E-8
-    num_cooldown_epochs: int = 5
-
-    def to_scheduler_kwargs(self) -> dict:
-        return {
-            "factor":           self.lr_reduct_factor,
-            "patience":         self.lr_reduction_plateau_patience,
-            "cooldown":         self.num_cooldown_epochs,
-            "min_lr":           self.min_lr,
-            "mode":             self.score_mode,
-            "threshold":        self.score_eval_thr,
-            "threshold_mode":   self.score_eval_thr_mode,
-        }
-
-
-@dataclass()
-class ModelTrainingManagerConfig():  # TODO update to use BaseConfigClass
-    '''
-    Configuration dataclass for ModelTrainingManager class. Contains all parameters ModelTrainingManager accepts as configuration.
-    '''
-
-    # REQUIRED fields
-    # Task type for training and validation
-    tasktype: TaskType
-    batch_size: int
-
-    # DIFFERENTIABLE DATA AUGMENTATION
-    data_augmentation_module: torch.nn.Sequential | ImageAugmentationsHelper | None = None
-    augment_validation_data: bool = False
-    enable_augs_autograd: bool = False
-
-    # FIELDS with DEFAULTS
-    # Optimization strategy
-    num_of_epochs: int = 100  # Number of epochs for training
-    current_epoch: int = 0
-    keep_best: bool = True  # Keep best model during training
-    enable_early_pruning: bool = False  # Enable early pruning
-    pruning_patience: int = 50  # Number of epochs to wait before pruning
-    # Number of batches to accumulate gradients before updating weights
-    batch_accumulation_factor: int = 1
-    # Flag to determine whether to stop process if pruning is triggered
-    EXIT_ON_PRUNING: bool = True
-    # Number of samples used to compute running evaluation stats
-    example_eval_size: int = 256
-
-    enable_lr_reduction_on_plateau: bool = False
-    lr_reduction_plateau_config: LearnRateReductOnPlateauConfig = field(
-        default_factory=LearnRateReductOnPlateauConfig)
-
-    # Logging and export
-    mlflow_logging: bool = True  # Enable MLFlow logging
-    mlflow_experiment_name: str | None = None
-    eval_example: bool = False  # Evaluate example input during training
-    label_scaling_factors: torch.Tensor | None = None
-    checkpoint_dir: str = "./checkpoints"   # Directory to save model checkpoints
-    modelName: str = "trained_model"        # Name of the model to be saved
-    # Option to enable automatic export to ONNx (attempt)
-    export_best_to_onnx: bool = False
-    mlflow_unwrap_params_depth: int = 1
-
-    # Optimization parameters
-    lr_scheduler: Any | None = None
-    initial_lr: float = 1e-4
-    optim_momentum: float = 0.75  # Momentum value for SGD optimizer
-    optimizer: Any | None = torch.optim.Adam  # optimizer class
-
-    # Model checkpoint load if any
-    checkpoint_to_load: str | None = None  # Path to model checkpoint to load
-    load_strict: bool = False  # Load model checkpoint with strict matching of parameters
-    load_traced: bool = False  # Load model as traced model
-
-    # Hardware/special settings
-    # Default device is None at import time
-    device: torch.device | str | None = None
-    use_torch_amp: bool = False  # Decide whether to use torch AMP for training
-
-    # OPTUNA MODE options
-    optuna_trial: Any = None  # Optuna optuna_trial object
-
-    def __post_init__(self):
-
-        if self.device is None:
-            self.device = GetDeviceMulti(expected_max_vram_gb=2.0)
-
-        if not(torch.is_tensor(self.label_scaling_factors)) and self.label_scaling_factors is not None:
-            # Print warning
-            print(
-                "\033[38;5;208mWARNING: labels_scaling_factors is not a torch.Tensor. Overriden to None.\033[0m")
-            # Set to none
-            self.label_scaling_factors = None
-        
-        if self.label_scaling_factors is None and self.data_augmentation_module is None:
-            # Print warning
-            print("\033[38;5;208mWARNING: labels_scaling_factors is None and data_augmentation_module is None. No labels scaling will be applied.\033[0m")
-
-        elif isinstance(self.data_augmentation_module, ImageAugmentationsHelper):
-            if self.data_augmentation_module.augs_cfg.label_scaling_factors is not None:
-                self.label_scaling_factors = torch.Tensor(
-                    self.data_augmentation_module.augs_cfg.label_scaling_factors)
-
-        # Compute reciprocal of label_scaling_factors to use multiplication instead of division at runtime
-        if self.label_scaling_factors is not None:
-            self.label_scaling_factors = 1 / self.label_scaling_factors
-
-        # Switch AMP off if device is CPU
-        if self.device == 'cpu' and self.use_torch_amp is True:
-            print(
-                "\033[38;5;208mWARNING: torch AMP required, but device is CPU. Overriden to False.\033[0m")
-            self.use_torch_amp = False
-
-    def __copy__(self, instanceToCopy: 'ModelTrainingManagerConfig') -> 'ModelTrainingManagerConfig':
-        """
-        Create a shallow copy of the ModelTrainingManagerConfig instance.
-
-        Returns:
-            ModelTrainingManagerConfig: A new instance of ModelTrainingManagerConfig with the same configuration.
-        """
-        return ModelTrainingManagerConfig(**instanceToCopy.get_config_dict())
-
-    # DEVNOTE: dataclass generates __init__() automatically
-    # Same goes for __repr()__ for printing and __eq()__ for equality check methods
-
-    def get_config_dict(self) -> dict:
-        """
-        Returns the configuration of the model training manager as a dictionary.
-
-        This method converts the instance attributes of the model training manager
-        into a dictionary format using the `asdict` function.
-
-        Returns:
-            dict: A dictionary containing the attributes of the model training manager.
-        """
-        return asdict(self)
-
-    # def display(self) -> None:
-    #    print('ModelTrainingManager configuration parameters:\n\t', self.getConfig())
-
-    @classmethod
-    # DEVNOTE: classmethod is like static methods, but apply to the class itself and passes it implicitly as the first argument
-    def load_from_yaml(cls, yamlFile: str | IO) -> 'ModelTrainingManagerConfig':
-        '''Method to load configuration parameters from a yaml file containing configuration dictionary'''
-
-        if isinstance(yamlFile, str):
-            # Check if file exists
-            if not os.path.isfile(yamlFile):
-                raise FileNotFoundError(f"File not found: {yamlFile}")
-
-            with open(yamlFile, 'r') as file:
-
-                # TODO: VALIDATE SCHEMA
-
-                # Parse yaml file to dictionary
-                configDict = yaml.safe_load(file)
-        else:
-
-            # TODO: VALIDATE SCHEMA
-            configDict = yaml.safe_load(yamlFile)
-
-        # Call load_from_dict() method
-        return cls.load_from_dict(configDict)
-
-    @classmethod  # Why did I defined this class instead of using the __init__ method for dataclasses?
-    def load_from_dict(cls, configDict: dict) -> 'ModelTrainingManagerConfig':
-        """
-        Load configuration parameters from a dictionary and return an instance of the class. If attribute is not present, default/already assigned value is used unless required.
-
-        Args:
-            configDict (dict): A dictionary containing configuration parameters.
-
-        Returns:
-            ModelTrainingManagerConfig: An instance of the class with attributes defined from the dictionary.
-
-        Raises:
-            ValueError: If the configuration dictionary is missing any required fields.
-        """
-
-        # Get all field names from the class
-        fieldNames = {f.name for f in fields(cls)}
-        # Get fields in configuration dictionary
-        missingFields = fieldNames - configDict.keys()
-
-        # Check if any required field is missing (those with default values)
-        requiredFields = {f.name for f in fields(
-            cls) if f.default is MISSING and f.default_factory is MISSING}
-        missingRequired = requiredFields & missingFields
-
-        if missingRequired:
-            raise ValueError(
-                f"Config dict is missing required fields: {missingRequired}")
-
-        # Build initialization arguments for class (using autogen __init__() method)
-        # All fields not specified by configDict are initialized as default from cls values
-        initArgs = {key: configDict.get(key, getattr(cls, key))
-                    for key in fieldNames}
-
-        # Return instance of class with attributes defined from dictionary
-        return cls(**initArgs)
-
-    @classmethod
-    def getConfigParamsNames(cls) -> list:
-        '''Method to return the names of all parameters in the configuration class'''
-        return [f.name for f in fields(cls)]
-
-
-# TODO: define enum class for optimizers selection if not provided as instance
-class enumOptimizerType(Enum):
     SGD = 0
     ADAM = 1
     ADAMW = 2
 
-# %% ModelTrainingManager class - 24-07-2024
-# TODO rework trainer NOT to inherit from Config object!
+
+_Optimizer: TypeAlias = optim.Optimizer | type[optim.Optimizer] | OptimizerType
+_OPTIMIZERS: dict[OptimizerType, type[optim.Optimizer]] = {
+    OptimizerType.SGD: optim.SGD,
+    OptimizerType.ADAM: optim.Adam,
+    OptimizerType.ADAMW: optim.AdamW,
+}
 
 
-class ModelTrainingManager(ModelTrainingManagerConfig):
-    def __init__(self, model: nn.Module | None,
-                 lossFcn: nn.Module | CustomLossFcn,
-                 config: ModelTrainingManagerConfig | dict | str,
-                 optimizer: optim.Optimizer | enumOptimizerType | None = None,
-                 dataLoaderIndex: DataloaderIndex | None = None,
-                 paramsToLogDict: dict | None = None) -> None:
-        """
-        Initializes the ModelTrainingManager class.
+class TrialMetric(Enum):
+    """Select and report one objective for a live Optuna trial.
 
-        Parameters:
-        model (nn.Module): The neural network model to be trained.
-        lossFcn (Union[nn.Module, CustomLossFcn]): The loss function to be used during training.
-        config (Union[ModelTrainingManagerConfig, dict, str]): Configuration config for training. Can be a ModelTrainingManagerConfig instance, a dictionary, or a path to a YAML file.
-        optimizer (Union[optim.Optimizer, int, None], optional): The optimizer to be used for training. Can be an instance of torch.optim.Optimizer, an integer (0 for SGD, 1 for Adam), or None. Defaults to None.
+    MEAN_TRAIN_VALIDATION_LOSS gives equal weight to the training and validation epoch means.
+    """
 
-        Raises:
-        ValueError: If the optimizer is not an instance of torch.optim.Optimizer or an integer representing the optimizer type, or if the optimizer ID is not recognized.
-        """
-        # Load configuration parameters from config
-        if isinstance(config, str):
-            # Initialize ModelTrainingManagerConfig base instance from yaml file
-            super().load_from_yaml(config)
-
-        elif isinstance(config, dict):
-            # Initialize ModelTrainingManagerConfig base instance from dictionary
-            # This method only copies the attributes present in the dictionary, which may be a subset.
-            super().load_from_dict(config)
-
-        elif isinstance(config, ModelTrainingManagerConfig):
-            # Initialize ModelTrainingManagerConfig base instance from ModelTrainingManagerConfig instance
-            # Call init of parent class for shallow copy
-            super().__init__(**config.get_config_dict())
-            self.lr_reduction_plateau_config = config.lr_reduction_plateau_config
-
-        # Check that checkpoint_dir exists, if not create it
-        if not os.path.isdir(self.checkpoint_dir):
-            Warning(
-                f"Checkpoint directory {self.checkpoint_dir} does not exist. Creating it...")
-            os.makedirs(self.checkpoint_dir)
-
-        # Initialize ModelTrainingManager-specific attributes
-
-        if self.checkpoint_to_load is not None:
-            # Load graphs explicitly. A state dictionary needs the caller's architecture.
-            if self.load_traced:
-                model = LoadModel(None, self.checkpoint_to_load, AutoForgeModuleSaveMode.TORCHSCRIPT)
-            else:
-                model = LoadModel(model, self.checkpoint_to_load, strict=self.load_strict)
-        elif model is None:
-            raise ValueError(
-                "Neither model nor model checkpoint path provided. Cannot continue with optimization process.")
-
-        self.model: torch.nn.Module = (model).to(self.device)
-        
-        self.best_model: torch.nn.Module | None = None
-        self.best_epoch: int = 0
-
-        self.loss_fcn: torch.nn.Module = lossFcn
-
-        self.trainingDataloader: torch.utils.data.Dataloader | None = None
-        self.validationDataloader: torch.utils.data.Dataloader | None = None
-        # For additional evaluation phase if set provided. Validation loader is used if not.
-        self.testingDataloader: torch.utils.data.Dataloader | None = None
-
-        self.trainingDataloaderSize: int = 0
-        self.current_epoch: int = 0
-        self.num_of_updates: int = 0
+    MEAN_TRAIN_VALIDATION_LOSS = "mean_train_validation_loss"
+    VALIDATION_LOSS = "validation_loss"
+    ACCURACY = "accuracy"
 
 
-        self.currentTrainingLoss: float | None = None
-        self.currentValidationLoss: float | None = None
-        self.currentMlflowRun = mlflow.active_run()  # Returns None if no active run
+@dataclass
+class ReduceLROnPlateauConfig:
+    """Settings for the optional PyTorch ReduceLROnPlateau scheduler."""
 
-        if self.mlflow_experiment_name is not None:
-            # Update checkpointing directory to split in subfolders
-            self.checkpoint_dir = os.path.join(
-                self.checkpoint_dir, self.mlflow_experiment_name)
-            os.makedirs(self.checkpoint_dir, exist_ok=True)
+    patience: int = (
+        25  # Number of epochs to wait before reducing learning rate
+    )
+    factor: float = 0.2
+    threshold: float = 1e-3
+    threshold_mode: Literal["rel", "abs"] = "rel"
+    min_lr: float = 1e-8
+    cooldown: int = 5
 
-        self.current_lr: float = self.initial_lr
+    def to_scheduler_kwargs(self) -> dict[str, Any]:
+        """Translate the existing settings to PyTorch constructor arguments."""
+        return {
+            "factor": self.factor,
+            "patience": self.patience,
+            "cooldown": self.cooldown,
+            "min_lr": self.min_lr,
+            "threshold": self.threshold,
+            "threshold_mode": self.threshold_mode,
+        }
 
-        self.paramsToLogDict = None
-        if paramsToLogDict is not None:
-            self.paramsToLogDict = paramsToLogDict
 
-        # OPTUNA parameters
-        # DEVNOTE a Function or Callable object may be placed here. Define abstract class for this
-        self.optuna_custom_score = None
+@dataclass(kw_only=True)
+class ModelTrainingManagerConfig:
+    """Supply the training settings once, from Python, a mapping or a YAML file.
+
+    Use ``epochs`` for one stage, or ``plan`` for an ordered set of stages.
+    YAML uses a list under ``stages``. Models, callbacks, loaders and optimizers
+    with live state are supplied by Python callers.
+
+    Attributes:
+        tasktype: Prediction problem, or ``TaskType.CUSTOM`` for a custom step.
+        batch_size: Training batch size requested from the loader factory.
+        plan: Stage settings including trainable parameters and epoch policies.
+        target_scale: Divisors that convert raw targets to training units.
+        warm_start: Model weights for a fresh run, distinct from a resume.
+        checkpoint_dir: Parent of the unique directory created for each run.
+        gradient_accumulation_steps: Batches whose gradients one optimizer step averages.
+        accumulation_strategy: When accumulated batches call backward. ``None`` calls
+            backward after each batch for a supervised loss without augmentation,
+            with counts taken from the targets, and keeps the graphs otherwise. A
+            loss that returns ``lossCount`` needs ``AccumulationStrategy.RETAIN_GRAPHS``.
+        prompt_on_interrupt: Ask whether to stop when the user presses Ctrl+C.
+        trial_metric: Minimize a loss or maximize classification accuracy. Omit
+            this when a live trial should use the plan's explicit selection score.
+    """
+
+    tasktype: TaskType
+    batch_size: int | None = None
+    augmentation: nn.Module | None = None
+    augmentation_stages: tuple[str, ...] | None = None
+    augment_validation: bool = False
+    augmentation_grad_enabled: bool = False
+    epochs: int | None = None
+    plan: TrainingPlan | None = None
+    load_best_model_at_end: bool = True
+    enable_early_pruning: bool = False
+    pruning_patience: int = 50
+    gradient_accumulation_steps: int | None = None
+    accumulation_strategy: AccumulationStrategy | None = None
+    prompt_on_interrupt: bool = False
+    example_eval_size: int = 256
+    log_every_n_steps: int = 0
+
+    # Keep the optional plateau reduction independent of ordinary scheduling.
+    enable_lr_reduction_on_plateau: bool = False
+    lr_reduction_plateau_config: ReduceLROnPlateauConfig = field(
+        default_factory=ReduceLROnPlateauConfig
+    )
+    lr_scheduler: LRScheduler | ReduceLROnPlateau | None = None
+    learning_rate: float = 1e-4
+    momentum: float = 0.75
+    optimizer: _Optimizer = optim.Adam
+    max_grad_norm: float | None = None
+    swa_start_epoch: int | None = None
+
+    # Use one directory and one run ID per attempt, including parallel Optuna trials.
+    mlflow_logging: bool = True
+    mlflow_experiment_name: str | None = None
+    mlflow_tracking_uri: str | None = None
+    eval_example: bool = False
+    target_scale: Tensor | None = None
+    checkpoint_dir: str | Path = "./checkpoints"
+    model_name: str = "trained_model"
+    warm_start: str | Path | None = None
+    warm_start_strict: bool = True
+    device: torch.device | str | None = None
+    amp: bool | None = None
+    optuna_trial: Trial | None = None
+    trial_metric: TrialMetric | None = None
+
+    def __post_init__(self) -> None:
+        """Reject conflicting budgets, policies and scheduler settings before setup."""
+        if not isinstance(self.tasktype, TaskType) or (
+            self.trial_metric is not None and not isinstance(self.trial_metric, TrialMetric)
+        ):
+            raise TypeError("Use TaskType and TrialMetric members in a Python configuration.")
+        if self.accumulation_strategy is not None and not isinstance(
+            self.accumulation_strategy, AccumulationStrategy
+        ):
+            raise TypeError("Use an AccumulationStrategy member for accumulation_strategy.")
+        if self.tasktype is TaskType.REGRESSION and self.trial_metric is TrialMetric.ACCURACY:
+            raise ValueError("Regression has no classification accuracy. Choose a loss metric.")
+
+        # Keep YAML and direct construction consistent. A string such as "false"
+        # would otherwise enable tracking or change how the best model is chosen.
+        require_bools(
+            mlflow_logging=self.mlflow_logging,
+            eval_example=self.eval_example,
+            load_best_model_at_end=self.load_best_model_at_end,
+            warm_start_strict=self.warm_start_strict,
+            augment_validation=self.augment_validation,
+            augmentation_grad_enabled=self.augmentation_grad_enabled,
+            enable_early_pruning=self.enable_early_pruning,
+            enable_lr_reduction_on_plateau=self.enable_lr_reduction_on_plateau,
+            prompt_on_interrupt=self.prompt_on_interrupt,
+        )
+        if self.amp is not None:
+            require_bools(amp=self.amp)
+        if self.gradient_accumulation_steps is not None:
+            require_positive_ints(gradient_accumulation_steps=self.gradient_accumulation_steps)
+        require_nonnegative_floats(learning_rate=self.learning_rate, momentum=self.momentum)
+
+        # A serialized list of stages belongs under stages, never the live plan field.
+        if self.plan is not None and not isinstance(self.plan, TrainingPlan):
+            raise TypeError("Use TrainingPlan for plan or a list of mappings under stages.")
+        if self.plan is not None and self.epochs is not None:
+            raise ValueError("Choose epochs or a plan with stages, not both.")
+        if self.plan is None and self.epochs is None:
+            self.epochs = 100
+        if self.epochs is not None:
+            require_positive_ints(epochs=self.epochs)
+        if self.batch_size is not None:
+            require_positive_ints(batch_size=self.batch_size)
+        if self.enable_early_pruning:
+            require_positive_ints(pruning_patience=self.pruning_patience)
+        if self.eval_example:
+            require_positive_ints(example_eval_size=self.example_eval_size)
+        if self.augmentation_stages is not None and (
+            not isinstance(self.augmentation_stages, (tuple, list))
+            or not all(isinstance(name_, str) and name_.strip() for name_ in self.augmentation_stages)
+        ):
+            raise ValueError("augmentation_stages requires a list or tuple of stage names.")
+        if not isinstance(self.lr_reduction_plateau_config, ReduceLROnPlateauConfig):
+            raise TypeError("lr_reduction_plateau_config requires ReduceLROnPlateauConfig.")
+        if (
+            not isinstance(self.model_name, str)
+            or not self.model_name.strip()
+            or self.model_name in {".", ".."}
+            or Path(self.model_name).name != self.model_name
+        ):
+            raise ValueError("model_name must be a nonempty file name without directories.")
+        if type(self.log_every_n_steps) is not int or self.log_every_n_steps < 0:
+            raise ValueError("log_every_n_steps must be a nonnegative integer.")
+        if self.swa_start_epoch is not None and (
+            type(self.swa_start_epoch) is not int or self.swa_start_epoch < 0
+        ):
+            raise ValueError("swa_start_epoch must be a zero-based epoch index.")
+        if self.swa_start_epoch is not None:
+            budget_ = (
+                sum(stage_.epochs for stage_ in self.plan.stages)
+                if self.plan is not None else self.epochs
+            )
+            if budget_ is None or self.swa_start_epoch >= budget_:
+                raise ValueError("swa_start_epoch must be within the plan's zero-based epoch budget.")
+        if self.enable_lr_reduction_on_plateau and isinstance(self.lr_scheduler, ReduceLROnPlateau):
+            raise ValueError("Choose one plateau scheduler.")
+
+        # A typed first stage already specifies the initial update. Never drop
+        # a conflicting manager option or move weights to a different device.
+        first_ = self.plan.stages[0].engine_config if self.plan is not None else None
+        if first_ is not None:
+            for name_, value_, stage_value_ in (
+                ("amp", self.amp, first_.amp),
+                ("gradient_accumulation_steps", self.gradient_accumulation_steps, first_.gradient_accumulation_steps),
+                ("accumulation_strategy", self.accumulation_strategy, first_.accumulation_strategy),
+                ("max_grad_norm", self.max_grad_norm, first_.max_grad_norm),
+            ):
+                # Python compares True equal to 1. Never accept it as an update count.
+                if value_ is not None and (
+                    isinstance(value_, bool) != isinstance(stage_value_, bool)
+                    or value_ != stage_value_
+                ):
+                    raise ValueError(f"{name_} conflicts with the first stage's EngineConfig.")
+
+        # Probe accelerators only when neither the caller nor the plan selected a device.
+        if self.device is None and self.plan is not None:
+            self.device = next(
+                (s_.engine_config.device for s_ in self.plan.stages if s_.engine_config is not None), None
+            )
+        if self.device is None:
+            from pyTorchAutoForge.utils import GetDeviceMulti
+
+            self.device = GetDeviceMulti(expected_max_vram_gb=2.0)
+        if self.plan is not None:
+            for stage_ in self.plan.stages:
+                if stage_.engine_config and torch.device(stage_.engine_config.device) != torch.device(self.device):
+                    raise ValueError(
+                        f"Stage {stage_.name!r} specifies device {stage_.engine_config.device}. "
+                        f"Use the same device as the manager ({self.device}) in every stage."
+                    )
+
+    def get_config_dict(self) -> dict[str, object]:
+        """Return loggable settings without traversing live modules or trial storage."""
+        settings_: dict[str, object] = {}
+        for item_ in fields(self):
+            value_ = getattr(self, item_.name)
+            if value_ is None or item_.name in {"optuna_trial", "plan", "mlflow_tracking_uri"}:
+                continue
+            if isinstance(value_, Tensor):
+                value_ = value_.detach().cpu().tolist()
+            elif isinstance(value_, Enum):
+                value_ = value_.name
+            elif isinstance(value_, type):
+                value_ = value_.__name__
+            elif isinstance(value_, (nn.Module, optim.Optimizer, LRScheduler, ReduceLROnPlateau)):
+                value_ = type(value_).__name__
+            settings_[item_.name] = value_
         if self.optuna_trial is not None:
-            self.OPTUNA_MODE = True
-        else:
-            self.OPTUNA_MODE = False
+            settings_["optuna_trial_ID"] = self.optuna_trial.number
+            settings_["optuna"] = self.optuna_trial.params
+        return settings_
 
-        # Set kornia transform device
-        if self.data_augmentation_module is not None:
-            self.data_augmentation_module = self.data_augmentation_module.to(
-                self.device)
-
-        # Initialize dataloaders if provided
-        if dataLoaderIndex is not None:
-            self.setDataloaders(dataLoaderIndex)
-
-        # Handle override of optimizer inherited from ModelTrainingManagerConfig
-        # TODO review implementation
-        if optimizer is not None:  # Override
-            if isinstance(optimizer, optim.Optimizer):
-                self._reinstantiate_optimizer(optimizer)
-            elif isinstance(optimizer, enumOptimizerType) or issubclass(optimizer, optim.Optimizer):
-                self._define_optimizer(optimizer)
-            else:
-                Warning(
-                    'Overriding of optimizer failed. Attempt to use optimizer from ModelTrainingManagerConfig...')
-
-        else:  # Use optimizer from ModelTrainingManagerConfig
-            if self.optimizer is not None:
-                if isinstance(self.optimizer, optim.Optimizer):
-                    self._reinstantiate_optimizer()
-                elif isinstance(self.optimizer, enumOptimizerType) or issubclass(self.optimizer, optim.Optimizer):
-                    self._define_optimizer(self.optimizer)
-            else:
-                raise ValueError(
-                    'Optimizer must be specified either in the ModelTrainingManagerConfig as torch.optim.Optimizer instance or as an argument in __init__ of this class!')
-
-        # Additional initializations
-        if not (os.path.isdir(self.checkpoint_dir)):
-            os.mkdir(self.checkpoint_dir)
-
-        # Define reduction on plateau scheduler
-        if self.enable_lr_reduction_on_plateau is not None and self.optimizer is not None:
-            config = self.lr_reduction_plateau_config.to_scheduler_kwargs()
-            self.lr_reduct_plateau = optim.lr_scheduler.ReduceLROnPlateau(optimizer=self.optimizer,
-                                                                          **config)
-
-        # Torch AMP objects
-        self.grad_scaler = torch.amp.GradScaler(
-            device=self.device, enabled=self.use_torch_amp)
-
-    # Instance methods below
-    def _define_optimizer(self, optimizer: optim.Optimizer | enumOptimizerType) -> None:
-        """
-        Define and set the optimizer for the model training.
-
-        Parameters:
-        optimizer (Union[torch.optim.Optimizer, int]): The optimizer to be used for training. 
-            It can be an instance of a PyTorch optimizer or an integer identifier.
-            - If 0 or torch.optim.SGD, the Stochastic Gradient Descent (SGD) optimizer will be used.
-            - If 1 or torch.optim.Adam, the Adam optimizer will be used.
-
-        Raises:
-        ValueError: If the optimizer ID is not recognized (i.e., not 0 or 1).
-        """
-        fused_ = True if "cuda" in self.device else False
-
-        if optimizer == enumOptimizerType.SGD or optimizer == torch.optim.SGD:
-            self.optimizer = torch.optim.SGD(
-                self.model.parameters(), lr=self.initial_lr, momentum=self.optim_momentum)
-
-        elif optimizer == enumOptimizerType.ADAM or optimizer == torch.optim.Adam:
-            self.optimizer = torch.optim.Adam(
-                self.model.parameters(), lr=self.initial_lr, fused=fused_)
-
-        elif optimizer == enumOptimizerType.ADAMW or optimizer == torch.optim.AdamW:
-            self.optimizer = torch.optim.AdamW(
-                self.model.parameters(), lr=self.initial_lr, fused=fused_)
-        else:
-            raise ValueError(
-                'Optimizer not recognized. Please provide a valid optimizer type or ID from enumOptimizerType enumeration class.')
-
-    def _reinstantiate_optimizer(self, optimizer_override: optim.Optimizer | None = None) -> None:
-        """
-        Reinstantiates the optimizer with the same hyperparameters but with the current model parameters.
-        """
-        if optimizer_override is not None:
-            self.optimizer = optimizer_override
-
-        if self.model is None:
-            raise ValueError(
-                'Model is not defined. Cannot reinstantiate optimizer.')
-        optim_class = self.optimizer.__class__
-        optim_params = self.optimizer.param_groups[0]
-
-        # Determine which keys __init__ actually accepts
-        class_signature_ = inspect.signature(optim_class.__init__)
-        valid_keys = set(class_signature_.parameters) - {'self', 'params'}
-
-        filtered_params = {k: v for k,
-                           v in optim_params.items() if k in valid_keys}
-
-        # Reinstantiate with valid kwargs arguments
-        self.optimizer = optim_class(
-            self.model.parameters(), **filtered_params)
-
-        if self.lr_scheduler is not None:
-            # Reset initial_lr of each group
-            base_lr = self.optimizer.param_groups[0]["lr"]
-            for pg in self.optimizer.param_groups:
-                pg["initial_lr"] = base_lr
-
-            self._reassign_optimizer_to_scheduler(self.lr_scheduler)
-
-    def _reassign_optimizer_to_scheduler(self, lr_scheduler):
-        # Add the new optimizer to *this scheduler
-        lr_scheduler.optimizer = self.optimizer
-
-        # If *this scheduler wraps other schedulers, recurse into them
-        #    SequentialLR uses `schedulers`, other wrappers may use `_schedulers`.
-        for attr in ("schedulers", "_schedulers"):
-            children_scheduler = getattr(lr_scheduler, attr, None)
-            if children_scheduler is not None:
-                for subscheduler in children_scheduler:
-                    self._reassign_optimizer_to_scheduler(
-                        subscheduler)  # Recurse assignment
-                break
-
-    def setDataloaders(self, dataloaderIndex: DataloaderIndex) -> None:
-        """
-        Sets the training and validation dataloaders using the provided DataloaderIndex.
+    @classmethod
+    def load_from_yaml(
+        cls, yaml_file: str | Path | IO[str], *, num_epochs: int | None = None
+    ) -> ModelTrainingManagerConfig:
+        """Read a YAML mapping using the dictionary reader.
 
         Args:
-            dataloaderIndex (DataloaderIndex): An instance of DataloaderIndex that provides
-                                               the training and validation dataloaders.
-        """
-        if not isinstance(dataloaderIndex, DataloaderIndex):
-            raise TypeError(
-                f'{colorama.Fore.RED}Expected dataloaderIndex to be of type DataloaderIndex, but found {type(dataloaderIndex)} instead.')
-
-        self.trainingDataloader = dataloaderIndex.TrainingDataLoader
-        self.validationDataloader = dataloaderIndex.ValidationDataLoader
-
-        self.trainingDataloaderSize: int = len(self.trainingDataloader)
-        self.validationDataloaderSize: int = len(self.validationDataloader)
-
-        if dataloaderIndex.testingDataLoader is not None:
-            self.testingDataloader = dataloaderIndex.testingDataLoader
-
-        print(
-            f"Training DataLoader size: {self.trainingDataloaderSize}, Validation DataLoader size: {self.validationDataloaderSize}")
-
-    def get_traced_model(self, device=None):
-        # TODO make fail safe (i.e. try except print without stopping execution, because this step can fail for a wide variety of reasons)
-        if device is None:
-            device = self.device
-
-        # Get internal model (best or model)
-        model = self.best_model if (self.best_model is not None) else self.model
-
-        try:
-            raise NotImplementedError('Method not implemented yet.')
-
-        except Exception as e:
-            print(
-                f"\033[38;5;208mError while tracing model: {e}\033[0m. Model instance will be return as python object instead.")
-            return model
-
-    def _print_session_info(self):
-        """
-        Prints the session information and configuration settings for the model training.
-
-        This method provides a detailed overview of the current training session, including:
-        - Task type
-        - Model name
-        - Device being used
-        - Checkpoint directory and file
-        - MLflow logging status
-        - Number of epochs
-        - Trainer mode (OPTUNA or NORMAL)
-        - Initial learning rate
-        - Optimizer and scheduler details
-        - Batch size
-        - Keep-best strategy status
-        - Validation augmentation status
-
-        If an augmentation pipeline is defined, it also prints the details of each transform in the pipeline,
-        including the class name and parameters.
+            yaml_file: Local file path or open text stream.
+            num_epochs: Explicit CLI override for a single stage.
 
         Returns:
-            None
+            A configuration with typed stage and optimizer settings.
         """
+        import yaml
 
-        # Print out session information to check config
-        formatted_output = f"""
-        SESSION INFO
-
-        - Task Type:                  {self.tasktype}
-        - Model Name:                 {self.modelName}
-        - Device:                     {self.device}
-        - Checkpoint Directory:       {self.checkpoint_dir}
-        - Mlflow Logging:             {self.mlflow_logging}
-        - Checkpoint file:            {self.checkpoint_to_load}
-
-        SETTINGS
-
-        - Number of Epochs:           {self.num_of_epochs}
-        - Trainer Mode:               {'OPTUNA' if self.OPTUNA_MODE else 'NORMAL'}
-        - Initial Learning Rate:      {self.initial_lr:0.8g}
-        - Optimizer:                  {self.optimizer.__class__.__name__}
-        - Scheduler:                  {self.lr_scheduler.__class__.__name__ if self.lr_scheduler is not None else 'None'}
-        - Default batch size:         {self.batch_size}
-        - Keep-best strategy:         {self.keep_best}
-        - Augment validation:         {self.augment_validation_data}
-        - Batch accumulation factor:  {self.batch_accumulation_factor}
-        """
-        print(formatted_output)
-
-        if self.data_augmentation_module is not None and isinstance(self.data_augmentation_module, torch.nn.Sequential):
-            print("\033[35mKornia nn.Sequential augmentation pipeline:\033[0m")
-            for idx, transform in enumerate(self.data_augmentation_module):
-                print(f"  ({idx}): {transform.__class__.__name__}")
-
-                # Print each parameter for the transform
-                params = vars(transform)
-                for param, value in params.items():
-                    print(f"      - {param}: {value}")
-
-        elif isinstance(self.data_augmentation_module, ImageAugmentationsHelper):
-            print(
-                "\033[35mImage Augmentation helper pipeline configuration:\033[0m")
-            pprint.pprint(
-                object=self.data_augmentation_module.augs_cfg, indent=2)
+        if isinstance(yaml_file, (str, Path)):
+            with Path(yaml_file).open(encoding="utf-8") as file_:
+                settings_ = yaml.safe_load(file_)
         else:
-            print("No Kornia augmentation pipeline defined.")
-
-    # def trainInternalModelOneEpoch_(self):
-    #    self.trainModelOneEpoch_(model)
-
-    def _train_model_one_epoch(self):
-        '''
-        Internal method to train the model using the specified datasets and loss function. Not intended to be called as standalone.
-        '''
-
-        if self.optimizer is None:
-            raise TypeError(
-                'Optimizer is not defined. Cannot proceed with training.')
-
-        if self.trainingDataloader is None:
-            raise ValueError('No training dataloader provided.')
-
-        running_loss: float = 0.0
-        run_time_total: float = 0.0
-        loop_iter_number: int = 0
-        current_batch: int = 1
-        is_last_batch: bool = False
-
-        # Set model instance in training mode and zero out gradients
-        self.model.train()
-        self.optimizer.zero_grad()
-
-        current_loop_time: float = 0.0
-        start_time = time.perf_counter()  # Start timer
-
-        for batch_idx, (X, Y) in enumerate(self.trainingDataloader):
-
-            loop_iter_number += 1
-
-            # Check if batch is the last one
-            if batch_idx + 1 == self.trainingDataloaderSize:
-                is_last_batch = True
-
-            # Get input and labels and move to target device memory
-            # Define input, label pairs for target device
-            # DEVNOTE: TBD if this goes here or if to move dataloader to device
-            X, Y = X.to(self.device), Y.to(self.device)
-
-            if self.data_augmentation_module is not None:
-                if self.enable_augs_autograd:
-                    # Perform data augmentation with gradients
-                    X, Y = self.augment_data_batch(X, Y)
-                else:
-                    # Perform data augmentation without gradients
-                    with torch.no_grad():
-                        X, Y = self.augment_data_batch(X, Y)
-
-            elif self.label_scaling_factors is not None:
-                # Apply label scaling factors if provided and no augmentation module is set
-                Y = Y * self.label_scaling_factors.to(Y.device)
-
-            # Perform FORWARD PASS to get predictions (autocast is no-ops if use_torch_amp == false)
-            device_ = self.device
-            if device_ is None:
-                raise ValueError('Device is not defined. Cannot proceed with training.')
-            elif isinstance(device_, torch.device):
-                device_ = device_.type
-
-            with torch.autocast(device_type=device_, dtype=torch.float16, enabled=self.use_torch_amp):
-                # Evaluate model at input, calls forward() method
-                predicted_values = self.model(X)
-
-                # Evaluate loss function to get loss value dictionary
-                train_loss_dict = self.loss_fcn(predicted_values, Y)
-
-                # Get loss value from dictionary
-                train_loss_value = train_loss_dict.get('lossValue') if isinstance(
-                    train_loss_dict, dict) else train_loss_dict
-
-                assert train_loss_value is not None, "Loss value cannot be None. Check loss function implementation."
-
-                if self.batch_accumulation_factor > 1:
-                    train_loss_value /= self.batch_accumulation_factor
-
-            # TODO: here one may log intermediate metrics at each update
-            # if self.mlflow_logging:
-            #     mlflow.log_metrics()
-
-            # Update running value of loss for status bar at current epoch
-            running_loss += train_loss_value.detach().cpu().float()
-
-            # Perform BACKWARD PASS to update parameters
-            # Compute gradients (wrapped in grad scaler for AMP)
-            self.grad_scaler.scale(train_loss_value).backward()
-
-            if ((batch_idx + 1) % self.batch_accumulation_factor == 0) or is_last_batch:
-                # Make optimization step and reset gradients
-                # Apply gradients from the loss
-                self.grad_scaler.step(self.optimizer)
-                self.grad_scaler.update()  # Update grad scaler for AMP
-
-                self.optimizer.zero_grad()  # Reset gradients for next iteration
-                self.num_of_updates += 1
-            else:
-                continue  # Accumulate more batches before update
-
-            if self.device is not None:
-                if isinstance(self.device, str):
-                    if self.device.startswith('cuda'):
-                        # Synchronize CUDA stream once here
-                        torch.cuda.synchronize()
-                elif isinstance(self.device, torch.device):
-                    if self.device.type == 'cuda':
-                        # Synchronize CUDA stream once here
-                        torch.cuda.synchronize()
-
-            # Update total loop time
-            current_loop_time = time.perf_counter() - start_time
-            run_time_total += current_loop_time
-
-            # Calculate progress
-            current_batch = batch_idx + 1
-            progress_info = f"  E[{self.current_epoch+1}/{self.num_of_epochs}] - Training: Batch {batch_idx+1}/{self.trainingDataloaderSize}, avg. loss: {running_loss / current_batch:4.5g}, num. of steps: {self.num_of_updates}, single loop time: {1000 * current_loop_time:4.4g} [ms], per-batch avg. time: {1000*run_time_total/loop_iter_number:4.4g} [ms], current lr: {self.current_lr:.06g}"
-
-            # Print progress on the same line
-            print(progress_info, end="\r")
-
-            # Reset timer
-            start_time = time.perf_counter()
-
-            # TODO: implement management of SWA model
-            # if swa_model is not None and epochID >= swa_start_epoch:
-
-        print('\n')  # Add newline after progress bar
-        return running_loss / current_batch
-
-    def validateInternalModel_(self):
-        """Wrapper function to call validation method on internal model state"""
-
-        validation_loss_value = self.validateModel_(self.model)
-
-        return validation_loss_value
-
-    def validateModel_(self, model: torch.nn.Module):
-        """Method to validate the model using the specified datasets and loss function. Not intended to be called as standalone."""
-        if self.validationDataloader is None:
-            raise ValueError('No validation dataloader provided.')
-        if self.model is None:
-            raise ValueError('No model provided.')
-
-        # TODO improve this method, no real need to have two separate cycles for classification and regression. Just move different code to submethods. Moreover, need to adapt for other applications
-
-        model.eval()
-        validation_loss_value = 0.0  # Accumulation variables
-        # batchMaxLoss = 0
-        # validationData = {}  # Dictionary to store validation data
-
-        # Backup the original batch size (DEVNOTE TODO Does it make sense?)
-        original_dataloader = self.validationDataloader
-
-        # Temporarily initialize a new dataloader for validation
-        # TODO replace this heuristics with something more grounded and memory aware!
-        newBatchSizeTmp = 2 * self.validationDataloader.batch_size
-
-        device_is_cuda = False
-        if self.device is not None:
-            if isinstance(self.device, str):
-                if self.device.startswith('cuda'):
-                    device_is_cuda = True
-            elif isinstance(self.device, torch.device):
-                if self.device.type == 'cuda':
-                    device_is_cuda = True
-
-        tmpDataloader = DataLoader(original_dataloader.dataset,
-                                   batch_size=newBatchSizeTmp,
-                                   shuffle=False,
-                                   drop_last=False,
-                                   pin_memory=device_is_cuda,
-                                   num_workers=0
-                                   )
-
-        num_of_batches = len(tmpDataloader)
-        dataset_size = len(tmpDataloader.dataset)
-
-        with torch.no_grad():
-            run_time_total = 0.0
-
-            if self.tasktype == TaskType.CLASSIFICATION:
-                # TODO rework trainer structure entirely, quite old and outdated now
-
-                if not (isinstance(self.loss_fcn, torch.nn.CrossEntropyLoss)):
-                    raise NotImplementedError(
-                        'Current classification validation function only supports nn.CrossEntropyLoss.')
-
-                correct_predictions = 0
-
-                for batch_idx, (X, Y) in enumerate(tmpDataloader):
-
-                    # Start timer for batch processing time
-                    start_time = time.perf_counter()
-
-                    # Get input and labels and move to target device memory
-                    X, Y = X.to(self.device), Y.to(self.device)
-
-                    # Run data agmentations
-                    if self.data_augmentation_module is not None and self.augment_validation_data:
-                        # DEVNOTE current implementation limited to keypoints.
-                        # How to allow extraction of entries in Y?
-                        X, Y = self.augment_data_batch(X, Y)
-                    elif self.label_scaling_factors is not None:
-                        # Apply label scaling factors when available.
-                        Y = Y * self.label_scaling_factors.to(Y.device)
-
-                    # Perform FORWARD PASS
-                    predicted_val = model(X)  # Evaluate model at input
-
-                    # Evaluate loss function to get loss value dictionary
-                    valid_loss_dict = self.loss_fcn(predicted_val, Y)
-                    validation_loss_value += valid_loss_dict.get('lossValue') if isinstance(
-                        valid_loss_dict, dict) else valid_loss_dict.item()
-
-                    # Evaluate how many correct predictions (assuming CrossEntropyLoss)
-                    correct_predictions += (predicted_val.argmax(1)
-                                            == Y).type(torch.float).sum().item()
-
-                    # Accumulate batch processing time
-                    run_time_total += time.perf_counter() - start_time
-
-                    # Calculate progress
-                    current_batch = batch_idx + 1
-                    progress_info = f"  E[{self.current_epoch+1}/{self.num_of_epochs}] - Validation: Batch {batch_idx+1}/{num_of_batches}, avg. loss: {validation_loss_value / current_batch:4.5g}, per-batch avg. time: {1000*run_time_total/(current_batch):4.4g} [ms]"
-
-                    # Print progress on the same line
-                    print(progress_info, end="\r")
-
-                # Compute batch size normalized loss value
-                validation_loss_value /= num_of_batches
-                # Compute percentage of correct classifications over dataset size
-                correct_predictions /= dataset_size
-                print(
-                    f"\n\t\tFinal score - accuracy: {(100*correct_predictions):0.2f}%, average loss: {validation_loss_value:.4f}\n")
-                return validation_loss_value, correct_predictions
-
-            elif self.tasktype == TaskType.REGRESSION:
-
-                for batch_idx, (X, Y) in enumerate(tmpDataloader):
-
-                    # Start timer for batch processing time
-                    start_time = time.perf_counter()
-
-                    # Get input and labels and move to target device memory
-                    X, Y = X.to(self.device), Y.to(self.device)
-
-                    # Perform data augmentation on batch
-                    if self.data_augmentation_module is not None and self.augment_validation_data:
-                        X, Y = self.augment_data_batch(X, Y)
-                        
-                    elif self.label_scaling_factors is not None:
-                        # Apply label scaling factors when available.
-                        Y = Y * self.label_scaling_factors.to(Y.device)
-                    
-                    # Perform FORWARD PASS
-                    predicted_val = model(X)  # Evaluate model at input
-
-                    # Evaluate loss function to get loss value dictionary
-                    valid_loss_dict = self.loss_fcn(predicted_val, Y)
-
-                    # Get loss value from dictionary
-                    validation_loss_value += valid_loss_dict.get('lossValue') if isinstance(
-                        valid_loss_dict, dict) else valid_loss_dict.item()
-
-                    # Accumulate batch processing time
-                    run_time_total += time.perf_counter() - start_time
-
-                    # Calculate progress
-                    current_batch = batch_idx + 1
-                    progress = f"\tValidation: Batch {batch_idx+1}/{num_of_batches}, average loss: {validation_loss_value / current_batch:4.5g}, average loop time: {1000 * run_time_total/(current_batch):4.2f} [ms]"
-
-                    # Print progress on the same line
-                    sys.stdout.write('\r' + progress)
-                    sys.stdout.flush()
-
-                # Compute batch size normalized loss value
-                validation_loss_value /= num_of_batches
-                print(
-                    f"\n\t\tFinal score - avg. loss: {validation_loss_value:4.5g}\n")
-
-                return validation_loss_value
-
-            else:
-                raise NotImplementedError(
-                    'Custom task type not implemented yet.')
-
-    def trainAndValidate(self):
+            settings_ = yaml.safe_load(yaml_file)
+        return cls.load_from_dict(settings_, num_epochs=num_epochs)
+
+    @classmethod
+    def load_from_dict(
+        cls, config_dict: Mapping[str, Any], *, num_epochs: int | None = None
+    ) -> ModelTrainingManagerConfig:
+        """Decode serialized choices without deep-copying objects supplied by Python.
+
+        Args:
+            config_dict: Configuration fields and optionally a list of stage mappings.
+            num_epochs: Override the budget of a single stage.
+
+        Returns:
+            A configuration with the original optimizer, trial and module instances.
+
+        Raises:
+            ValueError: A field is unknown or required settings are missing.
         """
-        trainAndValidate _summary_
+        if not isinstance(config_dict, Mapping) or "tasktype" not in config_dict:
+            raise ValueError("Training configuration must be a mapping with tasktype.")
+        values_ = dict(config_dict)
+        values_["tasktype"] = TaskType(values_["tasktype"])
+        if values_.get("trial_metric") is not None:
+            values_["trial_metric"] = TrialMetric(values_["trial_metric"])
+        if values_.get("accumulation_strategy") is not None:
+            values_["accumulation_strategy"] = AccumulationStrategy(values_["accumulation_strategy"])
+        optimizer_ = values_.get("optimizer")
+        if isinstance(optimizer_, str):
+            try:
+                values_["optimizer"] = OptimizerType[optimizer_.upper()]
+            except KeyError as error_:
+                raise ValueError(
+                    f"Unknown optimizer {optimizer_!r}. Use SGD, Adam or AdamW."
+                ) from error_
+        plateau_ = values_.get("lr_reduction_plateau_config")
+        if isinstance(plateau_, Mapping):
+            values_["lr_reduction_plateau_config"] = ReduceLROnPlateauConfig(**plateau_)
+        if values_.get("target_scale") is not None:
+            values_["target_scale"] = torch.as_tensor(values_["target_scale"])
 
-        _extended_summary_
+        # Keep transforms and factories in Python. A file can only declare data.
+        if "stages" in values_:
+            if "plan" in values_ or "epochs" in values_:
+                raise ValueError("Use stages without a second plan or epochs.")
+            rows_ = values_.pop("stages")
+            if not isinstance(rows_, list) or not rows_:
+                raise ValueError("stages must be a nonempty list.")
+            stages_ = tuple(_Read_stage(row_) for row_ in rows_)
+            values_["plan"] = TrainingPlan(values_.pop("version", "supervised"), stages_)
 
-        :raises optuna.TrialPruned: _description_
-        :raises optuna.TrialPruned: _description_
-        :raises optuna.TrialPruned: _description_
-        :raises optuna.TrialPruned: _description_
-        :return: _description_
-        :rtype: _type_
-        """
-        colorama.init(autoreset=True)
+        # Preserve stage names as complete strings, including for a one-stage transform.
+        if (names_ := values_.get("augmentation_stages")) is not None:
+            if not isinstance(names_, (tuple, list)) or not all(
+                isinstance(name_, str) for name_ in names_
+            ):
+                raise ValueError("augmentation_stages requires a list of stage names.")
+            values_["augmentation_stages"] = tuple(names_)
 
-        if self.trainingDataloader is None:
-            raise ValueError(
-                f'{colorama.Fore.RED}No training dataloader provided. Cannot proceed.')
-
-        if self.validationDataloader is None:
-            raise ValueError(
-                f'{colorama.Fore.RED}No validation dataloader provided or split from training. Cannot proceed.')
-
-        # Spin mlflow pipeline if required
-        self.startMlflowRun()  # DEVNOTE: TODO split into more subfunctions
-
-        print(f'\n\n{colorama.Style.BRIGHT}{colorama.Fore.BLUE}-------------------------- Training and validation session start --------------------------\n')
-        self._print_session_info()
-
-        model_save_name = None
-        no_new_best_counter = 0
-
-        try:
-            if self.OPTUNA_MODE:
-                trial_printout = f" of trial {self.optuna_trial.number}"
+        # A single CLI count cannot specify how to distribute epochs across stages.
+        if num_epochs is not None:
+            plan_ = values_.get("plan")
+            if plan_ is None:
+                values_["epochs"] = num_epochs
+            elif isinstance(plan_, TrainingPlan) and len(plan_.stages) == 1:
+                stage_ = replace(plan_.stages[0], epochs=num_epochs)
+                values_["plan"] = replace(plan_, stages=(stage_,))
             else:
-                trial_printout = ""
+                raise ValueError("--num_epochs can only override a single stage.")
+        unknown_ = values_.keys() - {item_.name for item_ in fields(cls)}
+        if unknown_:
+            raise ValueError(f"Unknown training settings {sorted(unknown_)}.")
+        return cls(**values_)
 
-            ### Pre-training operations
-            if self.checkpoint_to_load is not None:
-                # If restart from check point, perform validation first to set current best
-                validation_loss_value = self.validateModel_(self.model)
 
-                if isinstance(validation_loss_value, tuple):
-                    validation_loss_value = validation_loss_value[0]
+def _Read_stage(settings: Mapping[str, Any]) -> TrainingStage:
+    """Decode a declarative subset of TrainingStage without importing executable code."""
+    allowed_ = {
+        "name",
+        "epochs",
+        "max_batches",
+        "max_validation_batches",
+        "monitor",
+        "learning_rate",
+        "batch_size",
+        "start_from",
+        "minimize",
+        "early_stopping_patience",
+        "version",
+    }
+    if not isinstance(settings, Mapping) or not {"name", "epochs"}.issubset(settings):
+        raise ValueError("Each stage must specify a name and epochs.")
+    unknown_ = settings.keys() - allowed_
+    if unknown_:
+        raise ValueError(
+            f"Unknown stage settings {sorted(unknown_)}. Use a typed plan for callbacks."
+        )
+    values_ = dict(settings)
+    if "start_from" in values_:
+        values_["start_from"] = StartCheckpoint(values_["start_from"])
+    return TrainingStage(**values_)
 
-                self.currentValidationLoss = validation_loss_value
-                self.bestValidationLoss = validation_loss_value
-                self.best_model = copy.deepcopy(self.model).to('cpu')
-                self.best_epoch = self.current_epoch
 
-            ########################################
-            ### Loop over epochs
-            for epoch_num in range(self.num_of_epochs):
+def _Mean_loss(train: EpochResult, validation: EpochResult | None) -> float | None:
+    """Give the two epoch means equal weight for selection and pruning."""
+    if validation is None or train.loss is None or validation.loss is None:
+        return None
+    return (train.loss + validation.loss) / 2
 
-                print(f"\n{colorama.Style.BRIGHT}{colorama.Fore.GREEN}Training epoch" + trial_printout,
-                      f"{colorama.Style.BRIGHT}{colorama.Fore.GREEN}: {epoch_num+1}/{self.num_of_epochs}")
-                cycle_start_time = time.time()
 
-                # Get current learning rate
-                self.current_lr = self.optimizer.param_groups[0]['lr']
+def _Trial_stages(
+    stages: tuple[TrainingStage, ...], trial: Trial, metric: TrialMetric | None
+) -> tuple[TrainingStage, ...]:
+    """Resolve the single score shared by a study, its pruner and its checkpoints.
 
-                # Log basic data
-                if self.mlflow_logging:
-                    mlflow.log_metric('lr', self.current_lr,
-                                      step=self.current_epoch)
+    Args:
+        stages: Plan supplied by the caller or constructed from flat settings.
+        trial: Live Optuna trial.
+        metric: Explicit objective, or None to follow the plan's score.
 
-                #####################################
-                ### Perform training for one epoch
-                tmp_train_loss = self._train_model_one_epoch()
+    Returns:
+        Stages whose scores match the study direction.
 
-                if isinstance(tmp_train_loss, torch.Tensor):
-                    tmp_train_loss = tmp_train_loss.item()
-                    
-                # Check if train loss is NaN or Inf
-                if isnan(tmp_train_loss) or math.isinf(tmp_train_loss):
-                    raise ValueError(
-                        f"Detected training failure. Training loss is {'NaN' if isnan(tmp_train_loss) else 'Inf'}. Run stop.")
+    Raises:
+        ValueError: If the requested scores or directions disagree.
+    """
+    # Optuna does not implement report() or should_prune() for multiple objectives.
+    directions_ = trial.study.directions
+    if len(directions_) != 1:
+        raise ValueError(
+            "Optuna trial reporting needs a single objective. For multiple objectives "
+            "omit optuna_trial and return the values from the study objective."
+        )
+    minimize_ = directions_[0].name == "MINIMIZE"
 
-                # Perform validation at current epoch
-                tmp_valid_loss = self.validateInternalModel_()
+    # Preserve the manager's mean-loss objective when no score has been declared.
+    if metric is None and all(s_.monitor is None for s_ in stages):
+        metric = TrialMetric.MEAN_TRAIN_VALIDATION_LOSS
+    if metric is None:
+        first_ = stages[0].monitor
+        if any(s_.monitor != first_ or s_.minimize != minimize_ for s_ in stages):
+            raise ValueError("Use the same selection score and study direction in every trial stage.")
+        return stages
 
-                # TODO clarify intent of this, remove if not really necessary
-                if isinstance(tmp_valid_loss, tuple):
-                    tmp_valid_loss = tmp_valid_loss[0]
+    # A caller's explicit stage score must never be silently replaced by the trial.
+    accuracy_ = metric is TrialMetric.ACCURACY
+    if accuracy_ == minimize_:
+        direction_ = "maximize" if accuracy_ else "minimize"
+        raise ValueError(f"Optuna must {direction_} {metric.value}. Check the study direction.")
+    score_: str | Callable[[EpochResult, EpochResult | None], float | None] | None = None
+    if accuracy_:
+        score_ = "accuracy"
+    elif metric is TrialMetric.MEAN_TRAIN_VALIDATION_LOSS:
+        score_ = _Mean_loss
+    for stage_ in stages:
+        if stage_.monitor is not None and (
+            stage_.monitor != score_ or stage_.minimize != minimize_
+        ):
+            raise ValueError(
+                f"Stage {stage_.name!r} conflicts with trial_metric={metric.value!r}. "
+                "Omit trial_metric to use the plan's score."
+            )
+    return tuple(replace(s_, monitor=score_, minimize=minimize_) for s_ in stages)
 
-                if isinstance(tmp_valid_loss, torch.Tensor):
-                    tmp_valid_loss = tmp_valid_loss.item()
-                
-                # Check if validation loss is NaN or Inf
-                if isnan(tmp_valid_loss) or math.isinf(tmp_valid_loss):
-                    raise ValueError(
-                        f"Detected training failure. Validation loss is {'NaN' if isnan(tmp_valid_loss) else 'Inf'}. Run stop.")
-                    
-                # At epoch 0, set initial validation loss
-                if self.currentValidationLoss is None:
-                    self.currentValidationLoss: float = tmp_valid_loss
-                    self.bestValidationLoss: float = tmp_valid_loss
 
-                ######################################
-                ### Post training-validation operations
+class _PruneTrial(BaseException):
+    """Stop the runner as interrupted and let the manager signal Optuna."""
 
-                # Optuna functionalities
-                # Report validation loss to Optuna pruner
-                if self.OPTUNA_MODE == True:
-                    # Compute average between training and validation loss // TODO: verify feasibility of using the same obj function as sampler
-                    if self.optuna_custom_score is not None:
-                        # optuna_loss = self.optuna_custom_score()
-                        raise NotImplementedError(
-                            'Branch of code still in development.')
-                    else:
-                        optuna_loss = (tmp_train_loss + tmp_valid_loss) / 2
 
-                    self.optuna_trial.report(optuna_loss, step=epoch_num)
+class _ProgressObserver:
+    """Report stage settings, progress and completed epochs to the current trial."""
 
-                    if self.optuna_trial.should_prune():
-                        raise optuna.TrialPruned()
-                else:
-                    # Execute post-epoch operations
-                    self.evalExample(self.example_eval_size)
+    def __init__(
+        self,
+        config: ModelTrainingManagerConfig,
+        logger: MlflowRunLogger | None,
+        save_average: Callable[[], None] | None,
+        log_stage: Callable[[int], None] | None,
+    ) -> None:
+        self.config = config
+        self.logger = logger
+        self._save_swa_model = save_average
+        self._log_stage = log_stage
 
-                # Update stats if new best model found (independently of keep_best flag)
-                if tmp_valid_loss <= self.bestValidationLoss:
-                    self.best_epoch = epoch_num
-                    self.bestValidationLoss = tmp_valid_loss
-                    no_new_best_counter = 0
-                else:
-                    no_new_best_counter += 1
+    def emit(self, event: Mapping[str, object]) -> None:
+        """Link the trial to its run and report the same score that the study optimizes."""
+        trial_ = self.config.optuna_trial
+        if event["kind"] == "run_started" and trial_ is not None and self.logger is not None:
+            trial_.set_user_attr("mlflow_name", self.config.model_name)
+            trial_.set_user_attr("mlflow_ID", self.logger.run_id)
+        # A stage can replace the model and optimizer before its first training batch.
+        if event["kind"] == "stage_started" and self._log_stage is not None:
+            self._log_stage(cast(Mapping[str, int], event["payload"])["stage_index"])
+        if event["kind"] != "epoch_finished":
+            return
 
-                # "Keep best" strategy implementation (trainer will output the best overall model at cycle end)
-                # DEVNOTE: this could go into a separate method
-                if self.keep_best:
-                    if tmp_valid_loss <= self.bestValidationLoss:
+        # The journal has already converted missing and nonfinite scores to None.
+        data_ = cast(Mapping[str, Any], event["payload"])
+        self._print_epoch(data_)
+        self._report_trial(data_)
 
-                        # Transfer best model to CPU to avoid additional memory allocation on GPU
-                        self.best_model: torch.nn.Module | None = copy.deepcopy(
-                            self.model).to('cpu')
+    def _print_epoch(self, data: Mapping[str, Any]) -> None:
+        """Show the epoch summary and the requested validation metrics."""
+        train_ = data["train_loss"]
+        valid_ = data["validation_loss"]
+        epoch_ = data["global_epoch"]
+        print(
+            f"{data['stage_name']} epoch {epoch_} | train loss {train_} | "
+            f"validation loss {valid_} | best {data['best_score']} | "
+            f"lr {data['learning_rates']} | {data['seconds']:.2f} s"
+        )
+        metrics_ = data["validation_metrics"]
+        if self.config.eval_example or "accuracy" in metrics_:
+            print("Validation", metrics_)
 
-                        # Keep the last complete pair until both new files have been written.
-                        if self.best_model is not None:
-                            previous_ = model_save_name
-                            model_save_name = SaveModel(
-                                self.best_model,
-                                Path(self.checkpoint_dir) / f"{self.modelName}_epoch_{self.best_epoch}.pth",
-                            )
-                            if previous_ is not None and previous_ != model_save_name:
-                                previous_.unlink(missing_ok=True)
-                                Path(f"{previous_}.json").unlink(missing_ok=True)
+    def _report_trial(self, data: Mapping[str, Any]) -> None:
+        """Give Optuna the value used for model selection at this epoch."""
+        trial_ = self.config.optuna_trial
+        if trial_ is None:
+            return
 
-                # Update current training and validation loss values
-                self.currentTrainingLoss: float = tmp_train_loss
-                self.currentValidationLoss: float = tmp_valid_loss
+        # Optuna steps start at zero. Never substitute zero for an unavailable score.
+        value_ = data["score"]
+        if value_ is None:
+            raise ValueError("No selection score available to report to Optuna.")
+        trial_.report(float(value_), step=data["global_epoch"] - 1)
+        if trial_.should_prune():
+            raise _PruneTrial
 
-                if self.mlflow_logging and self.currentMlflowRun is not None:
-                    if self.currentTrainingLoss is not None:
-                        mlflow.log_metric(
-                            'train_loss', self.currentTrainingLoss, step=self.current_epoch)
+    def close(self, status: RunStatus) -> None:
+        """Finish averaging before loggers report success to the study."""
+        if status is RunStatus.COMPLETED and self._save_swa_model is not None:
+            self._save_swa_model()
 
-                    if self.currentValidationLoss is not None:
-                        mlflow.log_metric(
-                            'validation_loss', self.currentValidationLoss, step=self.current_epoch)
 
-                    mlflow.log_metric(
-                        'best_validation_loss', self.bestValidationLoss, step=self.current_epoch)
-                    mlflow.log_metric(
-                        'num_of_updates', self.num_of_updates, step=self.current_epoch)
+class ModelTrainingManager:
+    """Configure one training run without maintaining a second set of training state.
 
-                print('\tCurrent best at epoch {best_epoch}, with validation loss: {best_loss:.06g}'.format(
-                    best_epoch=self.best_epoch, best_loss=self.bestValidationLoss))
-                print(
-                    f'\tEpoch cycle duration: {((time.time() - cycle_start_time) / 60):.4f} [min]')
+    The manager resolves configuration, devices, loaders and run loggers. The runner
+    handles stages, selection and recovery. The engine executes every phase.
 
-                # "Early stopping" strategy implementation
-                if self.OPTUNA_MODE == False:
-                    if self.checkForEarlyStop(no_new_best_counter):
-                        break
-                elif self.OPTUNA_MODE == True:
-                    # Safety exit for model divergence
-                    if tmp_train_loss >= 1E8 or tmp_valid_loss >= 1E8:
-                        raise optuna.TrialPruned()
+    Attributes:
+        config: Settings supplied by the caller.
+        runner: The stage runner used by ``fit``.
+        result: Run history and selected weights, once available.
+        swa_model: Optional PyTorch stochastic weight average after completed epochs.
+    """
 
-                # Post epoch operations
-                self.updateLearningRate_()  # Update learning rate if scheduler is provided
-                self.current_epoch += 1
-            # END OF TRAINING-VALIDATION LOOP
+    def __init__(
+        self,
+        model: nn.Module,
+        loss_fn: Callable[[Tensor, Tensor], LossOutput] | None,
+        config: ModelTrainingManagerConfig | Mapping[str, Any] | str | Path,
+        optimizer: _Optimizer | None = None,
+        dataloader_index: DataloaderIndex | None = None,
+        params_to_log: Mapping[str, object] | None = None,
+        *,
+        training_step: SupportsStep[Any, Any] | None = None,
+        metrics: MetricAccumulator[Any] | None = None,
+        auxiliary_modules: Mapping[str, nn.Module] | None = None,
+        run_logger: RunLogger | None = None,
+        recovery: RecoverySelection | None = None,
+        components: Mapping[str, Stateful] | None = None,
+        best_checkpoint_actions: Mapping[str, BestCheckpointAction] | None = None,
+        swa_bn_loader: _Batches | None = None,
+    ) -> None:
+        """Bind the model and build the same engine used by custom step callers.
 
-            if self.keep_best:
-                print('Best model saved from epoch: {best_epoch} with validation loss: {best_loss:.4f}'.format(
-                    best_epoch=self.best_epoch, best_loss=self.bestValidationLoss))
+        Args:
+            model: Constructed model. A checkpoint supplies weights only.
+            loss_fn: Mean loss for paired batches. Pass None with a custom step.
+            config: Settings, mapping or YAML path.
+            optimizer: Override the configured optimizer, preserving an instance in place.
+            dataloader_index: Existing training and validation loaders.
+            params_to_log: Additional run parameters, including nested mappings.
+            training_step: Custom step that controls its forward pass, targets and losses.
+            metrics: Optional accumulator for the whole training or validation phase.
+            auxiliary_modules: Trainable losses, teachers or other registered modules.
+            run_logger: Additional run logger, for example TensorBoard.
+            recovery: Components to persist in addition to the selected weights.
+            components: Caller state needed at an epoch boundary.
+            best_checkpoint_actions: What to restore on a BEST transition.
+            swa_bn_loader: Separate input batches for PyTorch BatchNorm recalibration.
 
-            if self.best_model is not None and model_save_name is None:
-                SaveModel(
-                    self.best_model,
-                    Path(self.checkpoint_dir) / f"{self.modelName}_epoch_{self.best_epoch}.pth",
+        Raises:
+            ValueError: If the settings disagree or the optimizer targets another model.
+        """
+        # Keep live Python objects intact across every configuration entry point.
+        if isinstance(config, (str, Path)):
+            config = ModelTrainingManagerConfig.load_from_yaml(config)
+        elif isinstance(config, Mapping):
+            config = ModelTrainingManagerConfig.load_from_dict(config)
+        self.config = config
+        self._params = dict(params_to_log or {})
+        self._run_logger = run_logger
+        self._loaders: DataloaderIndex | None = None
+        if dataloader_index is not None:
+            self.set_dataloaders(dataloader_index)
+        if not isinstance(model, nn.Module):
+            raise ValueError("Construct a model before loading weights or starting training.")
+        if config.warm_start is not None:
+            if config.plan is not None and config.plan.stages[0].warm_start is not None:
+                raise ValueError("Choose warm_start or the first stage's warm_start.")
+            LoadModel(model, config.warm_start, strict=config.warm_start_strict)
+        device_ = torch.device(str(config.device))
+        model.to(device_)
+
+        # Configure a single step and reuse its criterion for prediction metrics.
+        step_, metrics_ = self._build_training_step(loss_fn, training_step, metrics)
+
+        # Register learned losses before building the optimizer. Never reconstruct
+        # an optimizer that already contains momentum or distinct parameter groups.
+        modules_ = step_modules(step_, auxiliary_modules, device=device_)
+        optimizer_ = self._build_optimizer(
+            model, modules_, optimizer if optimizer is not None else config.optimizer
+        )
+        plan_ = self._build_plan(optimizer_)
+
+        # Give an explicit first-stage configuration precedence over manager settings.
+        engine_config_ = plan_.stages[0].engine_config
+        if engine_config_ is None:
+            engine_config_ = self._default_engine_config(step_, device_)
+
+        # Bind the driver to the same step for training and evaluation.
+        engine_ = TrainingEngine(
+            model,
+            optimizer_,
+            step_,
+            engine_config_,
+            metrics=metrics_,
+            auxiliary_modules=modules_,
+            on_step_end=self._print_step_progress if config.log_every_n_steps else None,
+        )
+
+        # Add the optional weight average without changing caller-supplied dictionaries.
+        state_ = dict(components or {})
+        actions_ = dict(best_checkpoint_actions or {})
+        self._swa_bn_loader = swa_bn_loader
+        self.swa_model: AveragedModel | None = self._register_swa(model, plan_, state_, actions_)
+
+        # Isolate each attempt so no trial overwrites a different trial's files.
+        run_dir_ = Path(config.checkpoint_dir) / f"{config.model_name}-{uuid4().hex}"
+        self.runner = TrainingPlanRunner(
+            engine_,
+            plan_,
+            run_dir=run_dir_,
+            recovery=recovery,
+            components=state_,
+            best_checkpoint_actions=actions_,
+            load_best_model_at_end=config.load_best_model_at_end,
+            # A custom score can depend on training metrics unavailable at epoch zero.
+            eval_on_start=(
+                config.load_best_model_at_end
+                and config.warm_start is not None
+                and not callable(plan_.stages[0].monitor)
+            ),
+            on_epoch_end=self._update_swa_model if self.swa_model is not None else None,
+        )
+
+    @property
+    def result(self) -> RunResult | None:
+        """Return the runner's history and selection after a completed boundary."""
+        return self.runner.result
+
+    @property
+    def optimizer(self) -> optim.Optimizer:
+        """Return the live optimizer, including any explicit stage reset."""
+        return self.runner.engine.optimizer
+
+    @property
+    def model(self) -> nn.Module:
+        """Return the last training model paired with the current optimizer."""
+        return self.runner.engine.model
+
+    @property
+    def training_step(self) -> SupportsStep[Any, Any]:
+        """Return the step used for prediction and losses in the current stage."""
+        return self.runner.engine.training_step
+
+    def _build_training_step(
+        self,
+        loss_fn: Callable[[Tensor, Tensor], LossOutput] | None,
+        training_step: SupportsStep[Any, Any] | None,
+        metrics: MetricAccumulator[Any] | None,
+    ) -> tuple[SupportsStep[Any, Any], MetricAccumulator[Any] | None]:
+        """Resolve the loss, transforms and metrics for a single training step."""
+        config_ = self.config
+
+        # Treat the manager's paired interface as one configuration of TrainingStep.
+        if training_step is None:
+            if loss_fn is None:
+                raise ValueError("Pass a mean loss function or a training step.")
+
+            training_step = TrainingStep.paired(
+                loss_fn,
+                augmentation=config_.augmentation,
+                augment_validation=config_.augment_validation,
+                augmentation_grad_enabled=config_.augmentation_grad_enabled,
+                augmentation_stages=config_.augmentation_stages,
+                target_scale=config_.target_scale,
+            )
+
+        # Refuse a second criterion or conflicting transforms on a supplied step.
+        elif (
+            loss_fn is not None
+            or config_.augmentation is not None
+            or config_.target_scale is not None
+            or config_.augmentation_stages is not None
+            or config_.augment_validation
+            or config_.augmentation_grad_enabled
+        ):
+            raise ValueError("A custom step must handle its own loss, transforms and target units.")
+
+        # Use the paired criterion for accuracy even when the caller adds other signals.
+        if metrics is None and isinstance(training_step, TrainingStep):
+            criterion_ = training_step.paired_loss
+            if config_.tasktype in (TaskType.CLASSIFICATION, TaskType.SEGMENTATION):
+                if criterion_ is not None:
+                    ignore_index_, threshold_ = classification_metric_settings(criterion_.loss_fn)
+                    metrics = ClassificationAccuracy(
+                        ignore_index=ignore_index_, threshold=threshold_
+                    )
+
+            # Express sampled regression errors in the same units as the original labels.
+            elif config_.eval_example and training_step.paired_batch is not None:
+                metrics = RegressionMetrics(
+                    target_scale=training_step.target_scale,
+                    max_samples=config_.example_eval_size,
                 )
 
-            if self.mlflow_logging:
-                mlflow.log_param('checkpoint_best_epoch', self.best_epoch)
+        # A custom step can supply its own accuracy, but the manager cannot infer
+        # classes from an arbitrary output structure.
+        if (
+            config_.trial_metric is TrialMetric.ACCURACY
+            and (config_.plan is None or config_.optuna_trial is not None)
+            and metrics is None
+        ):
+            raise ValueError("Provide a validation metric that reports accuracy.")
 
-            # Post-training operations
-            print('Training and validation cycle completed.')
-            if self.mlflow_logging:
-                mlflow.end_run(status='FINISHED')
+        return training_step, metrics
 
-            return self.best_model if self.keep_best else self.model
+    def _default_engine_config(
+        self, training_step: SupportsStep[Any, Any], device: torch.device
+    ) -> EngineConfig:
+        """Use the manager settings when the first stage supplies no engine configuration."""
+        steps_ = self.config.gradient_accumulation_steps
+        if steps_ is None:
+            steps_ = 1
 
-        except KeyboardInterrupt:
-            print(
-                '\n\033[38;5;208mModelTrainingManager stopped execution due to KeyboardInterrupt. Run marked as KILLED.\033[0m')
+        # Release each graph early only for means that can use the original targets.
+        # A loss that reports lossCount after the forward pass needs RETAIN_GRAPHS.
+        strategy_ = self.config.accumulation_strategy
+        if strategy_ is None:
+            strategy_ = AccumulationStrategy.RETAIN_GRAPHS
+            can_precount_ = (
+                isinstance(training_step, TrainingStep) and training_step.can_count_before_forward
+            )
+            if steps_ > 1 and can_precount_:
+                strategy_ = AccumulationStrategy.BACKWARD_PER_MICROBATCH
 
-            # Save best model up to current epoch if not None
-            try:
-                if self.best_model is not None and model_save_name is None:
-                    SaveModel(
-                        self.best_model,
-                        Path(self.checkpoint_dir) / f"{self.modelName}_epoch_{self.best_epoch}.pth",
-                    )
-                    print(
-                        f"\t\033[38;5;208mBest model checkpoint saved correctly.\033[0m")
-            except Exception as err:
-                print(
-                    f"\t\033[31mAttempt to save best model checkpoint failed due to: {str(err)}\033[0m")
+        return EngineConfig(
+            device=str(device),
+            amp=self.config.amp or False,
+            amp_dtype=torch.bfloat16 if device.type == "cpu" else torch.float16,
+            gradient_accumulation_steps=steps_,
+            accumulation_strategy=strategy_,
+            max_grad_norm=self.config.max_grad_norm,
+        )
 
-            if self.mlflow_logging:
-                mlflow.end_run(status='KILLED')  # Mark run as killed
+    def _register_swa(
+        self,
+        model: nn.Module,
+        plan: TrainingPlan,
+        state: dict[str, Stateful],
+        actions: dict[str, BestCheckpointAction],
+    ) -> AveragedModel | None:
+        """Register the weight average for both recovery and best-model transitions."""
+        if self.config.swa_start_epoch is None:
+            return None
 
-            if self.OPTUNA_MODE:
-                # signal.signal(signal.SIGALRM, _timeout_handler) # Does not work for Windows
-                while True:
-                    try:
-                        user_input = inputimeout(
-                            '\n\n\033[38;5;208mStop execution (Y) or mark as pruned (N)?\033[0m',
-                            timeout=60
-                        ).strip().lower()
+        # Keep the same parameter layout and never replay online training data for BatchNorm.
+        if any(stage_.model_transform for stage_ in plan.stages):
+            raise ValueError("Stochastic weight averaging requires the same model graph.")
+        if self._swa_bn_loader is None and any(
+            isinstance(layer_, nn.modules.batchnorm._BatchNorm) and layer_.track_running_stats
+            for layer_ in model.modules()
+        ):
+            raise ValueError("Provide swa_bn_loader to recalibrate BatchNorm after averaging.")
 
-                        if user_input in ('n', 'no'):
-                            raise optuna.TrialPruned()
+        # Restore the average together with the parameters it summarizes.
+        if "swa" in state:
+            raise ValueError("The component name 'swa' is already in use.")
+        average_ = AveragedModel(model)
+        state["swa"] = average_
+        actions["swa"] = BestCheckpointAction.RESTORE
+        return average_
 
-                        elif user_input in ('y', 'yes'):
-                            # exit the loop & program gracefully
-                            sys.exit(0)
-                        else:
-                            print(
-                                "Invalid choice — please type Y or N (timeout set to 60 s).")
+    def _build_optimizer(
+        self,
+        model: nn.Module,
+        modules: Mapping[str, nn.Module],
+        specification: _Optimizer,
+    ) -> optim.Optimizer:
+        """Build one optimizer over the model and trainable auxiliary parameters."""
+        if isinstance(specification, optim.Optimizer):
+            return specification
+        if isinstance(specification, OptimizerType):
+            specification = _OPTIMIZERS[specification]
+        if not isinstance(specification, type) or not issubclass(specification, optim.Optimizer):
+            raise ValueError("Provide an optimizer instance, optimizer class or optimizer name.")
 
-                    except TimeoutOccurred:
-                        print(
-                            "\033[31mTimeout error triggered, program stop.\033[0m")
+        # Some modules share parameters. Give a parameter to the optimizer only once.
+        parameters_ = list(
+            dict.fromkeys(
+                parameter_
+                for module_ in (model, *modules.values())
+                for parameter_ in module_.parameters()
+                if parameter_.requires_grad
+            )
+        )
 
-                    except EOFError:
-                        sys.exit("No input available, program stop.")
+        # A frozen starting model still needs parameter identities in the initial
+        # snapshot. The first stage rebuilds the optimizer after unfreezing its layers.
+        plan_ = self.config.plan
+        if not parameters_ and plan_ is not None and plan_.stages[0].reset_optimizer:
+            parameters_ = list(model.parameters())
+        if not parameters_:
+            raise ValueError("Unfreeze parameters or supply a first stage that trains a layer.")
+        if specification is optim.SGD:
+            return optim.SGD(
+                parameters_,
+                lr=self.config.learning_rate,
+                momentum=self.config.momentum,
+            )
+        # Concrete optimizers accept a learning rate. The abstract Optimizer base
+        # only declares a defaults dictionary, so narrow the constructor here.
+        constructor_ = cast(Callable[..., optim.Optimizer], specification)
+        return constructor_(parameters_, lr=self.config.learning_rate)
 
-            # Exit from program gracefully
-            if self.EXIT_ON_PRUNING:
-                sys.exit(0)
-            else:
-                # Ask user what to do
-                while True:
-                    try:
-                        user_input = inputimeout(
-                            '\n\n\033[38;5;208mKeyboard interrupt pruning. Stop execution of program (Y) or continue (N)?\033[0m',
-                            timeout=60
-                        ).strip().lower()
+    def _build_scheduler(
+        self, optimizer: optim.Optimizer, *, minimize: bool
+    ) -> LRScheduler | ReduceLROnPlateau | tuple[LRScheduler, ReduceLROnPlateau]:
+        """Configure the stage scheduler without taking any learning-rate steps."""
+        schedule_ = self.config.lr_scheduler
+        if self.config.enable_lr_reduction_on_plateau:
+            settings_ = self.config.lr_reduction_plateau_config.to_scheduler_kwargs()
+            # A rise in accuracy and a drop in loss are both improvements.
+            plateau_ = ReduceLROnPlateau(optimizer, mode="min" if minimize else "max", **settings_)
+            return plateau_ if schedule_ is None else (schedule_, plateau_)
+        if schedule_ is None:
+            raise ValueError("No learning-rate schedule was configured.")
+        return schedule_
 
-                        if user_input in ('n', 'no'):
-                            print('\033[33mContinuing execution...\033[0m')
-                            break  # Exit the loop and continue execution
+    def _build_plan(self, optimizer: optim.Optimizer) -> TrainingPlan:
+        """Map flat settings to one stage or use the supplied stage declarations."""
+        config_ = self.config
+        if config_.plan is None:
+            assert config_.epochs is not None
+            # Honor explicit accuracy selection outside a study too.
+            accuracy_ = config_.optuna_trial is None and config_.trial_metric is TrialMetric.ACCURACY
+            stage_ = TrainingStage(
+                "train", config_.epochs,
+                monitor="accuracy" if accuracy_ else None,
+                minimize=not accuracy_,
+            )
+            plan_ = TrainingPlan("supervised", (stage_,))
+        else:
+            plan_ = config_.plan
+        if config_.optuna_trial is not None:
+            trial_stages_ = _Trial_stages(plan_.stages, config_.optuna_trial, config_.trial_metric)
+            plan_ = replace(plan_, stages=trial_stages_)
+        if config_.augmentation_stages is not None:
+            names_ = {stage_.name for stage_ in plan_.stages}
+            if set(config_.augmentation_stages) - names_:
+                raise ValueError("augmentation_stages contains an unknown stage name.")
 
-                        elif user_input in ('y', 'yes'):
-                            sys.exit(0)  # Exit the program gracefully
-                        else:
-                            print("Invalid choice — please type Y or N (timeout set to 60 s).")
-
-                    except TimeoutOccurred:
-                        print("\033[31mTimeout error triggered, program stop.\033[0m")
-                        sys.exit(0)
-
-                    except EOFError:
-                        sys.exit("No input available, program stop.")
-
-        except optuna.TrialPruned:
-            # Optuna trial kill raised
-            print(
-                '\033[33m\nModelTrainingManager stopped execution due to Optuna Pruning signal. Run marked as KILLED.\033[0m')
-
-            if self.mlflow_logging:
-                mlflow.end_run(status='KILLED')
-            # Re-raise exception to stop optuna trial --> this is required due to how optuna handles it.
-            raise optuna.TrialPruned()
-
-        except Exception as e:  # Any other exception
-            max_chars = 2000  # Define the max length you want to print
-            error_message = str(e)[:max_chars]
-
-            traceback_limit = 8
-            traceback_ = traceback.format_exc(limit=traceback_limit)
-
-            print(f"\033[31m\nError during training and validation cycle: {error_message}...\nTraceback includes most recent {traceback_limit} calls. {traceback_}\033[0m")
-
-            if self.mlflow_logging:
-                mlflow.end_run(status='FAILED')
-
-            # Exit from program gracefully
-            sys.exit(0)
-
-    def augment_data_batch(self, *raw_inputs: torch.Tensor):
-
-        if self.data_augmentation_module is None:
-            print(f"{colorama.Fore.LIGHTRED_EX}WARNING: augment_data_batch was called, but data_augmentation_module is None. No transformation was applied.")
-            return raw_inputs
-
-        # Apply ImageAugmentationsHelper forward method
-        aug_inputs = self.data_augmentation_module(*raw_inputs)
-
-        return aug_inputs
-
-    def evalExample(self, num_samples: int = 128) -> None:
-        # TODO Extend method distinguishing between regression and classification tasks
-
-        if self.model is None:
+        # A scheduler supplied by the caller is already bound to its optimizer.
+        scheduler_ = config_.lr_scheduler
+        if scheduler_ is not None and scheduler_.optimizer is not optimizer:
             raise ValueError(
-                f'{colorama.Fore.RED}No model provided. Cannot proceed with inference!')
+                "To use lr_scheduler, pass an optimizer instance and build the scheduler on it."
+            )
+        scheduled_ = scheduler_ is not None or config_.enable_lr_reduction_on_plateau
+        # The same plateau schedule cannot minimize one stage and maximize another.
+        if config_.enable_lr_reduction_on_plateau or isinstance(scheduler_, ReduceLROnPlateau):
+            if any(s_.minimize != plan_.stages[0].minimize for s_ in plan_.stages[1:]):
+                raise ValueError(
+                    "A carried plateau scheduler needs the same direction in every stage. "
+                    "Use a scheduler_factory for each change of direction."
+                )
+        stages_: list[TrainingStage] = []
+        for index_, stage_ in enumerate(plan_.stages):
+            if scheduled_ and (stage_.scheduler_factory is not None or stage_.reset_optimizer):
+                raise ValueError(
+                    "Remove the manager's schedule when using a stage scheduler_factory "
+                    "or resetting the optimizer. Build each schedule on its stage optimizer."
+                )
+            patience_ = stage_.early_stopping_patience
+            if patience_ is None and config_.enable_early_pruning:
+                patience_ = config_.pruning_patience
+            stages_.append(
+                replace(
+                    stage_,
+                    batch_size=stage_.batch_size
+                    if stage_.batch_size is not None
+                    else config_.batch_size,
+                    early_stopping_patience=patience_,
+                    scheduler_factory=partial(self._build_scheduler, minimize=stage_.minimize)
+                    if scheduled_ and index_ == 0
+                    else stage_.scheduler_factory,
+                    carry_scheduler=(scheduled_ and index_ > 0) or stage_.carry_scheduler,
+                )
+            )
+        return replace(plan_, stages=tuple(stages_))
 
-        self.model.eval()
-        try:
-            if self.eval_example:
-                # exampleInput = GetSamplesFromDataset(self.validationDataloader, 1)[0][0].reshape(1, -1)
-                # if self.mlflow_logging: # TBC, not sure it is useful
-                #    # Log example input to mlflow
-                #    mlflow.log_???('example_input', exampleInput)
+    def set_dataloaders(self, dataloader_index: DataloaderIndex) -> None:
+        """Use an existing set of loaders without changing its sampler or collation."""
+        if not isinstance(dataloader_index, DataloaderIndex):
+            raise TypeError("Pass a DataloaderIndex or supply loaders to fit.")
+        self._loaders = dataloader_index
 
-                with torch.no_grad():
-                    average_loss = 0.0
-                    num_of_batches = 0
-                    samples_counter = 0
+    def _print_step_progress(self, updates: int) -> None:
+        """Report successful optimizer updates at the requested interval."""
+        if updates % self.config.log_every_n_steps == 0:
+            print(
+                f"{self.runner.engine.stage_name} | {updates} optimizer updates",
+                flush=True,
+            )
 
-                    average_prediction = None
-                    worst_prediction_err = None
-                    prediction_errors = None
-                    correct_predictions = 0
+    def _update_swa_model(self, model: nn.Module, record: EpochRecord) -> None:
+        """Average once per completed training epoch that actually changed the model."""
+        start_ = self.config.swa_start_epoch
+        if self.swa_model is not None and start_ is not None:
+            if record.progress.global_epoch > start_ and record.train.optimizer_steps:
+                self.swa_model.update_parameters(model)
 
-                    # Define temporary dataloader
-                    if self.testingDataloader is not None:
-                        tmp_loader = self.testingDataloader
-                    else:
-                        tmp_loader = self.validationDataloader
+    def _log_stage(self, logger: RunLogger, index: int) -> None:
+        """Record effective parameters after freezing, scheduler setup and any restore."""
+        # Read the optimizer that will step. A factory or an existing optimizer
+        # can override every construction setting in the manager configuration.
+        params_: dict[str, object] = {
+            "optimizer": type(self.optimizer).__name__,
+            "num_total_parameters": sum(p_.numel() for p_ in self.model.parameters()),
+            "num_trainable_parameters": sum(
+                p_.numel() for p_ in self.model.parameters() if p_.requires_grad
+            ),
+            "model_storage_MB": ComputeModelParamsStorageSize(self.model),
+        }
+        for group_index_, group_ in enumerate(self.optimizer.param_groups):
+            # A file store cannot use one path as both a scalar and a directory.
+            key_ = f"param_groups/{group_index_}"
+            params_[f"{key_}/lr"] = float(group_["lr"])
+            if "momentum" in group_:
+                params_[f"{key_}/momentum"] = float(group_["momentum"])
 
-                    eval_dataloader = DataLoader(
-                        dataset=tmp_loader.dataset,
-                        batch_size=tmp_loader.batch_size,
-                        shuffle=False,
-                        drop_last=False,
-                        pin_memory=False,
-                        num_workers=0
-                    )
+        # MLflow parameters cannot change during a run. Keep each stage distinct.
+        logger.log_run_params({f"stage/{index}": params_})
 
-                    if eval_dataloader is None:
-                        print(f'{colorama.Fore.RED}Evaluation dataloader is None. Cannot proceed in testing the model. Manager will continue with training and validation.')
-                        return
+    def _build_observers(self) -> tuple[ObserverBinding, ...]:
+        """Bind run-specific loggers only after loader and trial validation."""
+        config_ = self.config
+        bindings_: list[ObserverBinding] = []
+        log_stage_: Callable[[int], None] | None = None
+        logger_ = None
+        if self._run_logger is not None or config_.mlflow_logging:
+            # Keep requested optimizer defaults out of records of the actual run.
+            params_ = config_.get_config_dict()
+            for key_ in ("optimizer", "learning_rate", "momentum"):
+                params_.pop(key_, None)
 
-                    label_scaling_factors = 1.0
+            # Resolve the study objective when it came from the plan or paired losses.
+            if config_.optuna_trial is not None and config_.trial_metric is None:
+                selection_ = self.runner.plan.stages[0].monitor
+                if selection_ is _Mean_loss:
+                    params_["trial_metric"] = TrialMetric.MEAN_TRAIN_VALIDATION_LOSS.name
+                elif isinstance(selection_, str):
+                    params_["trial_metric"] = selection_
 
-                    if self.label_scaling_factors is not None:
-                        # Use internal scaling factors to scale labels
-                        label_scaling_factors = 1 / self.label_scaling_factors.to(self.device)
-                        
-                    while samples_counter < num_samples:
-                        # Note that this returns a batch of size given by the dataloader
-                        examplePair = next(iter(eval_dataloader))
+            # Do not advertise parameters of policies that never run.
+            if not config_.enable_lr_reduction_on_plateau:
+                params_.pop("lr_reduction_plateau_config", None)
+            if not config_.enable_early_pruning:
+                params_.pop("pruning_patience", None)
+            if not config_.eval_example:
+                params_.pop("example_eval_size", None)
+            if config_.augmentation is None:
+                params_.pop("augment_validation", None)
+                params_.pop("augmentation_grad_enabled", None)
+            if config_.warm_start is None:
+                params_.pop("warm_start_strict", None)
+            params_.update(self._params)
+            if self._run_logger is not None and not isinstance(self._run_logger, RunLogger):
+                raise TypeError("run_logger must implement the PTAF RunLogger methods.")
 
-                        # TODO modify for tuple input support
-                        X = examplePair[0].to(self.device)
-                        Y = examplePair[1].to(self.device)
+            # Give both stores exactly the same configuration, metrics and outcome.
+            if config_.mlflow_logging:
+                logger_ = MlflowRunLogger.create_run(
+                    config_.mlflow_tracking_uri,
+                    config_.mlflow_experiment_name or "Default",
+                    run_name=config_.model_name,
+                )
+            loggers_ = CompositeRunLogger(self._run_logger, logger_)
+            log_stage_ = partial(self._log_stage, loggers_)
+            bindings_.append(
+                ObserverBinding(
+                    RunLoggerObserver(loggers_, params=params_, raise_errors=True),
+                    critical=True,
+                )
+            )
 
-                        if self.data_augmentation_module is not None and self.augment_validation_data:
-                            X, Y = self.augment_data_batch(X, Y)
+        # Close the average before the loggers so calibration errors mark the run failed.
+        save_average_ = self._save_swa_model if self.swa_model is not None else None
+        progress_ = _ProgressObserver(config_, logger_, save_average_, log_stage_)
+        return (ObserverBinding(progress_, critical=True), *bindings_)
 
-                        elif self.label_scaling_factors is not None:
-                            # Apply label scaling factors when available
-                            Y = Y * self.label_scaling_factors.to(self.device)
-
-                        # Perform FORWARD PASS
-                        example_predictions = self.model(X)  # Evaluate model at input
-
-                        try:
-                            if example_predictions.shape != Y.shape:
-                                # Attempt to match shapes
-                                Y = Y[:, 0:example_predictions.size(1)]
-                        except:
-                            print(f'{colorama.Fore.RED}Predicted value shape {example_predictions.shape} did not match labels shape {Y.shape} and automatic matching attempt failed. Evaluation stopped.')
-                            return
-
-                        # Task specific code
-                        if not self.tasktype == TaskType.REGRESSION and not self.tasktype == TaskType.CLASSIFICATION:
-                            print(
-                                f'{colorama.Fore.RED}Invalid Task type. Cannot proceed in evaluation. Continuing execution...')
-                            return
-
-                        if self.tasktype == TaskType.REGRESSION:
-                            if prediction_errors is None:
-                                # Initialize predictions errors tensor
-                                prediction_errors = example_predictions - Y
-                            else:
-                                # Concatenate if existing, for later stats computation
-                                prediction_errors = torch.cat(
-                                    [prediction_errors, example_predictions - Y], dim=0)
-
-                            # Compute loss for each input separately
-                            # DEVNOTE must return a Tensor!
-                            output_loss = self.loss_fcn(example_predictions, Y)
-
-                            # Compute running average of loss
-                            average_loss += output_loss.item()
-
-                        elif self.tasktype == TaskType.CLASSIFICATION:
-
-                            if not (isinstance(self.loss_fcn, torch.nn.CrossEntropyLoss)):
-                                raise NotImplementedError(
-                                    'Current classification validation function only supports nn.CrossEntropyLoss.')
-
-                            example_loss_output = self.loss_fcn(
-                                example_predictions, Y)
-
-                            average_loss += example_loss_output.get('lossValue') if isinstance(
-                                # This assumes a standard format of the output dictionary from custom loss
-                                example_loss_output, dict) else example_loss_output.item()
-
-                            # Evaluate how many correct predictions (assuming CrossEntropyLoss)
-                            correct_predictions += (example_predictions.argmax(1)
-                                                    == Y).type(torch.float).sum().item()
-
-                        # Count samples and batches
-                        samples_counter += X.size(0)
-                        num_of_batches += 1
-
-                    # Post evaluation stats computation
-                    if self.tasktype == TaskType.REGRESSION:
-
-                        # Compute average prediction over all samples
-                        average_prediction = label_scaling_factors * \
-                            torch.mean(prediction_errors, dim=0)
-                        average_loss /= num_of_batches
-
-                        # Get worst prediction error over all samples
-                        worst_prediction_err, _ = torch.max(
-                            torch.abs(prediction_errors), dim=0)
-                        worst_prediction_err *= label_scaling_factors
-
-                        # Get median prediction error over all samples
-                        median_prediction_err, _ = torch.median(
-                            torch.abs(prediction_errors), dim=0)
-                        median_prediction_err *= label_scaling_factors
-
-                        quantile95_prediction_err = torch.quantile(
-                            torch.abs(prediction_errors), 0.95, 0)
-                        quantile95_prediction_err *= label_scaling_factors
-
-                        quantile99_prediction_err = torch.quantile(
-                            torch.abs(prediction_errors), 0.99, 0)
-                        quantile99_prediction_err *= label_scaling_factors
-
-                        # TODO (TBC): log example in mlflow?
-                        # if self.mlflow_logging:
-                        #    print('TBC')
-
-                        print(f"{colorama.Style.BRIGHT}{colorama.Fore.YELLOW}\tSample error statistics on batch of {num_samples} samples:",
-                            "\n\tCorresponding average loss: ", average_loss, f"{colorama.Style.RESET_ALL}")
-
-                        print(
-                            f"\n\tAverage prediction (scaled) errors per component: \n\t\t", average_prediction)
-                        print(
-                            f"\n\tWorst abs. prediction (scaled) errors per component: \n\t\t", worst_prediction_err)
-                        print(f"\n\tQuantile 99 abs. prediction (scaled) errors per component: \n\t\t",
-                            quantile99_prediction_err)
-                        print(f"\n\tQuantile 95 abs. prediction (scaled) errors per component: \n\t\t",
-                            quantile95_prediction_err)
-                        print(
-                            f"\n\tMedian abs. prediction (scaled) errors per component: \n\t\t", median_prediction_err)
-                        print("\n")
-
-                    elif self.tasktype == TaskType.CLASSIFICATION:
-
-                        average_loss /= num_of_batches  # Compute batch size normalized loss value
-
-                        # Compute percentage of correct classifications over dataset size
-                        correct_predictions /= samples_counter
-                        print(f"\n\tExample prediction with {samples_counter} samples: Classification accuracy:",
-                            f"{(100*correct_predictions):>0.2f} % , average loss: {average_loss:>4f}\n")
-
-                    else:
-                        raise TypeError('Invalid Task type.')
-        except Exception as err:
-            print(f"{colorama.Fore.RED}Error during example evaluation: {err}. Continuing execution...")
-
-    def updateLearningRate_(self):
-        """
-        Updates the learning rate of the optimizer if a learning rate scheduler is provided.
-        """
-        if self.lr_scheduler is not None and self.optimizer is not None:
-            # Perform step of learning rate scheduler if provided
-            self.optimizer.zero_grad()  # Reset gradients for safety
-            self.lr_scheduler.step()
-
-            # Get learning rate value after step
-            new_lr = self.lr_scheduler.get_last_lr()[0]
-
-            if self.enable_lr_reduction_on_plateau and self.currentValidationLoss is not None:
-                self.lr_reduct_plateau.step(
-                    metrics=self.currentValidationLoss)  # Verify if on plateau
-                new_lrs = [g['lr'] for g in self.optimizer.param_groups]
-                has_reduced_on_plateau = any(
-                    lr < self.current_lr for lr in new_lrs)
-
-                if has_reduced_on_plateau:
-                    # Get the minimum learning rate after reduction
-                    new_lr = min(new_lrs)
-            else:
-                has_reduced_on_plateau = False
-
-            # FIXME: it seems that step does not work ok if cosine annealing is working
-
-            # Print info
-            if has_reduced_on_plateau:
-
-                print('\n{light_blue}Learning rate reduced on plateau: {prev_lr:.6g} --> {new_lr:.6g} for {num_cooldown_epochs} epochs {reset}\n'.format(light_blue=colorama.Fore.LIGHTRED_EX,
-                                                                                                                                                         prev_lr=self.current_lr,
-                                                                                                                                                         new_lr=new_lr,
-                                                                                                                                                         num_cooldown_epochs=self.lr_reduction_plateau_config.num_cooldown_epochs,
-                                                                                                                                                         reset=colorama.Style.RESET_ALL))
-
-            else:
-                print('\n{light_blue}Learning rate changed: {prev_lr:.6g} --> {new_lr:.6g}{reset}\n'.format(light_blue=colorama.Fore.LIGHTBLUE_EX,
-                                                                                                            prev_lr=self.current_lr,
-                                                                                                            new_lr=new_lr,
-                                                                                                            reset=colorama.Style.RESET_ALL))
-
-            # Save the new learning rate
-            self.current_lr = new_lr
-
-    def checkForEarlyStop(self, counter: int) -> bool:
-        """
-        Checks if the early stopping criteria have been met.
-        Parameters:
-        counter (int): The current count of epochs or iterations without improvement.
-        Returns:
-        bool: True if early stopping criteria are met and training should stop, False otherwise.
-        """
-        returnValue = False
-
-        if self.enable_early_pruning:
-            if counter >= self.pruning_patience:
-                print(
-                    '\033[38;5;208mEarly stopping criteria met: ModelTrainingManager execution stop. Run marked as KILLED.\033[0m')
-                returnValue = True
-                if self.mlflow_logging:
-                    mlflow.end_run(status='KILLED')
-
-        return returnValue
-
-    def startMlflowRun(self):
-        """
-        Starts a new MLflow run if MLflow logging is enabled.
-
-        If there is an active MLflow run, it ends the current run before starting a new one.
-        Updates the current MLflow run to the newly started run.
+    def fit(
+        self,
+        train_loader: _Batches | _LoaderFactory | None = None,
+        validation_loader: _Batches | _LoaderFactory | None = None,
+        *,
+        resume: Path | None = None,
+    ) -> nn.Module | None:
+        """Execute all stages once and return the selected model.
 
         Args:
-            None
+            train_loader: Training batches or a factory called with each StageProgress.
+            validation_loader: Validation batches or factory. Omit for training alone.
+            resume: Full recovery file or prior run directory for continuation.
+
+        Returns:
+            The selected model, or None after a handled interrupt before any
+            model could be selected. The epoch history is available in ``result``.
 
         Raises:
-            Warning: If MLflow logging is disabled.
-
-        Prints:
-            Messages indicating the status of the MLflow runs.
+            ValueError: A loader is missing or incompatible with the plan.
+            KeyboardInterrupt: When the run is interrupted and the caller should stop.
+            optuna.TrialPruned: When the study prunes a trial.
         """
-        if self.mlflow_logging:
-            if self.model is None:
-                raise ValueError('No model provided for MLflow logging.')
+        # Validate fixed loaders before a partial run can consume online data.
+        if resume is not None and self.config.warm_start is not None:
+            raise ValueError("Choose warm_start for a new run or resume for continuation.")
+        if self._loaders is not None:
+            if train_loader is not None or validation_loader is not None:
+                raise ValueError("Choose DataloaderIndex or explicit loaders.")
+            train_loader = self._loaders.train_loader
+            validation_loader = self._loaders.val_loader
+        if train_loader is None:
+            raise ValueError("Provide training batches or a training loader factory.")
+        if not callable(train_loader):
+            sizes_ = {stage_.batch_size for stage_ in self.runner.plan.stages} - {None}
+            size_ = getattr(train_loader, "batch_size", None)
+            if len(sizes_) > 1:
+                raise ValueError("Supply a loader factory for the different stage batch sizes.")
+            if sizes_ and size_ is not None and size_ not in sizes_:
+                raise ValueError(
+                    f"The training loader has batch_size={size_}. Match or omit the configured "
+                    f"batch_size={next(iter(sizes_))}, or pass a loader factory."
+                )
+        if validation_loader is None:
+            if self.config.optuna_trial is not None:
+                raise ValueError("Optuna reporting requires a validation loader.")
+            self.runner.eval_on_start = False
+        if self.runner.has_run:
+            raise RuntimeError("Create a fresh manager for a new run.")
 
-            if self.currentMlflowRun is not None:
-                mlflow.end_run()
-                print(('\033[38;5;208m\nActive mlflow run {active_run} ended before creating new one.\033[0m').format(
-                    active_run=self.currentMlflowRun.info.run_name))
+        # Let the runner close all observers and publish a completed selection before
+        # converting pruning or prompting on Ctrl+C at this interactive boundary.
+        self.runner.observers = self._build_observers()
+        try:
+            result_ = self.runner.run(
+                _As_factory(train_loader),
+                validation_loader=_As_factory(validation_loader)
+                if validation_loader is not None
+                else None,
+                resume=resume,
+            )
+        except _PruneTrial as error_:
+            from optuna import TrialPruned
 
-            mlflow.start_run()
-            # Update current mlflow run
-            self.currentMlflowRun = mlflow.active_run()
-            print(colorama.Fore.BLUE + ('\nStarted new Mlflow run with name: {active_run}.').format(
-                active_run=self.currentMlflowRun.info.run_name) + colorama.Style.RESET_ALL)
+            raise TrialPruned("Trial pruned after reporting its epoch score.") from error_
+        except KeyboardInterrupt:
+            if not self.config.prompt_on_interrupt or self._ask_to_stop_after_interrupt(
+                "Stop the program? [Y/N] "
+            ):
+                raise
+            if self.config.optuna_trial is not None:
+                from optuna import TrialPruned
 
-            # Set model name from mlflow run
-            self.modelName = self.currentMlflowRun.info.run_name
+                raise TrialPruned("Trial interrupted by the user.") from None
+            return self.result.model if self.result is not None else None
 
+        return result_.model
+
+    def _save_swa_model(self) -> None:
+        """Recalibrate BatchNorm with an explicit loader and save the separate SWA model."""
+        if self.swa_model is not None and int(self.swa_model.n_averaged) > 0:
+            if self._swa_bn_loader is not None:
+                update_bn(
+                    self._swa_bn_loader,
+                    self.swa_model,
+                    device=self.runner.engine.device,
+                )
+            SaveModel(self.swa_model.module, self.runner.run_dir / "swa.pth")
+
+    def _ask_to_stop_after_interrupt(self, question: str) -> bool:
+        """Ask on the terminal whether to stop the program after Ctrl+C.
+
+        Args:
+            question: Question shown to the user.
+
+        Returns:
+            True to stop: answer Y, no answer within 60 s, or no terminal input.
+            False to continue: answer N.
+        """
+        from inputimeout import TimeoutOccurred, inputimeout
+
+        # Ask again until the answer is Y or N
+        while True:
             try:
-                # Log configuration parameters
-                ModelTrainerConfigParamsNames = ModelTrainingManagerConfig.getConfigParamsNames()
-                RecursiveLogParamsInDict({key: getattr(self, key)
-                                        for key in ModelTrainerConfigParamsNames}, self.mlflow_unwrap_params_depth)
+                answer_ = (
+                    inputimeout(f"\n\n\033[38;5;208m{question}\033[0m", timeout=60).strip().lower()
+                )
+            except TimeoutOccurred:
+                print("\033[31mNo answer within 60 s, program stop.\033[0m")
+                return True
+            except EOFError:
+                print("\033[31mNo input available, program stop.\033[0m")
+                return True
 
-                # Log model info (size, number of parameters)
-                mlflow.log_param('num_trainable_parameters', sum(p.numel()
-                                for p in self.model.parameters() if p.requires_grad))
-
-                mlflow.log_param('num_total_parameters', sum(p.numel()
-                                for p in self.model.parameters()))
-
-                size_mb = ComputeModelParamsStorageSize(self.model)
-                mlflow.log_param(key='model_storage_MB', value=round(size_mb, 4))
-
-                # Log additional parameters if provided
-                if self.paramsToLogDict is not None:
-                    # TODO improve logging to prevent duplicated key. Current workaround is to make it fail withing the function
-                    RecursiveLogParamsInDict(self.paramsToLogDict, self.mlflow_unwrap_params_depth)
-                    
-            except Exception as e:
-
-                traceback_limit = 10
-                traceback_ = traceback.format_exc(limit=traceback_limit)
-
-                print(colorama.Fore.RED + f"Run failed. Error logging parameters: {e}.\nTraceback of calls: {traceback_}" + colorama.Style.RESET_ALL)
-                mlflow.end_run(status='FAILED')
-                sys.exit(1)
-
-            if self.OPTUNA_MODE:
-                mlflow.log_param('optuna_trial_ID', self.optuna_trial.number)
-                self.optuna_trial.set_user_attr('mlflow_name', self.modelName)
-                self.optuna_trial.set_user_attr('mlflow_ID', self.currentMlflowRun.info.run_id)
-
-    def exportModel(self):
-        pass
-    # TODO move code to save models here, with tracing/onnx option (fail-safe: save pth if cannot save traced or equivalence fails)
-
-# %% Function to freeze a generic nn.Module model parameters to avoid backpropagation
+            if answer_ in ("y", "yes"):
+                return True
+            if answer_ in ("n", "no"):
+                return False
+            print("Invalid choice: type Y or N (timeout 60 s).")
 
 
-def FreezeModel(model: nn.Module) -> nn.Module:
+def _As_factory(loader: _Batches | _LoaderFactory) -> _LoaderFactory:
+    """Keep a fixed iterable intact or delegate stage-specific loading to the caller."""
+    if callable(loader):
+        return loader
+    return lambda progress: loader
+
+
+def Freeze_model(model: nn.Module) -> nn.Module:
+    """Disable gradients for all parameters and return the same module."""
     model.requires_grad_(False)
     return model
-
-####################################################################################################
-
-# LEGACY (no longer maintained) FUNCTIONS - 18/09/2024
-# %% Function to perform one step of training of a model using dataset and specified loss function - 04-05-2024
-# Updated by PC 04-06-2024
-
-# TODO Update function to resemble trainer "train one epoch", useful for experiments
-
-
-def TrainModel(dataloader: DataLoader,
-               model: nn.Module,
-               lossFcn: nn.Module,
-               optimizer,
-               epochID: int,
-               device=None,
-               lr_scheduler=None,
-               swa_scheduler=None,
-               swa_model=None,
-               swa_start_epoch: int = 15) -> float | int:
-    '''Function to perform one step of training of a model using input dataloader and loss function'''
-    model.train()  # Set model instance in training mode ("informing" backend that the training is going to start)
-
-    if device is None:
-        device = GetDeviceMulti()
-
-    counterForPrint = np.round(len(dataloader)/75)
-    numOfUpdates = 0
-
-    if swa_scheduler is not None or lr_scheduler is not None:
-        mlflow.log_metric(
-            'Learning rate', optimizer.param_groups[0]['lr'], step=epochID)
-
-    print('Starting training loop using learning rate: {:.11f}'.format(
-        optimizer.param_groups[0]['lr']))
-
-    # Recall that enumerate gives directly both ID and value in iterable object
-    for batchCounter, (X, Y) in enumerate(dataloader):
-
-        # Get input and labels and move to target device memory
-        # Define input, label pairs for target device
-        X, Y = X.to(device), Y.to(device)
-
-        # Perform FORWARD PASS to get predictions
-        predVal = model(X)  # Evaluate model at input
-        # Evaluate loss function to get loss value (this returns loss function instance, not a value)
-        trainLossOut = lossFcn(predVal, Y)
-
-        if isinstance(trainLossOut, dict):
-            trainLoss = trainLossOut.get('lossValue')
-            keys = [key for key in trainLossOut.keys() if key != 'lossValue']
-            # Log metrics to MLFlow after converting dictionary entries to float
-            mlflow.log_metrics({key: value.item() if isinstance(
-                value, torch.Tensor) else value for key, value in trainLossOut.items()}, step=numOfUpdates)
-
-        else:
-            trainLoss = trainLossOut
-            keys = []
-
-        # Perform BACKWARD PASS to update parameters
-        trainLoss.backward()  # Compute gradients
-        optimizer.step()      # Apply gradients from the loss
-        optimizer.zero_grad()  # Reset gradients for next iteration
-
-        numOfUpdates += 1
-
-        if batchCounter % counterForPrint == 0:  # Print loss value
-            trainLoss, currentStep = trainLoss.item(), (batchCounter + 1) * len(X)
-            # print(f"Training loss value: {trainLoss:>7f}  [{currentStep:>5d}/{size:>5d}]")
-            # if keys != []:
-            #     print("\t",", ".join([f"{key}: {trainLossOut[key]:.4f}" for key in keys]))    # Update learning rate if scheduler is provided
-
-    # Perform step of SWA if enabled
-    if swa_model is not None and epochID >= swa_start_epoch:
-        # Update SWA model parameters
-        swa_model.train()
-        swa_model.update_parameters(model)
-        # Update SWA scheduler
-        # swa_scheduler.step()
-        # Update batch normalization layers for swa model
-        torch.optim.swa_utils.update_bn(dataloader, swa_model, device=device)
-    # else:
-    if lr_scheduler is not None:
-        lr_scheduler.step()
-        print('\n')
-        print('Learning rate modified to: ', lr_scheduler.get_last_lr())
-        print('\n')
-
-    return trainLoss, numOfUpdates
-
-# %% Function to validate model using dataset and specified loss function - 04-05-2024
-# Updated by PC 04-06-2024
-
-
-def ValidateModel(dataloader: DataLoader,
-                  model: nn.Module,
-                  lossFcn: nn.Module,
-                  device=None,
-                  taskType: str = 'classification') -> float | dict:
-    '''Function to validate model using dataset and specified loss function'''
-    # Get size of dataset (How many samples are in the dataset)
-    size = len(dataloader.dataset)
-
-    if device is None:
-        device = GetDeviceMulti()
-
-    model.eval()  # Set the model in evaluation mode
-    validationLoss = 0  # Accumulation variables
-    batchMaxLoss = 0
-
-    validationData = {}  # Dictionary to store validation data
-
-    # Initialize variables based on task type
-    if taskType.lower() == 'classification':
-        correctOuputs = 0
-
-    elif taskType.lower() == 'regression':
-        avgRelAccuracy = 0.0
-        avgAbsAccuracy = 0.0
-
-    elif taskType.lower() == 'custom':
-        raise NotImplementedError(
-            "This is a deprecated function, please use ModelTrainingManager.")
-
-    with torch.no_grad():  # Tell torch that gradients are not required
-
-        # Backup the original batch size
-        original_dataloader = dataloader
-        original_batch_size = dataloader.batch_size
-
-        # Temporarily initialize a new dataloader for validation
-        # If device is CUDA check for memory availability
-        if device.startswith('cuda'):
-            allocMem = torch.cuda.memory_allocated(0)
-            freeMem = torch.cuda.get_device_properties(
-                0).total_memory - torch.cuda.memory_reserved(0) - torch.cuda.memory_allocated(0)
-            estimated_memory_per_sample = allocMem / original_batch_size
-            newBatchSizeTmp = min(
-                round(0.5 * freeMem / estimated_memory_per_sample), 2048)
-        else:
-            newBatchSizeTmp = 2 * original_batch_size
-
-        dataloader = DataLoader(
-            dataloader.dataset,
-            batch_size=newBatchSizeTmp,
-            shuffle=False,
-            drop_last=False,
-            pin_memory=True,
-            num_workers=0)
-
-        lossTerms = {}
-        numberOfBatches = len(dataloader)
-
-        for X, Y in dataloader:
-            # Get input and labels and move to target device memory
-            X, Y = X.to(device), Y.to(device)
-
-            # Perform FORWARD PASS
-            predVal = model(X)  # Evaluate model at input
-            # Evaluate loss function and accumulate
-            tmpLossVal = lossFcn(predVal, Y)
-
-            if isinstance(tmpLossVal, dict):
-                tmpVal = tmpLossVal.get('lossValue').item()
-
-                validationLoss += tmpVal
-                if batchMaxLoss < tmpVal:
-                    batchMaxLoss = tmpVal
-
-                keys = [key for key in tmpLossVal.keys() if key != 'lossValue']
-                # Sum all loss terms for each batch if present in dictionary output
-                for key in keys:
-                    lossTerms[key] = lossTerms.get(
-                        key, 0) + tmpLossVal[key].item()
-            else:
-
-                validationLoss += tmpLossVal.item()
-                if batchMaxLoss < tmpLossVal.item():
-                    batchMaxLoss = tmpLossVal.item()
-
-            validationData['WorstLossAcrossBatches'] = batchMaxLoss
-
-            if taskType.lower() == 'classification':
-                # Determine if prediction is correct and accumulate
-                # Explanation: get largest output logit (the predicted class) and compare to Y.
-                # Then convert to float and sum over the batch axis, which is not necessary if size is single prediction
-                correctOuputs += (predVal.argmax(1) ==
-                                  Y).type(torch.float).sum().item()
-
-    # Log additional metrics to MLFlow if any
-    if lossTerms != {}:
-        lossTerms = {key: (value / numberOfBatches)
-                     for key, value in lossTerms.items()}
-        mlflow.log_metrics(lossTerms, step=0)
-
-    # Restore the original batch size
-    dataloader = original_dataloader
-
-    if taskType.lower() == 'classification':
-        validationLoss /= numberOfBatches  # Compute batch size normalized loss value
-        correctOuputs /= size  # Compute percentage of correct classifications over batch size
-        print(
-            f"\n VALIDATION (Classification) Accuracy: {(100*correctOuputs):>0.2f}%, Avg loss: {validationLoss:>8f} \n")
-
-    elif taskType.lower() == 'regression':
-        correctOuputs = None
-
-        if isinstance(tmpLossVal, dict):
-            keys = [key for key in tmpLossVal.keys() if key != 'lossValue']
-
-        validationLoss /= numberOfBatches
-        print(
-            f"\n VALIDATION (Regression) Avg loss: {validationLoss:>0.5f}, Max batch loss: {batchMaxLoss:>0.5f}\n")
-        # print(f"Validation (Regression): \n Avg absolute accuracy: {avgAbsAccuracy:>0.1f}, Avg relative accuracy: {(100*avgRelAccuracy):>0.1f}%, Avg loss: {validationLoss:>8f} \n")
-
-    elif taskType.lower() == 'custom':
-        print('TODO')
-
-    return validationLoss, validationData
-
-
-# %% TRAINING and VALIDATION template function (LEGACY, no longer maintained) - 04-06-2024
-# @deprecated() # DEVNOTE requires Python 3.13
-def TrainAndValidateModel(dataloaderIndex: DataloaderIndex,
-                          model: nn.Module,
-                          lossFcn: nn.Module,
-                          optimizer,
-                          config: dict = {}):
-    '''Function to train and validate a model using specified dataloaders and loss function'''
-    # NOTE: is the default dictionary considered as "single" object or does python perform a merge of the fields?
-
-    # TODO: For merging of config: https://stackoverflow.com/questions/38987/how-do-i-merge-two-dictionaries-in-a-single-expression-taking-union-of-dictiona
-    # if config is None:
-    #    config = {}
-    #
-    # Merge user-provided config with default config
-    # combined_options = {**default_options, **config}
-    # Now use combined_options in the function
-    # taskType = combined_options['taskType']
-    # device = combined_options['device']
-    # epochs = combined_options['epochs']
-    # tensorboard = combined_options['Tensorboard']
-    # save_checkpoints = combined_options['saveCheckpoints']
-    # checkpoints_out_dir = combined_options['checkpointsOutDir']
-    # model_name = combined_options['modelName']
-    # load_checkpoint = combined_options['loadCheckpoint']
-    # loss_log_name = combined_options['lossLogName']
-    # epoch_start = combined_options['epochStart']
-
-    # Setup config from input dictionary
-    # NOTE: Classification is not developed (July, 2024)
-    taskType = config.get('taskType', 'regression')
-    device = config.get('device', GetDeviceMulti())
-    numOfEpochs = config.get('epochs', 10)
-    enableSave = config.get('saveCheckpoints', True)
-    checkpoint_dir = config.get('checkpointsOutDir', './checkpoints')
-    modelName = config.get('modelName', 'trainedModel')
-    lossLogName = config.get('lossLogName', 'Loss_value')
-    epochStart = config.get('epochStart', 0)
-
-    swa_scheduler = config.get('swa_scheduler', None)
-    swa_model = config.get('swa_model', None)
-    swa_start_epoch = config.get('swa_start_epoch', 15)
-
-    child_run = None
-    child_run_name = None
-    parent_run = mlflow.active_run()
-    parent_run_name = parent_run.info.run_name
-
-    lr_scheduler = config.get('lr_scheduler', None)
-    # Default early stopping for regression: "minimize" direction
-    # early_stopper = config.get('early_stopper', early_stopping=EarlyStopping(monitor="lossValue", patience=5, verbose=True, mode="min"))
-    early_stopper = config.get('early_stopper', None)
-
-    # Get Torch dataloaders
-    trainingDataset = dataloaderIndex.getTrainLoader()
-    validationDataset = dataloaderIndex.getValidationLoader()
-
-    # Configure Tensorboard
-    # if 'logDirectory' in config.keys():
-    #    logDirectory = config['logDirectory']
-    # else:
-    #    currentTime = datetime.datetime.now()
-    #    formattedTimestamp = currentTime.strftime('%d-%m-%Y_%H-%M') # Format time stamp as day, month, year, hour and minute
-    #    logDirectory = './tensorboardLog_' + modelName + formattedTimestamp
-
-    # if not(os.path.isdir(logDirectory)):
-    #    os.mkdir(logDirectory)
-    # tensorBoardWriter = ConfigTensorboardSession(logDirectory, portNum=tensorBoardPortNum)
-
-    # If training is being restarted, attempt to load model
-    if config['loadCheckpoint'] == True:
-        raise NotImplementedError(
-            'Training restart from checkpoint REMOVED. Not updated with mlflow yet.')
-
-    # Move model to device if possible (check memory)
-    try:
-        print('Moving model to selected device:', device)
-        model = model.to(device)  # Create instance of model using device
-    except Exception as exception:
-        # Add check on error and error handling if memory insufficient for training on GPU:
-        print('Attempt to load model in', device,
-              'failed due to error: ', repr(exception))
-
-    # input('\n-------- PRESS ENTER TO START TRAINING LOOP --------\n')
-    trainLossHistory = np.zeros(numOfEpochs)
-    validationLossHistory = np.zeros(numOfEpochs)
-
-    numOfUpdates = 0
-    bestValidationLoss = 1E10
-    bestSWAvalidationLoss = 1E10
-
-    # Deep copy the initial state of the model and move it to the CPU
-    best_model = copy.deepcopy(model).to('cpu')
-    best_epoch = epochStart
-
-    if swa_model != None:
-        bestSWAmodel = copy.deepcopy(model).to('cpu')
-
-    # TRAINING and VALIDATION LOOP
-    for epochID in range(numOfEpochs):
-
-        print(
-            f"\n\t\t\tTRAINING EPOCH: {epochID + epochStart} of {epochStart + numOfEpochs-1}\n-------------------------------")
-        # Do training over all batches
-        trainLossHistory[epochID], numOfUpdatesForEpoch = TrainModel(trainingDataset, model, lossFcn, optimizer, epochID, device,
-                                                                     taskType, lr_scheduler, swa_scheduler, swa_model, swa_start_epoch)
-        numOfUpdates += numOfUpdatesForEpoch
-        print('Current total number of updates: ', numOfUpdates)
-
-        # Do validation over all batches
-        validationLossHistory[epochID], validationData = ValidateModel(
-            validationDataset, model, lossFcn, device, taskType)
-
-        # If validation loss is better than previous best, update best model
-        if validationLossHistory[epochID] < bestValidationLoss:
-            # Replace best model with current model
-            best_model = copy.deepcopy(model).to('cpu')
-            best_epoch = epochID + epochStart
-            bestValidationLoss = validationLossHistory[epochID]
-
-            bestModelData = {'model': best_model, 'epoch': best_epoch,
-                             'validationLoss': bestValidationLoss}
-
-        print(
-            f"Current best model found at epoch: {best_epoch} with validation loss: {bestValidationLoss}")
-
-        # SWA handling: if enabled, evaluate validation loss of SWA model, then decide if to update or reset
-        if swa_model != None and epochID >= swa_start_epoch:
-
-            # Verify swa_model on the validation dataset
-            swa_model.eval()
-            swa_validationLoss, _ = ValidateModel(
-                validationDataset, swa_model, lossFcn, device, taskType)
-            swa_model.train()
-            print(
-                f"Current SWA model found at epoch: {epochID} with validation loss: {swa_validationLoss}")
-
-            # if swa_validationLoss < bestSWAvalidationLoss:
-            # Update best SWA model
-            bestSWAvalidationLoss = swa_validationLoss
-            bestSWAmodel = copy.deepcopy(swa_model).to('cpu')
-            swa_has_improved = True
-            # else:
-            #    # Reset to previous best model
-            #    swa_model = copy.deepcopy(bestSWAmodel).to(device)
-            #    swa_has_improved = False
-
-            # Log data to mlflow by opening children run
-
-            if child_run_name is None and child_run is None:
-                child_run_name = parent_run_name + '-SWA'
-                child_run = mlflow.start_run(
-                    run_name=child_run_name, nested=True)
-            mlflow.log_metric('SWA Best validation loss', bestSWAvalidationLoss,
-                              step=epochID + epochStart, run_id=child_run.info.run_id)
-        else:
-            swa_has_improved = False
-
-        # Re-open parent run scope
-        mlflow.start_run(run_id=parent_run.info.run_id, nested=True)
-
-        # Log parent run data
-        mlflow.log_metric('Training loss - ' + lossLogName,
-                          trainLossHistory[epochID], step=epochID + epochStart)
-        mlflow.log_metric('Validation loss - ' + lossLogName,
-                          validationLossHistory[epochID], step=epochID + epochStart)
-
-        if 'WorstLossAcrossBatches' in validationData.keys():
-            mlflow.log_metric('Validation Worst Loss across batches',
-                              validationData['WorstLossAcrossBatches'], step=epochID + epochStart)
-
-        if enableSave:
-            if not (os.path.isdir(checkpoint_dir)):
-                os.mkdir(checkpoint_dir)
-
-            exampleInput = GetSamplesFromDataset(validationDataset, 1)[0][0].reshape(
-                1, -1)  # Get single input sample for model saving
-            modelSaveName = os.path.join(
-                checkpoint_dir, modelName + '_' + AddZerosPadding(epochID + epochStart, stringLength=4))
-
-            SaveModel(model, modelSaveName + ".pt2", save_mode=AutoForgeModuleSaveMode.EXPORTED_PROGRAM,
-                      example_input=exampleInput, target_device=device)
-
-            if swa_model != None and swa_has_improved:
-                swa_model.eval()
-                SaveModel(swa_model, modelSaveName + "_SWA.pt2", save_mode=AutoForgeModuleSaveMode.EXPORTED_PROGRAM,
-                          example_input=exampleInput, target_device=device)
-                swa_model.train()
-
-        # MODEL PREDICTION EXAMPLES
-        examplePrediction, exampleLosses, inputSampleTensor, labelsSampleTensor = EvaluateModel(
-            validationDataset, model, lossFcn, device, 20)
-
-        if swa_model is not None and epochID >= swa_start_epoch:
-            # Test prediction of SWA model on the same input samples
-            swa_model.eval()
-            swa_examplePrediction, swa_exampleLosses, _, _ = EvaluateModel(
-                validationDataset, swa_model, lossFcn, device, 20, inputSampleTensor, labelsSampleTensor)
-            swa_model.train()
-
-        # mlflow.log_artifacts('Prediction samples: ', validationLossHistory[epochID])
-
-        # mlflow.log_param(f'ExamplePredictionList', list(examplePrediction))
-        # mlflow.log_param(f'ExampleLosses', list(exampleLosses))
-
-        print('\n  Random Sample predictions from validation dataset:\n')
-
-        for id in range(examplePrediction.shape[0]):
-
-            formatted_predictions = ['{:.5f}'.format(
-                num) for num in examplePrediction[id, :]]
-            formatted_loss = '{:.5f}'.format(exampleLosses[id])
-            print(
-                f'\tPrediction: {formatted_predictions} --> Loss: {formatted_loss}')
-
-        print('\t\t Average prediction loss: {avgPred}\n'.format(
-            avgPred=torch.mean(exampleLosses)))
-
-        if swa_model != None and epochID >= swa_start_epoch:
-            for id in range(examplePrediction.shape[0]):
-                formatted_predictions = ['{:.5f}'.format(
-                    num) for num in swa_examplePrediction[id, :]]
-                formatted_loss = '{:.5f}'.format(swa_exampleLosses[id])
-                print(
-                    f'\tSWA Prediction: {formatted_predictions} --> Loss: {formatted_loss}')
-
-            print('\t\t SWA Average prediction loss: {avgPred}\n'.format(
-                avgPred=torch.mean(swa_exampleLosses)))
-
-        # Perform step of Early stopping if enabled
-        if early_stopper is not None:
-            print('Early stopping NOT IMPLEMENTED. Skipping...')
-            # early_stopper.step(validationLossHistory[epochID])
-            # if early_stopper.early_stop:
-            #    mlflow.end_run(status='KILLED')
-            #    print('Early stopping triggered at epoch: {epochID}'.format(epochID=epochID))
-            #    break
-            # earlyStopping(validationLossHistory[epochID], model, bestModelData, config)
-    if swa_model != None and epochID >= swa_start_epoch:
-        # End nested child run
-        mlflow.end_run(status='FINISHED')
-    # End parent run
-    mlflow.end_run(status='FINISHED')
-
-    if swa_model is not None:
-        bestModelData['swa_model'] = bestSWAmodel
-
-    return bestModelData, trainLossHistory, validationLossHistory, inputSampleTensor
-
-# %% Model evaluation function on a random number of samples from dataset - 06-06-2024
-# Possible way to solve the issue of having different cost function terms for training and validation --> add setTrain and setEval methods to switch between the two
-
-
-def EvaluateModel(dataloader: DataLoader,
-                  model: nn.Module,
-                  lossFcn: nn.Module,
-                  device=None,
-                  numOfSamples: int = 10,
-                  inputSample: torch.Tensor | None = None,
-                  labelsSample: torch.Tensor | None = None) -> np.ndarray:
-    '''Torch model evaluation function to perform inference using either specified input samples or input dataloader'''
-
-    if device is None:
-        device = GetDeviceMulti()
-
-    model.eval()  # Set model in prediction mode
-    with torch.no_grad():
-        if inputSample is None and labelsSample is None:
-            # Get some random samples from dataloader as list
-            extractedSamples = GetSamplesFromDataset(dataloader, numOfSamples)
-
-            # Create input array as torch tensor
-            X = torch.zeros(len(extractedSamples),
-                            extractedSamples[0][0].shape[0])
-            Y = torch.zeros(len(extractedSamples),
-                            extractedSamples[0][1].shape[0])
-
-            # inputSampleList = []
-            for id, (inputVal, labelVal) in enumerate(extractedSamples):
-                X[id, :] = inputVal
-                Y[id, :] = labelVal
-
-            # inputSampleList.append(inputVal.reshape(1, -1))
-
-            # Perform FORWARD PASS
-            examplePredictions = model(X.to(device))  # Evaluate model at input
-
-            # Compute loss for each input separately
-            exampleLosses = torch.zeros(examplePredictions.size(0))
-
-            examplePredictionList = []
-            for id in range(examplePredictions.size(0)):
-
-                # Get prediction and label samples
-                examplePredictionList.append(
-                    examplePredictions[id, :].reshape(1, -1))
-                labelSample = Y[id, :].reshape(1, -1)
-
-                # Evaluate loss function
-                output_loss = lossFcn(examplePredictionList[id].to(
-                    device), labelSample.to(device))
-
-                if isinstance(output_loss, dict):
-                    exampleLosses[id] = output_loss.get('lossValue').item()
-                else:
-                    exampleLosses[id] = output_loss.item()
-
-        elif inputSample is not None and labelsSample is not None:
-            # Perform FORWARD PASS # NOTE: NOT TESTED
-            X = inputSample
-            Y = labelsSample
-
-            examplePredictions = model(X.to(device))  # Evaluate model at input
-
-            exampleLosses = torch.zeros(examplePredictions.size(0))
-            examplePredictionList = []
-
-            for id in range(examplePredictions.size(0)):
-
-                # Get prediction and label samples
-                examplePredictionList.append(
-                    examplePredictions[id, :].reshape(1, -1))
-                labelSample = Y[id, :].reshape(1, -1)
-
-                # Evaluate loss function
-                output_loss = lossFcn(examplePredictionList[id].to(
-                    device), labelSample.to(device))
-
-                if isinstance(output_loss, dict):
-                    exampleLosses[id] = output_loss.get('lossValue').item()
-                else:
-                    exampleLosses[id] = output_loss.item()
-        else:
-            raise ValueError(
-                'Either both inputSample and labelsSample must be provided or neither!')
-
-        return examplePredictions, exampleLosses, X.to(device), Y.to(device)

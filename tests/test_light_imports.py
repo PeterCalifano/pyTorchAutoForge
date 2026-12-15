@@ -147,3 +147,22 @@ for package in (classical_ml, datasets, evaluation, model_building, optimization
     for name in package.__all__:
         assert getattr(package, name).__module__.startswith("pyTorchAutoForge."), name
 """)
+
+
+def test_weight_round_trip_does_not_load_the_training_loop(tmp_path: Path) -> None:
+    """Load a model for inference where training is unavailable."""
+    output_ = _Run_in_new_process("""
+import torch
+from pyTorchAutoForge.api.torch import SaveModel, LoadModel
+
+# A CPU inference process should have no reason to construct the trainer.
+model = torch.nn.Linear(1, 1, bias=False)
+with torch.no_grad():
+    model.weight.fill_(3.)
+path = SaveModel(model, sys.argv[1])
+restored = LoadModel(torch.nn.Linear(1, 1, bias=False), path)
+print(restored(torch.tensor([[2.]])).item())
+for module in ("engine", "training_plan", "run_observers"):
+    assert "pyTorchAutoForge.optimization.training." + module not in sys.modules, module
+""", str(tmp_path / "inference.pth"))
+    assert output_.strip() == "6.0"

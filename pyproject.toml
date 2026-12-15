@@ -87,6 +87,7 @@ explain = [
 ]
 test = [
     "coverage[toml]",
+    "snntorch>=0.9; platform_machine == 'x86_64'",
     "pytest-cov",
     "ruff",
 ]

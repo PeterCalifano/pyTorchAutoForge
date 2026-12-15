@@ -38,6 +38,68 @@ from tests.training_helpers import Build_tensor_dataset_step
 pytestmark = pytest.mark.integration
 
 
+def test_manager_logs_the_optimizer_and_trainable_weights_of_each_stage(tmp_path: Path) -> None:
+    """Check effective stage parameters in both backends using a two-weight network."""
+    from pyTorchAutoForge.optimization import ModelTrainingManager, ModelTrainingManagerConfig, TaskType
+
+    mlflow_ = pytest.importorskip("mlflow")
+    events_ = pytest.importorskip("tensorboard.backend.event_processing.event_accumulator")
+
+    # Freeze the first weight, then unfreeze it with a lower learning rate than the head.
+    def Train_head(model: nn.Module) -> torch.optim.Optimizer:
+        return torch.optim.SGD(model.get_submodule("1").parameters(), lr=0.25, momentum=0.5)
+
+    def Train_both(model: nn.Module) -> torch.optim.Optimizer:
+        return torch.optim.AdamW([
+            {"params": model.get_submodule("0").parameters(), "lr": 0.0625},
+            {"params": model.get_submodule("1").parameters(), "lr": 0.125},
+        ])
+
+    plan_ = TrainingPlan("transfer", (
+        TrainingStage("head", 1, trainable_patterns=("1.*",), optimizer_factory=Train_head,
+                      reset_optimizer=True),
+        TrainingStage("both", 1, trainable_patterns=("*",), optimizer_factory=Train_both,
+                      reset_optimizer=True),
+    ))
+    # The stage factories replace the optimizer requested in the configuration.
+    uri_ = (tmp_path / "store").as_uri()
+    config_ = ModelTrainingManagerConfig(
+        tasktype=TaskType.REGRESSION, plan=plan_, device="cpu", checkpoint_dir=tmp_path,
+        optimizer=torch.optim.Adam, learning_rate=0.006, momentum=0.9,
+        mlflow_logging=True, mlflow_experiment_name="transfer", mlflow_tracking_uri=uri_,
+    )
+    logger_ = TensorBoardRunLogger(root_dir=str(tmp_path / "events"), run_id="fit")
+    network_ = nn.Sequential(nn.Linear(1, 1, bias=False), nn.Linear(1, 1, bias=False))
+    manager_ = ModelTrainingManager(network_, nn.MSELoss(), config_, run_logger=logger_)
+    batch_ = [(torch.ones(1, 1), torch.ones(1, 1))]
+    manager_.fit(batch_, batch_)
+
+    # Read the stores independently. Each stage has its own immutable parameter keys.
+    client_ = mlflow_.MlflowClient(tracking_uri=uri_)
+    experiment_ = client_.get_experiment_by_name("transfer")
+    run_, = client_.search_runs([experiment_.experiment_id])
+    params_ = run_.data.params
+    assert params_["stage/0/optimizer"] == "SGD"
+    assert params_["stage/1/optimizer"] == "AdamW"
+    assert "optimizer" not in params_ and "stage/1/param_groups/0/momentum" not in params_
+    path_, = (tmp_path / "events").rglob("events.out.tfevents.*")
+    stream_ = events_.EventAccumulator(str(path_)).Reload()
+    for key_, value_ in {
+        "stage/0/num_trainable_parameters": 1,
+        "stage/1/num_trainable_parameters": 2,
+        "stage/0/param_groups/0/lr": 0.25,
+        "stage/0/param_groups/0/momentum": 0.5,
+        "stage/1/param_groups/0/lr": 0.0625,
+        "stage/1/param_groups/1/lr": 0.125,
+    }.items():
+        assert float(params_[key_]) == value_
+        point_, = stream_.Scalars(f"params/{key_}")
+        assert point_.value == value_
+    for index_, optimizer_ in enumerate(("SGD", "AdamW")):
+        text_, = stream_.Tensors(f"params/stage/{index_}/text_summary")
+        assert json.loads(text_.tensor_proto.string_val[0])[f"stage/{index_}/optimizer"] == optimizer_
+
+
 def test_real_loggers_record_stage_epochs_metrics_and_run_status(tmp_path):
     mlflow_module = pytest.importorskip("mlflow")
     accumulator_module = pytest.importorskip(
