@@ -100,6 +100,29 @@ assert model(torch.zeros(2, 3, 64, 64)).shape[0] == 2
 """)
 
 
+def test_explicit_cpu_setup_does_not_query_cuda(tmp_path: Path) -> None:
+    """Build the training and evaluation inputs without probing the GPU driver."""
+    _Run_in_new_process("""
+from unittest.mock import patch
+import torch
+
+# A CUDA probe can initialize the driver before the loader workers start.
+with patch("torch.cuda.is_available", side_effect=AssertionError("unexpected CUDA probe")):
+    from pyTorchAutoForge.optimization import ModelTrainingManagerConfig, TaskType
+    from pyTorchAutoForge.evaluation import ModelEvaluator, ResultsPlotterConfig, ResultsPlotterHelper
+    from pyTorchAutoForge.model_building import EfficientNetConfig
+
+    training = ModelTrainingManagerConfig(tasktype=TaskType.REGRESSION, device="cpu",
+                                          epochs=1, mlflow_logging=False)
+    backbone = EfficientNetConfig(device="cpu", input_resolution=(64, 64),
+                                  feature_tapping_output_resolution_channels=None)
+    plotter = ResultsPlotterHelper(config=ResultsPlotterConfig(output_folder=sys.argv[1]))
+    loader = torch.utils.data.DataLoader([(torch.tensor([2.0]), torch.tensor([2.0]))])
+    evaluator = ModelEvaluator(torch.nn.Identity(), None, loader, plotter, device="cpu")
+    assert training.device == backbone.device == evaluator.device == "cpu"
+""", str(tmp_path / "plots"))
+
+
 def test_class_is_not_hidden_by_the_module_of_the_same_name() -> None:
     # List the modules that load others of this list last, so that each class is really imported for the first time.
     paths_ = ("datasets.DataloaderIndex", "datasets.AugmentationsManager",

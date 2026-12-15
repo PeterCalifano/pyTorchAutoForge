@@ -1,113 +1,101 @@
-"""
-# The BASIC IDEA:
-# Get model backbone from torchvision
-# All models in torchvision.models for classification are trained on ImageNet, thus have 1000 classes as output
-model = models.resnet18(weights=None)
-print(model)
-device = GetDevice()
-# Therefore, let's modify the last layer! (Named fc)
-numInputFeatures = model.fc.in_features  # Same as what the model uses
-numOutClasses = 100  # Selected by user
-model.fc = (nn.Linear(in_features=numInputFeatures,
-                      out_features=numOutClasses, bias=True))  # 100 classes in our case
-model.to(device)
-print(model)  # Check last layer now
-# Test assembly of models
-model2 = (nn.Linear(in_features=numOutClasses,
-                    out_features=10, bias=True))
-model_assembly = nn.Sequential(*[model, model2])
-print(model_assembly)
-exit(0)
-"""
-from pyTorchAutoForge.utils import GetDevice, GetDeviceMulti
-from pyTorchAutoForge.model_building import AutoForgeModule
-from typing import Literal
-from torch import nn
+"""Assemble a sequence of modules with stable names for training and export."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+
 import torch
-
-# DEVNOTE: verify is tracing now works with this class
-class MultiHeadAdapter(nn.Module):
-    def __init__(self, numOfHeads: int, 
-                 headModels: nn.Module | AutoForgeModule | nn.ModuleList | nn.ModuleDict):
-        self.numOfHeads = numOfHeads
-        self.headList = nn.ModuleDict()
-        self.headNames = None
-
-        if isinstance(headModels, nn.ModuleList):
-            self.headList = headModels
-            for i in range(numOfHeads):
-                self.headNames.append(f"head_{i}")
-
-        elif isinstance(headModels, nn.ModuleDict):
-            self.headList = headModels.values()
-            self.headNames = headModels.keys()
-
-        elif isinstance(headModels, (nn.Module, AutoForgeModule)):
-            self.headList = [headModels]
-            self.headNames = ["head_0"]
-        
-    def forward(self, Xfeatures):
-        return [head(Xfeatures) for head in self.headList]
-
-    def to(self, device):
-        for head in self.headList:
-            head.to(device)
-
-# DEVNOTE: python features to use:
-#class MyClass:
-#    def __init__(self, *args: Union[int, float, str]) -> None:
-#        for i, arg in enumerate(args):
-#            setattr(self, f'attribute_{i}', arg)
-#    
-#    def display_attributes(self):
-#        # Just an example to show the attributes
-#        for attr, value in self.__dict__.items():
-#            print(f"{attr}: {value}")
-
-# DEVNOTE: try to make it a subclass of nn.Module
-class ModelAssembler(nn.Module):
-    # DEVNOTE: behaviour for each type is TBC
-    def __init__(self, 
-                 device: torch.device | str | None= None,  
-                 *args: AutoForgeModule | nn.Module | nn.ModuleList | nn.ModuleDict) -> None:
-        super().__init__()
-
-        self.device = device if device is not None else GetDeviceMulti()
-
-        for idModule, module in enumerate(args):
-            
-            # Process each moduel according to instance type
-            if isinstance(module, nn.Module):
-                module_name = module.__class__.__name__
-                setattr(self, f'{module_name}_{idModule}', module)
-
-            elif isinstance(module, nn.ModuleList):
-                module_name = f"moduleList_{idModule}" # Note: no way of getting the name of the module list
-
-            elif isinstance(module, nn.ModuleDict):
-
-                # Unpack the module dict and assign to the model
-                for key, module in module.items():
-                    module_name = f"{key}_{idModule}" 
-                    setattr(self, module_name, module)
-            else:
-                raise TypeError(f"Module type {type(module)} is not supported")
-
-    def forward(self, X):
-        pass # TODO --> Optional
-
-    def getModelAsModule(self):
-        
-        # Pack all modules into a nn.ModuleDict
-        model = nn.ModuleDict()
-
-        for module_name, module in self.__dict__.items():
-            model[module_name] = module
-
-        return model
+from torch import nn
 
 
-        
+class ModelAssembler(nn.Sequential):
+    """Run modules in order and name each one by its class and position.
 
-        
+    Args:
+        device: Move all parameters and buffers to this device after registration.
+            Leave it unset to preserve their current devices. PyTorch also passes
+            a named sequence here when slicing an existing assembly.
+        *modules: Executable modules. Each receives the preceding module's output.
 
+    Raises:
+        TypeError: If a module has no ``forward``, or a named sequence and positional
+            modules are both supplied.
+
+    Example:
+        >>> model_ = ModelAssembler("cpu", nn.ReLU(), nn.Sigmoid())
+        >>> model_.get_submodule("ReLU_0")(torch.tensor([-1., 1.]))
+        tensor([0., 1.])
+        >>> model_(torch.tensor([-1.])).item()
+        0.5
+    """
+
+    def __init__(
+        self,
+        device: torch.device | str | OrderedDict[str, nn.Module] | None = None,
+        *modules: nn.Module,
+    ) -> None:
+        # Keep the original module names when nn.Sequential constructs a slice.
+        if isinstance(device, OrderedDict):
+            if modules:
+                raise TypeError("Pass a named sequence or positional modules separately.")
+            named_ = device
+            device = None
+        else:
+            if device is not None and not isinstance(device, (str, torch.device)):
+                raise TypeError("Pass a device or None before the modules in ModelAssembler.")
+            named_ = OrderedDict(
+                (f"{type(module_).__name__}_{index_}", module_)
+                for index_, module_ in enumerate(modules)
+            )
+
+        super().__init__(named_)
+
+        # Let PyTorch move shared parameters, nested modules and buffers together.
+        if device is not None:
+            self.to(device)
+
+    def add_module(self, name: str, module: nn.Module | None) -> None:
+        """Check that each module has a ``forward`` and name layers appended by nn.Sequential."""
+        # Reject containers with no forward method before the first training call.
+        if not isinstance(module, nn.Module) or type(module).forward is nn.Module.forward:
+            raise TypeError(
+                f"Module {name!r} needs a forward method. Use nn.Sequential for a chain "
+                "or MultiHeadRegressor for parallel heads."
+            )
+
+        # Sequential supplies numeric keys on append, extend and in-place addition.
+        # A slice can already contain that position from the original assembly.
+        if name.isdecimal():
+            position_ = int(name)
+            name = f"{type(module).__name__}_{position_}"
+            while name in self._modules:
+                position_ += 1
+                name = f"{type(module).__name__}_{position_}"
+        super().add_module(name, module)
+
+    def _replace_layers(self, layers: list[nn.Module]) -> None:
+        """Validate all new names before replacing the registered sequence."""
+        # Reuse construction rules. Keep this object's hooks and the layers themselves.
+        self._modules = ModelAssembler(None, *layers)._modules
+
+    def insert(self, index: int, module: nn.Module) -> ModelAssembler:
+        """Insert a layer and update class-and-position names after the insertion."""
+        # Sequential's insert assumes numeric dictionary keys, which this class lacks.
+        if not -len(self) <= index <= len(self):
+            raise IndexError(f"Index out of range: {index}")
+        layers_ = list(self)
+        layers_.insert(index, module)
+        self._replace_layers(layers_)
+        return self
+
+    def __delitem__(self, idx: int | slice) -> None:
+        """Renumber retained layers without reverting to numeric names."""
+        layers_ = list(self)
+        del layers_[idx]
+        self._replace_layers(layers_)
+
+    def __setitem__(self, idx: int, module: nn.Module) -> None:
+        """Update the class name when a position receives a different type of layer."""
+        layers_ = list(self)
+        layers_[idx] = module
+        self._replace_layers(layers_)

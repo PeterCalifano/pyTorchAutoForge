@@ -8,7 +8,7 @@ from pyTorchAutoForge._lazy_exports import Install_lazy_exports
 if TYPE_CHECKING:
     from .explainability import DeletionTestResult, ExplainerResult, ModelExplainer, Patch_groups, Time_groups
     from .metrics import ClassificationAccuracy, RegressionMetrics
-    from .ModelEvaluator import ModelEvaluator, ModelEvaluatorConfig
+    from .ModelEvaluator import ModelEvaluator, RegressionReport
     from .ModelProfiler import ModelProfilerHelper
     from .ResultsPlotter import ResultsPlotterConfig, ResultsPlotterHelper
 
@@ -18,11 +18,11 @@ __all__ = [
     "DeletionTestResult",
     "ExplainerResult",
     "ModelEvaluator",
-    "ModelEvaluatorConfig",
     "ModelExplainer",
     "ModelProfilerHelper",
     "Patch_groups",
     "RegressionMetrics",
+    "RegressionReport",
     "ResultsPlotterConfig",
     "ResultsPlotterHelper",
     "Time_groups",
@@ -38,7 +38,7 @@ Install_lazy_exports(__name__, {
     "Patch_groups": ".explainability",
     "Time_groups": ".explainability",
     "ModelEvaluator": ".ModelEvaluator",
-    "ModelEvaluatorConfig": ".ModelEvaluator",
+    "RegressionReport": ".ModelEvaluator",
     "ModelProfilerHelper": ".ModelProfiler",
     "ResultsPlotterConfig": ".ResultsPlotter",
     "ResultsPlotterHelper": ".ResultsPlotter",
