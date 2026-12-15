@@ -669,8 +669,9 @@ def test_backward_per_microbatch_accepts_roundoff_and_omitted_zero_counts():
 @pytest.mark.parametrize("known_length", [False, True])
 def test_dropped_tail_never_reaches_the_step_or_batchnorm(known_length, caplog):
     # Give every complete batch unit population variance after normalization.
+    # PyTorch 2.11 needs eps > 0. 1e-30 rounds away next to these variances.
     model = nn.Sequential(
-        nn.BatchNorm1d(1, eps=0, momentum=1.0, affine=False), nn.Linear(1, 1, bias=False)
+        nn.BatchNorm1d(1, eps=1e-30, momentum=1.0, affine=False), nn.Linear(1, 1, bias=False)
     ).double()
     with torch.no_grad():
         model[1].weight.fill_(1)

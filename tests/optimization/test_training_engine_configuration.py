@@ -357,7 +357,8 @@ def test_supervised_loss_retains_eval_mode_and_its_training_counter() -> None:
         def __init__(self) -> None:
             super().__init__()
             self.register_buffer("calls", torch.zeros(()), persistent=False)
-            self.features = nn.BatchNorm1d(1, eps=0, momentum=1, affine=False).eval()
+            # PyTorch 2.11 needs eps > 0. 1e-30 rounds away next to these variances.
+            self.features = nn.BatchNorm1d(1, eps=1e-30, momentum=1, affine=False).eval()
             assert self.features.running_mean is not None
             assert self.features.running_var is not None
             self.features.running_mean.fill_(1)

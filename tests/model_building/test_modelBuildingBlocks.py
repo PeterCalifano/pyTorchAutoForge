@@ -183,7 +183,8 @@ def test_convnet_initializes_pointwise_filters(method: Literal["zero", "identity
 @pytest.mark.parametrize("enabled", [False, True])
 def test_monte_carlo_dropout_keeps_batch_norm_frozen(enabled: bool) -> None:
     """Use the stored mean and variance even while sampling new dropout masks."""
-    normalization_ = nn.BatchNorm2d(1, eps=0.0, affine=False)
+    # PyTorch 2.11 needs eps > 0. 1e-30 rounds away next to these variances.
+    normalization_ = nn.BatchNorm2d(1, eps=1e-30, affine=False)
     normalization_.load_state_dict({
         "running_mean": torch.tensor([1.]), "running_var": torch.tensor([4.]),
         "num_batches_tracked": torch.tensor(0),
@@ -207,7 +208,8 @@ def test_monte_carlo_dropout_keeps_batch_norm_frozen(enabled: bool) -> None:
 
 def test_dropout_ensemble_accepts_a_frozen_layer_during_training() -> None:
     """Keep the caller's frozen BatchNorm and retain gradients through the trainable layer."""
-    base_ = nn.Sequential(nn.BatchNorm1d(1, affine=False, eps=0.0), nn.Linear(1, 1, bias=False))
+    # PyTorch 2.11 needs eps > 0. 1e-30 rounds away next to these variances.
+    base_ = nn.Sequential(nn.BatchNorm1d(1, affine=False, eps=1e-30), nn.Linear(1, 1, bias=False))
     model_ = MonteCarloDropout(base_, num_samples=3).train()
     base_[0].eval()
     base_.load_state_dict({

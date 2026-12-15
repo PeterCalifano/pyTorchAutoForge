@@ -270,7 +270,7 @@ def test_optional_tracking_export_dependencies_can_be_absent_at_import():
     # work and must not load MLflow or the monitoring package.
     script = "\n".join(
         [
-            "import importlib.abc, sys",
+            "import importlib.abc, importlib.util, sys",
             "blocked = {'mlflow','tensorboard','optuna','onnx','onnxruntime','tensorrt'}",
             "class Block(importlib.abc.MetaPathFinder):",
             "    def find_spec(self, fullname, path=None, target=None):",
