@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from .model_metadata import TensorSpec as TensorSpec
     from .model_metadata import read_model_metadata as read_model_metadata
     from .model_metadata import to_json_dict as to_json_dict
+    from .recovery_checkpoints import load_recovery_checkpoint as load_recovery_checkpoint
+    from .recovery_checkpoints import save_recovery_checkpoint as save_recovery_checkpoint
     from .sample_requests import CommittableSource as CommittableSource
     from .sample_requests import ExactReplaySource as ExactReplaySource
     from .sample_requests import RequestSource as RequestSource
@@ -93,6 +95,8 @@ _MODULES = {
     "RecoveryComponent": ".checkpoint_records",
     "SupportsRecoveryDependencies": ".checkpoint_records",
     "RecoverySelection": ".checkpoint_records",
+    "load_recovery_checkpoint": ".recovery_checkpoints",
+    "save_recovery_checkpoint": ".recovery_checkpoints",
 
     # Advanced
     "SupportsStep": ".step_protocols",
