@@ -17,9 +17,11 @@ if TYPE_CHECKING:
     )
     from .training.engine import EngineConfig, TrainingEngine
     from .training.training_step import TrainingStep
+    from .training_console import ConsoleMode, TrainingConsole
 
 # Keep this a literal list: the top-level package parses it to build its lazy exports.
 __all__ = [
+    "ConsoleMode",
     "CustomLossFcn",
     "EngineConfig",
     "Freeze_model",
@@ -28,6 +30,7 @@ __all__ = [
     "OptimizerType",
     "TrainingStep",
     "TaskType",
+    "TrainingConsole",
     "TrainingEngine",
     "TrialMetric",
 ]
@@ -46,5 +49,7 @@ Install_lazy_exports(
         "EngineConfig": ".training.engine",
         "TrainingEngine": ".training.engine",
         "TrainingStep": ".training.training_step",
+        "ConsoleMode": ".training_console",
+        "TrainingConsole": ".training_console",
     },
 )

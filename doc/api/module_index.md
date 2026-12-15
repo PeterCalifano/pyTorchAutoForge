@@ -110,6 +110,7 @@ This page lists the generated module pages by area. Sphinx AutoAPI generates the
 - {mod}`pyTorchAutoForge.optimization.training.training_plan`
 - {mod}`pyTorchAutoForge.optimization.training.training_step`
 - {mod}`pyTorchAutoForge.optimization.training.update_policies`
+- {mod}`pyTorchAutoForge.optimization.training_console`
 - {mod}`pyTorchAutoForge.hparams_optim`
 - {mod}`pyTorchAutoForge.hparams_optim.OptunaStudyAnalyzer`
 - {mod}`pyTorchAutoForge.hparams_optim.seedNewOptunaStudy`

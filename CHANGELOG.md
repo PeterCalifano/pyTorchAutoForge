@@ -16,7 +16,7 @@ stages and uses the same training and evaluation code as direct `TrainingEngine`
 | Using a trial metric independent of the selected model | A live trial reports the stage's selection score. Mean loss now selects by the mean of training and validation loss. Accuracy applies across stages. For a common custom stage score omit `trial_metric`. The study direction must agree. Omit `optuna_trial` for multiple objectives. |
 | Automatic pruning at a loss of 100 million | Set a threshold with the Optuna pruner. Only the pruner requests early removal of a finite trial. The CIFAR studies share a persistent SQLite setup and record the selected `model_path`. |
 | Settings inherited by `trainer`, `getConfigParamsNames()` and `config.__copy__(other)` | Access `trainer.config`. Use `dataclasses.fields` or `dataclasses.replace`. `get_config_dict()` returns log parameters and excludes live objects and the tracking URI. Use the config itself for another fit. |
-| `current_epoch`, `best_epoch`, `best_model`, `bestValidationLoss`, `num_of_updates` and manager histories | Use `trainer.result.history`, `.best_epoch`, `.model`, `.best_score` and `record.progress.optimizer_steps`. Read `trainer.runner.engine` for live counters. Set `log_every_n_steps` to print every N successful updates. The selected model stays on the training device. A separate earlier selection leaves the optimizer paired with the latest model. Create a fresh manager for a new run. |
+| `current_epoch`, `best_epoch`, `best_model`, `bestValidationLoss`, `num_of_updates` and manager histories | Use `trainer.result.history`, `.best_epoch`, `.model`, `.best_score` and `record.progress.optimizer_steps`. Read `trainer.runner.engine` for live counters. Set `log_every_n_steps` to print every N successful updates in plain console output. The selected model stays on the training device. A separate earlier selection leaves the optimizer paired with the latest model. Create a fresh manager for a new run. |
 | Manager attributes `trainingDataloader`, `validationDataloader`, `testingDataloader`, `trainingDataloaderSize`, `validationDataloaderSize`, `currentTrainingLoss`, `currentValidationLoss`, `current_lr`, `currentMlflowRun`, `grad_scaler`, `lr_reduct_plateau`, `OPTUNA_MODE`, `optuna_custom_score` and `loss_fcn` | Read the loaders from the `DataloaderIndex` you passed. Read the losses and learning rates from `trainer.result.history[-1]` (`train.loss`, `validation.loss` and `learning_rates`). Read the gradient scaler from `trainer.runner.engine.scaler` and the scheduler from `trainer.runner.scheduler`. For the MLflow run ID, pass your own `MlflowRunLogger` as `run_logger=` and read its `run_id`. `optuna_trial`, `trial_metric` and `enable_lr_reduction_on_plateau` in the config replace `OPTUNA_MODE`, `optuna_custom_score` and `lr_reduct_plateau`. Keep your own reference to the loss function. |
 | Unknown config keys or positional config fields | Pass named fields. Use `epochs` for one stage, or a typed `plan` or a YAML `stages` list for several. Unknown fields and conflicting budgets raise. `PTAF_training_parser` accepts a file alone. Pass its optional `num_epochs` override to the reader for a single stage. `StopParsingAction` was removed. |
 | Quoted flags such as `mlflow_logging: "false"`, or Booleans for rates, clipping or patience | Set these flags to `true` or `false` without quotes in YAML. Supply numeric rates and clipping limits and positive integer patience. Use a list for `augmentation_stages` and a `TrainingPlan` instance for `plan`. |
@@ -65,6 +65,23 @@ Any function of `(predictions, batch)` that returns a `LossTerm` is a term too.
 targets, and names its term `target`. The run loggers write each term under
 `train/loss_term/<name>` or `valid/loss_term/<name>`. See
 [training steps and losses](doc/training_engine.md).
+
+### Training console
+
+`ModelTrainingManagerConfig.console` takes a `ConsoleMode`. The default `AUTO`
+shows a progress bar with the running loss for each training and validation phase
+and colored epoch lines on an interactive terminal. In a log file, a notebook or a
+parallel Optuna trial it prints the same lines without bars or ANSI codes. `LIVE`
+and `PLAIN` select one of the two, `QUIET` prints nothing and `NO_COLOR` removes
+the colors. A header names the model, device, trainable parameters and epoch
+budget. Each epoch line shows the losses and validation metrics to four significant
+digits, marks a new best score, and gives the learning rate and the epoch time. A
+second line splits a training loss made of several terms. The last line reports the
+best score and the saved model, or the failure. These lines replace the former
+epoch line of raw floats. `log_every_n_steps` now prints only in plain output.
+`TrainingEngine(on_batch_end=...)` receives a `BatchProgress` after every training
+and validation batch. The `epoch_finished` journal event adds `score_name` and
+`train_loss_terms`. See [console output](doc/training_monitoring.md#console-output).
 
 ### Regression reports (breaking)
 

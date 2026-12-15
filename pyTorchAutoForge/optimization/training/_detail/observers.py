@@ -249,6 +249,36 @@ def json_safe(value: object, path: str = "event", depth: int = 0) -> tuple[objec
     return None, [f"{path}:unsupported_type"]
 
 
+def loss_term_summaries(result: EpochResult) -> dict[str, dict[str, float | None]]:
+    """Describe each loss term of a phase by its mean, its weight and its part of the loss.
+
+    Args:
+        result: Epoch result.
+
+    Returns:
+        Per term name, the unweighted ``mean``, the ``coefficient`` (``None`` when it
+        changed during the phase) and the ``contribution``, the weighted mean. The
+        contributions add up to ``result.loss``.
+    """
+    summaries: dict[str, dict[str, float | None]] = {}
+    for name, (total, count, coefficient) in result.term_totals.items():
+        # The engine records a term only with a positive count.
+        if count <= 0:
+            continue
+
+        # A result built without weighted totals still has a constant coefficient.
+        weighted = result.weighted_term_totals.get(name)
+        if weighted is None and coefficient is not None:
+            weighted = coefficient * total
+
+        summaries[name] = {
+            "mean": total / count,
+            "coefficient": coefficient,
+            "contribution": weighted / count if weighted is not None else None,
+        }
+    return summaries
+
+
 def result_metrics(
     result: EpochResult, counters: Mapping[str, float] | None = None
 ) -> dict[str, float]:

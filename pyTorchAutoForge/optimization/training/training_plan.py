@@ -1051,8 +1051,8 @@ class TrainingPlanRunner(Generic[BatchT, StateT]):
             group["initial_lr"] = stage.learning_rate
 
         # Build a new engine over the stage model and optimizer. The step, the metrics,
-        # the update policy and the auxiliary modules carry over. The update callback is
-        # the caller's own, not the scheduler wrapper of the previous stage.
+        # the update policy, the auxiliary modules and the batch callback carry over. The
+        # update callback is the caller's own, not the scheduler wrapper of the previous stage.
         old_engine = self.engine
         self.engine = TrainingEngine(
             model,
@@ -1064,6 +1064,7 @@ class TrainingPlanRunner(Generic[BatchT, StateT]):
             auxiliary_modules=old_engine.auxiliary_modules,
             mode_setter=stage.mode_setter or old_engine.mode_setter,
             on_step_end=self._external_on_step_end,
+            on_batch_end=old_engine.on_batch_end,
         )
 
         # Warn once per stage without changing PyTorch's treatment of running statistics.

@@ -170,7 +170,7 @@ from `pyTorchAutoForge.optimization` and `pyTorchAutoForge`. The API page of
 | Train and evaluate | `TrainingEngine`, `EngineConfig`, `TrainingStep`, `StepResult`, `PairedOutput`, `TrainingStage`, `TrainingPlan`, `TrainingPlanRunner` |
 | Configure stages | `StartCheckpoint`, `SchedulerInterval`, `LinearSchedule`, `FrozenBatchNormModeSetter`, `StageProgress`, `EpochRecord`, `EpochResult`, `RunResult` |
 | Describe saved models | `ModelMetadata`, `ModelFactory`, `TensorSpec`, `read_model_metadata`, `to_json_dict`. `SaveModel` and `LoadModel` come from `pyTorchAutoForge.api.torch`. |
-| Observe runs | `RunStatus`, `ObserverBinding`, `Observer`, `RunJournal`, `RunLoggerObserver`, `read_run_status` |
+| Observe runs | `RunStatus`, `ObserverBinding`, `Observer`, `RunJournal`, `RunLoggerObserver`, `read_run_status`, `BatchProgress` |
 | Save and restore training state | `LoaderState`, `BestCheckpointAction`, `ResumeMode`, `CheckpointLoadResult`, `RecoveryComponent`, `PhaseRecord`, `RecoverySelection`, `find_resume_checkpoint`, `load_recovery_checkpoint`, `save_recovery_checkpoint` |
 | Combine losses | `MeanLoss`, `LossTerm`, `DistillationLoss`, `NTXentLoss`, `MetricAccumulator` |
 | Split sequences | `SequenceConfig`, `BpttMode`, `BpttModeValidator`, `SupportsSequenceChunks` |
@@ -355,6 +355,14 @@ and `weighted_term_totals` keeps the sum of the weighted losses. Divide each
 weighted total by its own count and add the resulting means to get the phase
 loss. For scalar objectives the phase loss is the mean over updates.
 
+Pass `on_batch_end` to `TrainingEngine` to follow a phase batch by batch. After each
+training or validation batch it receives a `BatchProgress` with the phase, the batches
+done, the expected number of batches and the loss sums of the updates applied so far.
+`running_loss()` combines the sums as `EpochResult.loss` does. The engine already reads
+each update's loss on the host, so the hook adds no device synchronization. The runner
+keeps the hook when a stage builds a new engine. `on_step_end` instead runs after each
+applied optimizer update.
+
 A step can keep state across batches, separately from the sequence state.
 A step with `state_dict` and `load_state_dict` participates in recovery and
 validation restores its state. `TrainingStep` registers directly supplied
@@ -454,7 +462,9 @@ ran out of patience, met the condition or had already finished at the resumed
 checkpoint.
 
 The runner writes a local manifest and a JSONL journal. Observer failures follow
-the criticality set in `ObserverBinding`.
+the criticality set in `ObserverBinding`. Each `epoch_finished` event records the
+losses, metrics, learning rates and scores of the epoch, the `score_name` and, under
+`train_loss_terms`, the mean, coefficient and contribution of each training loss term.
 
 A stage compares validation loss when a validation loader is present, and
 training loss otherwise. The epoch record and the selected model name these

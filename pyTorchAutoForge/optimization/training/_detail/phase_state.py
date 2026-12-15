@@ -17,7 +17,12 @@ import torch
 from torch import nn
 from torch.nn.modules.batchnorm import _BatchNorm
 
-from pyTorchAutoForge.optimization.training.step_protocols import EpochResult, StepResult
+from pyTorchAutoForge.optimization.training.step_protocols import (
+    BatchProgress,
+    EpochResult,
+    StepResult,
+    TrainingPhase,
+)
 from pyTorchAutoForge.optimization.training.training_step import TrainingStep
 from pyTorchAutoForge.optimization.training.update_policies import (
     StepListener,
@@ -146,6 +151,18 @@ class PhaseTotals:
             skipped_steps=self.skipped_steps,
             weighted_term_totals=self.weighted_totals,
         )
+
+    def to_progress(self, phase: TrainingPhase, total_batches: int | None) -> BatchProgress:
+        """Copy the batch count and the loss sums of the phase so far."""
+        # A phase holds either scalar objectives or loss terms, never both.
+        if self.scalar_count:
+            totals = {"objective": self.scalar_total}
+            counts = {"objective": float(self.scalar_count)}
+        else:
+            totals = dict(self.weighted_totals)
+            counts = {name: count for name, (_, count, _) in self.terms.items()}
+
+        return BatchProgress(phase, self.batches, total_batches, totals, counts)
 
 
 def step_modules(

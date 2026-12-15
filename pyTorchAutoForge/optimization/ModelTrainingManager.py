@@ -52,6 +52,7 @@ from pyTorchAutoForge.optimization.training._detail.argument_checks import (
     require_nonnegative_floats,
 )
 from pyTorchAutoForge.optimization.training.loss_terms import classification_metric_settings
+from pyTorchAutoForge.optimization.training_console import ConsoleMode, TrainingConsole
 from pyTorchAutoForge.utils import ComputeModelParamsStorageSize
 
 if TYPE_CHECKING:
@@ -144,6 +145,10 @@ class ModelTrainingManagerConfig:
             with counts taken from the targets, and keeps the graphs otherwise. A
             loss that returns ``lossCount`` needs ``AccumulationStrategy.RETAIN_GRAPHS``.
         prompt_on_interrupt: Ask whether to stop when the user presses Ctrl+C.
+        log_every_n_steps: In plain console output, print a line every N successful
+            optimizer updates. Zero prints none.
+        console: What the run prints. ``ConsoleMode.AUTO`` shows progress bars on an
+            interactive terminal and plain lines in a log file or a worker thread.
         trial_metric: Minimize a loss or maximize classification accuracy. Omit
             this when a live trial should use the plan's explicit selection score.
     """
@@ -164,6 +169,7 @@ class ModelTrainingManagerConfig:
     prompt_on_interrupt: bool = False
     example_eval_size: int = 256
     log_every_n_steps: int = 0
+    console: ConsoleMode = ConsoleMode.AUTO
 
     # Keep the optional plateau reduction independent of ordinary scheduling.
     enable_lr_reduction_on_plateau: bool = False
@@ -202,6 +208,8 @@ class ModelTrainingManagerConfig:
             self.accumulation_strategy, AccumulationStrategy
         ):
             raise TypeError("Use an AccumulationStrategy member for accumulation_strategy.")
+        if not isinstance(self.console, ConsoleMode):
+            raise TypeError("Use a ConsoleMode member for console.")
         if self.tasktype is TaskType.REGRESSION and self.trial_metric is TrialMetric.ACCURACY:
             raise ValueError("Regression has no classification accuracy. Choose a loss metric.")
 
@@ -370,6 +378,8 @@ class ModelTrainingManagerConfig:
             values_["trial_metric"] = TrialMetric(values_["trial_metric"])
         if values_.get("accumulation_strategy") is not None:
             values_["accumulation_strategy"] = AccumulationStrategy(values_["accumulation_strategy"])
+        if values_.get("console") is not None:
+            values_["console"] = ConsoleMode(values_["console"])
         optimizer_ = values_.get("optimizer")
         if isinstance(optimizer_, str):
             try:
@@ -513,7 +523,7 @@ class _PruneTrial(BaseException):
 
 
 class _ProgressObserver:
-    """Report stage settings, progress and completed epochs to the current trial."""
+    """Report stage settings and completed epochs to the console, the logger and the trial."""
 
     def __init__(
         self,
@@ -521,11 +531,15 @@ class _ProgressObserver:
         logger: MlflowRunLogger | None,
         save_average: Callable[[], None] | None,
         log_stage: Callable[[int], None] | None,
+        console: TrainingConsole,
+        show_stage: Callable[[int], None],
     ) -> None:
         self.config = config
         self.logger = logger
         self._save_swa_model = save_average
         self._log_stage = log_stage
+        self._console = console
+        self._show_stage = show_stage
 
     def emit(self, event: Mapping[str, object]) -> None:
         """Link the trial to its run and report the same score that the study optimizes."""
@@ -533,30 +547,20 @@ class _ProgressObserver:
         if event["kind"] == "run_started" and trial_ is not None and self.logger is not None:
             trial_.set_user_attr("mlflow_name", self.config.model_name)
             trial_.set_user_attr("mlflow_ID", self.logger.run_id)
+
         # A stage can replace the model and optimizer before its first training batch.
-        if event["kind"] == "stage_started" and self._log_stage is not None:
-            self._log_stage(cast(Mapping[str, int], event["payload"])["stage_index"])
+        if event["kind"] == "stage_started":
+            index_ = cast(Mapping[str, int], event["payload"])["stage_index"]
+            self._show_stage(index_)
+            if self._log_stage is not None:
+                self._log_stage(index_)
         if event["kind"] != "epoch_finished":
             return
 
         # The journal has already converted missing and nonfinite scores to None.
         data_ = cast(Mapping[str, Any], event["payload"])
-        self._print_epoch(data_)
+        self._console.finish_epoch(data_)
         self._report_trial(data_)
-
-    def _print_epoch(self, data: Mapping[str, Any]) -> None:
-        """Show the epoch summary and the requested validation metrics."""
-        train_ = data["train_loss"]
-        valid_ = data["validation_loss"]
-        epoch_ = data["global_epoch"]
-        print(
-            f"{data['stage_name']} epoch {epoch_} | train loss {train_} | "
-            f"validation loss {valid_} | best {data['best_score']} | "
-            f"lr {data['learning_rates']} | {data['seconds']:.2f} s"
-        )
-        metrics_ = data["validation_metrics"]
-        if self.config.eval_example or "accuracy" in metrics_:
-            print("Validation", metrics_)
 
     def _report_trial(self, data: Mapping[str, Any]) -> None:
         """Give Optuna the value used for model selection at this epoch."""
@@ -666,6 +670,12 @@ class ModelTrainingManager:
         if engine_config_ is None:
             engine_config_ = self._default_engine_config(step_, device_)
 
+        # The console follows each batch for its progress bar, which only AUTO and LIVE
+        # can show, and each update for the counter of log_every_n_steps.
+        self._console = TrainingConsole(config.console, log_every_n_steps=config.log_every_n_steps)
+        self._loss_name = _Loss_name(loss_fn, step_)
+        shows_bar_ = config.console in (ConsoleMode.AUTO, ConsoleMode.LIVE)
+
         # Bind the driver to the same step for training and evaluation.
         engine_ = TrainingEngine(
             model,
@@ -674,7 +684,8 @@ class ModelTrainingManager:
             engine_config_,
             metrics=metrics_,
             auxiliary_modules=modules_,
-            on_step_end=self._print_step_progress if config.log_every_n_steps else None,
+            on_step_end=self._console.on_step_end if config.log_every_n_steps else None,
+            on_batch_end=self._console.on_batch_end if shows_bar_ else None,
         )
 
         # Add the optional weight average without changing caller-supplied dictionaries.
@@ -964,20 +975,25 @@ class ModelTrainingManager:
             raise TypeError("Pass a DataloaderIndex or supply loaders to fit.")
         self._loaders = dataloader_index
 
-    def _print_step_progress(self, updates: int) -> None:
-        """Report successful optimizer updates at the requested interval."""
-        if updates % self.config.log_every_n_steps == 0:
-            print(
-                f"{self.runner.engine.stage_name} | {updates} optimizer updates",
-                flush=True,
-            )
-
     def _update_swa_model(self, model: nn.Module, record: EpochRecord) -> None:
         """Average once per completed training epoch that actually changed the model."""
         start_ = self.config.swa_start_epoch
         if self.swa_model is not None and start_ is not None:
             if record.progress.global_epoch > start_ and record.train.optimizer_steps:
                 self.swa_model.update_parameters(model)
+
+    def _show_stage(self, index: int) -> None:
+        """Show the stage on the console with the optimizer and parameters it trains."""
+        engine_ = self.runner.engine
+        trainable_ = sum(p_.numel() for p_ in engine_.model.parameters() if p_.requires_grad)
+        self._console.start_stage(
+            name=self.runner.plan.stages[index].name,
+            trainable_parameters=trainable_,
+            optimizer=type(engine_.optimizer).__name__,
+            learning_rate=float(engine_.optimizer.param_groups[0]["lr"]),
+            loss=self._loss_name,
+            completed_epochs=engine_.epoch,
+        )
 
     def _log_stage(self, logger: RunLogger, index: int) -> None:
         """Record effective parameters after freezing, scheduler setup and any restore."""
@@ -1055,7 +1071,9 @@ class ModelTrainingManager:
 
         # Close the average before the loggers so calibration errors mark the run failed.
         save_average_ = self._save_swa_model if self.swa_model is not None else None
-        progress_ = _ProgressObserver(config_, logger_, save_average_, log_stage_)
+        progress_ = _ProgressObserver(
+            config_, logger_, save_average_, log_stage_, self._console, self._show_stage
+        )
         return (ObserverBinding(progress_, critical=True), *bindings_)
 
     def fit(
@@ -1112,12 +1130,10 @@ class ModelTrainingManager:
         # converting pruning or prompting on Ctrl+C at this interactive boundary.
         self.runner.observers = self._build_observers()
         try:
-            result_ = self.runner.run(
+            result_ = self._run_and_report(
                 _As_factory(train_loader),
-                validation_loader=_As_factory(validation_loader)
-                if validation_loader is not None
-                else None,
-                resume=resume,
+                _As_factory(validation_loader) if validation_loader is not None else None,
+                resume,
             )
         except _PruneTrial as error_:
             from optuna import TrialPruned
@@ -1135,6 +1151,33 @@ class ModelTrainingManager:
             return self.result.model if self.result is not None else None
 
         return result_.model
+
+    def _run_and_report(
+        self,
+        train_loader: _LoaderFactory,
+        validation_loader: _LoaderFactory | None,
+        resume: Path | None,
+    ) -> RunResult:
+        """Run the plan once and show its outcome on the console before any error propagates."""
+        plan_ = self.runner.plan
+        self._console.start_run(
+            title=self.config.model_name,
+            device=str(self.runner.engine.device),
+            stages=len(plan_.stages),
+            epochs=sum(stage_.epochs for stage_ in plan_.stages),
+            run_dir=self.runner.run_dir,
+        )
+
+        # The console only reports. The caller converts pruning and asks after Ctrl+C.
+        try:
+            result_ = self.runner.run(
+                train_loader, validation_loader=validation_loader, resume=resume
+            )
+        except BaseException as error_:
+            self._console.stop_run(error_)
+            raise
+        self._console.finish_run(result_)
+        return result_
 
     def _save_swa_model(self) -> None:
         """Recalibrate BatchNorm with an explicit loader and save the separate SWA model."""
@@ -1177,6 +1220,38 @@ class ModelTrainingManager:
             if answer_ in ("n", "no"):
                 return False
             print("Invalid choice: type Y or N (timeout 60 s).")
+
+
+def _Loss_name(
+    loss_fn: Callable[[Tensor, Tensor], LossOutput] | None,
+    training_step: SupportsStep[Any, Any],
+) -> str | None:
+    """Name the paired criterion, or join the names of the loss terms of a training step.
+
+    Returns:
+        A name such as ``CrossEntropyLoss``, names such as ``target + reconstruction``,
+        or ``None`` for a step without loss terms.
+    """
+    if loss_fn is not None:
+        return _Callable_name(loss_fn)
+
+    # MeanLoss, DistillationLoss and NTXentLoss carry their names before the first forward.
+    if isinstance(training_step, TrainingStep) and training_step.losses:
+        names_ = (
+            getattr(loss_, "name", None) or _Callable_name(loss_) for loss_ in training_step.losses
+        )
+        return " + ".join(names_)
+    return None
+
+
+def _Callable_name(function: object) -> str:
+    """Return the name of a function, or the class name of a module or callable object."""
+    if isinstance(function, partial):
+        function = function.func
+
+    # Module instances have no __name__ of their own, unlike functions and classes.
+    name_ = getattr(function, "__name__", None)
+    return name_ if isinstance(name_, str) else type(function).__name__
 
 
 def _As_factory(loader: _Batches | _LoaderFactory) -> _LoaderFactory:

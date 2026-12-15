@@ -168,6 +168,89 @@ the current Optuna trial. **Y**, EOF or a 60-second timeout propagates
 `KeyboardInterrupt`. With `prompt_on_interrupt=False` the interrupt propagates
 immediately after cleanup. Other errors mark the run failed and propagate.
 
+(console-output)=
+## Console output
+
+The `console` setting chooses what a run prints. Pass a
+{class}`~pyTorchAutoForge.optimization.training_console.ConsoleMode` member, or its value,
+such as `plain`, in a mapping or a YAML file.
+
+| Mode | Output |
+|---|---|
+| `ConsoleMode.AUTO` | The default. `LIVE` when standard output is a terminal and the run is on the main thread, `PLAIN` otherwise, as in a log file, a notebook or a parallel Optuna trial. |
+| `ConsoleMode.LIVE` | A progress bar for the batches of each training and validation phase, with the running loss, and colored summary lines. Each bar disappears when its phase ends. |
+| `ConsoleMode.PLAIN` | The same summary lines without bars or ANSI escape codes. `log_every_n_steps` adds a line every N successful optimizer updates. |
+| `ConsoleMode.QUIET` | No output. |
+
+Set the `NO_COLOR` environment variable to a nonempty value to keep the bars and drop the
+colors, as described at <https://no-color.org>. On Windows the console calls
+`colorama.just_fix_windows_console()` once before it writes colors.
+
+The header gives the model name, the device, the trainable parameters of the first stage,
+the number of stages and the epoch budget, then the run folder. Each stage adds a line with
+its loss, optimizer and learning rate. Each epoch adds a line with the training and
+validation losses, the validation metrics, the learning rate of the first parameter group
+and the epoch time. Losses and metrics have four significant digits. Epoch numbers count
+the epochs of the whole plan. `★ best` follows the score that selects the model when the
+epoch improves it, and `best kept` means that an earlier epoch is still the best. With
+several loss terms a second line splits the training loss, for example
+`└ train = target 9 + 0.5 × reconstruction 1`. The last line gives the run time, the best
+score and the saved model, or `✘ failed: <error type>` or `✘ interrupted`. The error still
+propagates.
+
+This classifier prints the following lines in `PLAIN` mode.
+
+```python
+from tempfile import TemporaryDirectory
+
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
+
+from pyTorchAutoForge.optimization import (
+    ConsoleMode,
+    ModelTrainingManager,
+    ModelTrainingManagerConfig,
+    TaskType,
+)
+
+# Label each point by the sign of x0 + x1.
+torch.manual_seed(0)
+features_ = torch.randn(256, 4)
+labels_ = (features_[:, 0] + features_[:, 1] > 0).long()
+train_loader_ = DataLoader(TensorDataset(features_[:192], labels_[:192]), batch_size=32, shuffle=True)
+valid_loader_ = DataLoader(TensorDataset(features_[192:], labels_[192:]), batch_size=32)
+
+with TemporaryDirectory() as tmp_dir_:
+    config_ = ModelTrainingManagerConfig(
+        tasktype=TaskType.CLASSIFICATION,
+        epochs=3,
+        learning_rate=0.02,
+        mlflow_logging=False,
+        device="cpu",
+        checkpoint_dir=tmp_dir_,
+        console=ConsoleMode.PLAIN,
+    )
+    model_ = nn.Sequential(nn.Linear(4, 16), nn.ReLU(), nn.Linear(16, 2))
+    ModelTrainingManager(model_, nn.CrossEntropyLoss(), config_).fit(train_loader_, valid_loader_)
+```
+
+The folder, its run ID and the times change from run to run.
+
+```text
+PTAF training  trained_model  │  cpu  │  114 trainable parameters  │  1 stage, 3 epochs
+run folder <checkpoint_dir>/trained_model-<run ID>
+stage train  CrossEntropyLoss, Adam, lr 2.0e-02
+epoch 1/3 │ train 0.6326 │ valid 0.5117 ★ best │ accuracy 0.875 │ lr 2.0e-02 │ 0.16 s
+epoch 2/3 │ train 0.4297 │ valid 0.3449 ★ best │ accuracy 0.9375 │ lr 2.0e-02 │ 0.07 s
+epoch 3/3 │ train 0.2734 │ valid 0.1962 ★ best │ accuracy 1 │ lr 2.0e-02 │ 0.08 s
+✔ done in 0.5 s  │  best valid 0.1962 at epoch 3  │  saved <checkpoint_dir>/trained_model-<run ID>/model.pth
+```
+
+To report a run of your own `TrainingPlanRunner`, call the methods of
+{class}`~pyTorchAutoForge.optimization.training_console.TrainingConsole` in the order its
+API page gives.
+
 ## Configuration
 
 {class}`~pyTorchAutoForge.optimization.ModelTrainingManager.ModelTrainingManagerConfig` is a
@@ -194,7 +277,8 @@ stage names. The main fields are listed below.
 | `target_scale` | Divide raw targets by these values. If `ImageAugmentationsHelper` already divides them, the declared factors must match. Report residuals in original units. |
 | `eval_example`, `example_eval_size` | Collect regression errors over at most this many examples. The loss still includes the whole phase. |
 | `swa_start_epoch` | Start stochastic weight averaging at this zero-based epoch index. Choose an index within the plan. The average goes to `swa.pth`. |
-| `log_every_n_steps` | Print progress every N successful optimizer updates. Zero leaves just the epoch summaries. |
+| `log_every_n_steps` | In `PLAIN` console output, print a line every N successful optimizer updates. Zero leaves just the epoch summaries. |
+| `console` | Choose progress bars, plain lines or no output with a `ConsoleMode` member. See {ref}`console output <console-output>`. |
 
 The manager averages the weights after each epoch from `swa_start_epoch` on that
 made an optimizer update. It writes `swa.pth` only if it averaged at least once. For
@@ -411,7 +495,7 @@ attribute such as an MLflow run. It writes event files to
 
 - {mod}`pyTorchAutoForge.optimization`: `ModelTrainingManager`, `ModelTrainingManagerConfig`,
   `TaskType`, `TrialMetric`, `OptimizerType`, `Freeze_model`, `CustomLossFcn`, `TrainingEngine`,
-  `EngineConfig`, `TrainingStep`.
+  `EngineConfig`, `TrainingStep`, `ConsoleMode`, `TrainingConsole`.
 - {mod}`pyTorchAutoForge.monitoring`: `RunLogger`, `MlflowRunLogger`, `TensorBoardRunLogger`,
   `CompositeRunLogger`, `MetricSplit`.
 - {mod}`pyTorchAutoForge.api.mlflow`: `SetupMlflowTrackingSession`, `StartMLflowUI`.

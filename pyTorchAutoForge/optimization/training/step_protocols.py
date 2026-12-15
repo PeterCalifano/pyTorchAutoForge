@@ -355,3 +355,47 @@ class EpochResult:
     step_metrics: Mapping[str, float] = field(default_factory=dict)
     skipped_steps: int = 0
     weighted_term_totals: Mapping[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class BatchProgress:
+    """Position and running loss of a training or validation phase after one batch.
+
+    ``TrainingEngine`` passes one record to ``on_batch_end`` after each batch. The loss
+    sums hold the updates applied so far in the phase. The batches of an update that is
+    still being accumulated join the sums when the update runs. The engine already reads
+    each update's loss on the host, so the sums are floats and reading them needs no
+    device synchronization.
+
+    Attributes:
+        phase: ``TrainingPhase.TRAIN`` or ``TrainingPhase.VALIDATE``.
+        batches_done: Batches consumed in this phase, starting at 1.
+        total_batches: Length of the loader, capped by the batch limit of the phase.
+            ``None`` when the loader has no length.
+        loss_totals: Per loss name, the sum of ``coefficient * total`` so far. A phase
+            of scalar objectives has the single name ``"objective"``.
+        loss_counts: Per loss name, the count that divides its sum. For scalar
+            objectives, the number of updates.
+
+    Example:
+        >>> progress = BatchProgress(TrainingPhase.TRAIN, 2, 4, {"mse": 3.0}, {"mse": 6.0})
+        >>> progress.running_loss()
+        0.5
+    """
+
+    phase: TrainingPhase
+    batches_done: int
+    total_batches: int | None
+    loss_totals: Mapping[str, float]
+    loss_counts: Mapping[str, float]
+
+    def running_loss(self) -> float | None:
+        """Return the phase loss so far, computed in the same way as ``EpochResult.loss``.
+
+        Returns:
+            The sum over loss names of each total divided by its count, or ``None``
+            before the first update with a loss.
+        """
+        if not self.loss_counts:
+            return None
+        return sum(self.loss_totals[name] / count for name, count in self.loss_counts.items())

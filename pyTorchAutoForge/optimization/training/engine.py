@@ -43,6 +43,7 @@ from .mode_setters import ModeSetter, isolated_evaluation
 from .sample_requests import CommittableSource, Stateful
 from .step_protocols import (
     AccumulationStrategy,
+    BatchProgress,
     BpttMode,
     BpttModeValidator,
     EpochResult,
@@ -54,6 +55,7 @@ from .step_protocols import (
     SupportsLossCounts,
     SupportsSequenceChunks,
     SupportsStep,
+    TrainingPhase,
     WindowReducer,
 )
 from .update_policies import (
@@ -233,6 +235,7 @@ class TrainingEngine(Generic[BatchT, StateT]):
         auxiliary_modules: dict[str, nn.Module] | None = None,
         mode_setter: ModeSetter | None = None,
         on_step_end: Callable[[int], None] | None = None,
+        on_batch_end: Callable[[BatchProgress], None] | None = None,
     ) -> None:
         """Bind the supplied model, optimizer and training step.
 
@@ -249,6 +252,8 @@ class TrainingEngine(Generic[BatchT, StateT]):
             mode_setter: Policy that sets the train or eval mode of the model. ``None``
                 calls ``model.train(training)``.
             on_step_end: Called with the optimizer step count after each applied update.
+            on_batch_end: Called with a ``BatchProgress`` after each batch of training and
+                of evaluation, once the updates that the batch completed have run.
 
         Raises:
             TypeError: If the optimizer is invalid or ``training_step`` has no ``step``,
@@ -372,6 +377,7 @@ class TrainingEngine(Generic[BatchT, StateT]):
         if metrics is not None:
             require_methods_together(metrics, ("reset", "update", "compute"), optional=False)
         self.on_step_end = on_step_end
+        self.on_batch_end = on_batch_end
 
         # Check the step's chunk methods before accepting a BPTT mode.
         uses_bptt = self.config.bptt is not BpttMode.NONE
@@ -451,10 +457,12 @@ class TrainingEngine(Generic[BatchT, StateT]):
 
         # Check the optimizer that will actually step, including any stage reset.
         validate_loss_optimizer(self.training_step, self._optimizer)
-        self._validate_phase_inputs(loader, max_batches=max_batches)
+        total_batches = self._validate_phase_inputs(loader, max_batches=max_batches)
 
         # Run the training phase.
-        result = self._run_phase(loader, training=True, max_batches=max_batches)
+        result = self._run_phase(
+            loader, training=True, max_batches=max_batches, total_batches=total_batches
+        )
 
         # Count the epoch only after it succeeded, and record its budget for checkpoints.
         self.epoch += 1
@@ -518,9 +526,11 @@ class TrainingEngine(Generic[BatchT, StateT]):
                 on_restore_failure=self._invalidate,
             ) as save_generators:
                 loader = make_loader()
-                self._validate_phase_inputs(loader, max_batches=max_batches)
+                total_batches = self._validate_phase_inputs(loader, max_batches=max_batches)
                 save_generators(loader)
-                result = self._run_phase(loader, training=False, max_batches=max_batches)
+                result = self._run_phase(
+                    loader, training=False, max_batches=max_batches, total_batches=total_batches
+                )
         finally:
             # Restore the training flag and epoch identifier, even after a failure.
             self.training, self._epoch_id = training, version
@@ -682,12 +692,18 @@ class TrainingEngine(Generic[BatchT, StateT]):
         # Keep the terms unpooled. _apply_update pools each term once per update.
         return StepResult(losses=tuple(term for result in results for term in result.losses))
 
-    def _validate_phase_inputs(self, loader: Iterable[BatchT], *, max_batches: int | None) -> None:
+    def _validate_phase_inputs(
+        self, loader: Iterable[BatchT], *, max_batches: int | None
+    ) -> int | None:
         """Check the loader and the batch limit before the phase starts.
 
         Args:
             loader: Batches of the phase.
             max_batches: Most batches to consume, or ``None`` for the whole loader.
+
+        Returns:
+            The number of batches the phase expects: the loader length capped by
+            ``max_batches``, or ``max_batches`` when the loader has no length.
 
         Raises:
             RuntimeError: If a phase is already running or the engine state is invalid.
@@ -747,6 +763,9 @@ class TrainingEngine(Generic[BatchT, StateT]):
                     f"The loader's max_uncommitted_batches ({pending_limit}) is smaller than "
                     f"one update ({windows} batches)."
                 )
+
+        # A loader without a length stops at the budget, unless it runs out first.
+        return phase_length if phase_length is not None else max_batches
 
     def _apply_update(
         self,
@@ -828,8 +847,62 @@ class TrainingEngine(Generic[BatchT, StateT]):
         pending.consume_inputs()
         return (self._reduce_window(results),)
 
+    def _consume_batch(
+        self,
+        batch: BatchT,
+        pending: PendingUpdate[BatchT, StateT],
+        totals: PhaseTotals,
+        *,
+        training: bool,
+    ) -> None:
+        """Forward one batch, or hold it, and apply each update that it completes.
+
+        Args:
+            batch: Next batch of the loader.
+            pending: Inputs, windows and source references of the current update.
+            totals: Loss sums and counters of the phase.
+            training: True to update the parameters, False to evaluate.
+        """
+        # Delay the first forward until the denominator of the update is known.
+        if self.config.accumulation_strategy is AccumulationStrategy.BACKWARD_PER_MICROBATCH:
+            pending.inputs.append(batch)
+            totals.windows += 1
+            if len(pending.inputs) == self.config.gradient_accumulation_steps:
+                self._apply_update(pending, totals, training=training)
+            return
+
+        # A sequence iterator must stay lazy. The next chunk can depend on
+        # the parameter update made after yielding the previous window.
+        uses_bptt = self.config.bptt is not BpttMode.NONE
+        results: Iterable[StepResult[StateT]]
+        if uses_bptt:
+            results = self._sequence_windows(batch)
+        else:
+            # Collect batches until the window is full, then reduce it.
+            pending.inputs.append(batch)
+            if len(pending.inputs) < self.config.window_batches:
+                return
+
+            results = self._batch_window(pending)
+
+        # Apply each full update at once. Never commit a partial clip.
+        for result in results:
+            totals.windows += 1
+            pending.windows.append(result)
+            if len(pending.windows) == self.config.gradient_accumulation_steps:
+                self._apply_update(pending, totals, training=training)
+
+        # Commit a whole clip once all of its windows are applied.
+        if uses_bptt:
+            pending.finish_sequence(batch)
+
     def _run_phase(
-        self, loader: Iterable[BatchT], *, training: bool, max_batches: int | None
+        self,
+        loader: Iterable[BatchT],
+        *,
+        training: bool,
+        max_batches: int | None,
+        total_batches: int | None,
     ) -> EpochResult:
         """Run one training or evaluation phase.
 
@@ -837,6 +910,7 @@ class TrainingEngine(Generic[BatchT, StateT]):
             loader: Batches of the phase.
             training: True to update the parameters, False to evaluate.
             max_batches: Most batches to consume, or ``None`` for the whole loader.
+            total_batches: Number of batches the phase expects, passed to ``on_batch_end``.
 
         Returns:
             The phase statistics.
@@ -852,7 +926,7 @@ class TrainingEngine(Generic[BatchT, StateT]):
         backward_per_batch = (
             self.config.accumulation_strategy is AccumulationStrategy.BACKWARD_PER_MICROBATCH
         )
-        uses_bptt = self.config.bptt is not BpttMode.NONE
+        phase = TrainingPhase.TRAIN if training else TrainingPhase.VALIDATE
 
         # Track the batches to commit only when the loader can commit them.
         source = loader if isinstance(loader, CommittableSource) else None
@@ -873,38 +947,12 @@ class TrainingEngine(Generic[BatchT, StateT]):
                         break
 
                     totals.batches += 1
+                    self._consume_batch(batch, pending, totals, training=training)
 
-                    # Delay the first forward until the denominator of the update is known.
-                    if backward_per_batch:
-                        pending.inputs.append(batch)
-                        totals.windows += 1
-                        if len(pending.inputs) == self.config.gradient_accumulation_steps:
-                            self._apply_update(pending, totals, training=training)
-                        continue
-
-                    # A sequence iterator must stay lazy. The next chunk can depend on
-                    # the parameter update made after yielding the previous window.
-                    results: Iterable[StepResult[StateT]]
-                    if uses_bptt:
-                        results = self._sequence_windows(batch)
-                    else:
-                        # Collect batches until the window is full, then reduce it.
-                        pending.inputs.append(batch)
-                        if len(pending.inputs) < self.config.window_batches:
-                            continue
-
-                        results = self._batch_window(pending)
-
-                    # Apply each full update at once. Never commit a partial clip.
-                    for result in results:
-                        totals.windows += 1
-                        pending.windows.append(result)
-                        if len(pending.windows) == self.config.gradient_accumulation_steps:
-                            self._apply_update(pending, totals, training=training)
-
-                    # Commit a whole clip once all of its windows are applied.
-                    if uses_bptt:
-                        pending.finish_sequence(batch)
+                    # Report the batch after any update it completed. Copy the loss sums
+                    # only for a caller that asked for them.
+                    if self.on_batch_end is not None:
+                        self.on_batch_end(totals.to_progress(phase, total_batches))
 
                 # Count the last window only when its policy allows a partial objective.
                 if pending.inputs and not backward_per_batch:

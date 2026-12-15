@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from .sample_requests import SampleRequest as SampleRequest
     from .sample_requests import Stateful as Stateful
     from .step_protocols import AccumulationStrategy as AccumulationStrategy
+    from .step_protocols import BatchProgress as BatchProgress
     from .step_protocols import BpttMode as BpttMode
     from .step_protocols import BpttModeValidator as BpttModeValidator
     from .step_protocols import EpochResult as EpochResult
@@ -118,6 +119,7 @@ _MODULES = {
     "RunResult": ".training_plan",
     "StageStartContext": ".training_plan",
     "EpochResult": ".step_protocols",
+    "BatchProgress": ".step_protocols",
     "RunStatus": ".run_observers",
     "ObserverBinding": ".run_observers",
     "Observer": ".run_observers",
