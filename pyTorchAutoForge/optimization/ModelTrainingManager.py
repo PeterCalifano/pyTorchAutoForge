@@ -52,7 +52,7 @@ import os
 import sys
 import time
 import colorama
-import glob
+from pathlib import Path
 import traceback
 from torch import nn
 import numpy as np
@@ -359,36 +359,12 @@ class ModelTrainingManager(ModelTrainingManagerConfig):
 
         # Initialize ModelTrainingManager-specific attributes
 
-        if self.checkpoint_to_load is not None and model is not None:
-            # Load model checkpoint
-            try:
-                print(
-                    f"Checkpoint path specified: {self.checkpoint_to_load}. Attempting to load model with strict flag set to {self.load_strict}...")
-                model = LoadModel(model, self.checkpoint_to_load,
-                                  False, load_strict=self.load_strict)
-
-            except Exception as errMsg:
-                # DEVNOTE: here there should be a timer to automatically stop if no input is given for TBD seconds. Use the library for timed input requests?
-                print(
-                    f"\033[31mModel checkpoint loading failed with error: \n{errMsg}\033[0m")
-
-                user_input = input(
-                    "Continue without loading model checkpoint? [Y/n]: ").lower()
-
-                while user_input not in ['y', 'n', 'yes', 'no']:
-                    user_input = input(
-                        "Please enter a valid input [Y/n]: ").lower()
-
-                if user_input == 'y' or user_input == 'yes':
-                    print("Continuing without loading model checkpoint...")
-                elif user_input == 'n' or user_input == 'no':
-                    print("Exiting program...")
-                    sys.exit(0)
-
-        elif self.checkpoint_to_load is not None and model is None:
-            # Load model directly
-            model = LoadModel(model=None, model_filename=self.checkpoint_to_load,
-                              load_as_traced=self.load_traced, load_strict=False)
+        if self.checkpoint_to_load is not None:
+            # Load graphs explicitly. A state dictionary needs the caller's architecture.
+            if self.load_traced:
+                model = LoadModel(None, self.checkpoint_to_load, AutoForgeModuleSaveMode.TORCHSCRIPT)
+            else:
+                model = LoadModel(model, self.checkpoint_to_load, strict=self.load_strict)
         elif model is None:
             raise ValueError(
                 "Neither model nor model checkpoint path provided. Cannot continue with optimization process.")
@@ -1087,28 +1063,16 @@ class ModelTrainingManager(ModelTrainingManagerConfig):
                         self.best_model: torch.nn.Module | None = copy.deepcopy(
                             self.model).to('cpu')
 
-                        # Delete previous best model checkpoint if it exists
-                        if model_save_name is not None:
-
-                            # Get file name with modelSaveName as prefix
-                            checkpoint_files = glob.glob(
-                                f"{os.path.join(self.checkpoint_dir, self.modelName)}_epoch*")
-
-                            if checkpoint_files:
-                                # If multiple files match, delete all or choose one (e.g., the first one)
-                                for file in checkpoint_files:
-                                    if os.path.exists(file):
-                                        os.remove(file)
-                                        break
-
-                        # Save temporary best model
-                        model_save_name = os.path.join(
-                            self.checkpoint_dir, self.modelName + f"_epoch_{self.best_epoch}")
-
+                        # Keep the last complete pair until both new files have been written.
                         if self.best_model is not None:
-                            SaveModel(model=self.best_model, model_filename=model_save_name,
-                                      save_mode=AutoForgeModuleSaveMode.MODEL_ARCH_STATE,
-                                      target_device='cpu')
+                            previous_ = model_save_name
+                            model_save_name = SaveModel(
+                                self.best_model,
+                                Path(self.checkpoint_dir) / f"{self.modelName}_epoch_{self.best_epoch}.pth",
+                            )
+                            if previous_ is not None and previous_ != model_save_name:
+                                previous_.unlink(missing_ok=True)
+                                Path(f"{previous_}.json").unlink(missing_ok=True)
 
                 # Update current training and validation loss values
                 self.currentTrainingLoss: float = tmp_train_loss
@@ -1147,28 +1111,15 @@ class ModelTrainingManager(ModelTrainingManagerConfig):
                 self.current_epoch += 1
             # END OF TRAINING-VALIDATION LOOP
 
-            # Model saving code
-            if model_save_name is not None:
-                if os.path.exists(model_save_name):
-                    os.remove(model_save_name)
-
             if self.keep_best:
                 print('Best model saved from epoch: {best_epoch} with validation loss: {best_loss:.4f}'.format(
                     best_epoch=self.best_epoch, best_loss=self.bestValidationLoss))
 
-            with torch.no_grad():
-                examplePair = next(iter(self.validationDataloader))
-                model_save_name = os.path.join(
-                    self.checkpoint_dir, self.modelName + f"_epoch_{self.best_epoch}")
-
-                if self.best_model is not None:
-                    SaveModel(model=self.best_model, model_filename=model_save_name,
-                              save_mode=AutoForgeModuleSaveMode.MODEL_ARCH_STATE,
-                              example_input=examplePair[0],
-                              target_device=self.device)
-                else:
-                    print(
-                        "\033[38;5;208mWARNING: SaveModel skipped due to best_model being None!\033[0m")
+            if self.best_model is not None and model_save_name is None:
+                SaveModel(
+                    self.best_model,
+                    Path(self.checkpoint_dir) / f"{self.modelName}_epoch_{self.best_epoch}.pth",
+                )
 
             if self.mlflow_logging:
                 mlflow.log_param('checkpoint_best_epoch', self.best_epoch)
@@ -1186,25 +1137,11 @@ class ModelTrainingManager(ModelTrainingManagerConfig):
 
             # Save best model up to current epoch if not None
             try:
-                # TODO replace by a trainer export method
-                if self.best_model is not None:
-                    examplePair = next(iter(self.validationDataloader))
-                    model_save_name = os.path.join(
-                        self.checkpoint_dir, self.modelName + f"_epoch_{self.best_epoch}")
-
-                    if self.best_model is not None:
-                        SaveModel(model=self.best_model, model_filename=model_save_name,
-                                  save_mode=AutoForgeModuleSaveMode.MODEL_ARCH_STATE,
-                                  example_input=examplePair[0],
-                                  target_device=self.device)
-
-                        # TODO
-                        try:
-                            if self.export_best_to_onnx:
-                                pass
-                        except:
-                            pass
-
+                if self.best_model is not None and model_save_name is None:
+                    SaveModel(
+                        self.best_model,
+                        Path(self.checkpoint_dir) / f"{self.modelName}_epoch_{self.best_epoch}.pth",
+                    )
                     print(
                         f"\t\033[38;5;208mBest model checkpoint saved correctly.\033[0m")
             except Exception as err:
@@ -2027,12 +1964,12 @@ def TrainAndValidateModel(dataloaderIndex: DataloaderIndex,
             modelSaveName = os.path.join(
                 checkpoint_dir, modelName + '_' + AddZerosPadding(epochID + epochStart, stringLength=4))
 
-            SaveModel(model, modelSaveName, save_mode=AutoForgeModuleSaveMode.TRACED_DYNAMO,
+            SaveModel(model, modelSaveName + ".pt2", save_mode=AutoForgeModuleSaveMode.EXPORTED_PROGRAM,
                       example_input=exampleInput, target_device=device)
 
             if swa_model != None and swa_has_improved:
                 swa_model.eval()
-                SaveModel(swa_model, modelSaveName + '_SWA', save_mode=AutoForgeModuleSaveMode.TRACED_DYNAMO,
+                SaveModel(swa_model, modelSaveName + "_SWA.pt2", save_mode=AutoForgeModuleSaveMode.EXPORTED_PROGRAM,
                           example_input=exampleInput, target_device=device)
                 swa_model.train()
 

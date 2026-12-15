@@ -64,7 +64,7 @@ def _Build_parser() -> argparse.ArgumentParser:
         help="Export a TorchScript artifact or trusted state dictionary to ONNX.",
         description=(
             "Export .pt TorchScript directly, or reconstruct a .pth state dictionary "
-            "through an explicitly selected module:function loader."
+            "through an explicit loader or the factory you name for a PTAF model."
         ),
     )
     for option_, options_, help_ in (
@@ -78,7 +78,9 @@ def _Build_parser() -> argparse.ArgumentParser:
         ("--output-name", {"dest": "output_names", "action": "append", "metavar": "NAME"},
          "ONNX output name; repeat for multiple outputs. Defaults to 'output'."),
         ("--loader", {"metavar": "MODULE:FUNCTION"},
-         "Trusted reconstruction loader required for .pth checkpoints."),
+         "Trusted loader for a .pth checkpoint with custom reconstruction or samples."),
+        ("--factory", {"metavar": "MODULE:CALLABLE"},
+         "Use this trusted constructor with the arguments in the matching .pth.json file."),
         ("--device", {"default": "cpu"},
          "PyTorch export device, such as cpu or cuda:0. Defaults to %(default)s."),
         ("--opset", {"dest": "opset_version", "type": int, "default": 17, "metavar": "OPSET"},
@@ -88,8 +90,8 @@ def _Build_parser() -> argparse.ArgumentParser:
         ("--overwrite", {"action": "store_true"}, "Replace an existing ONNX artifact and report."),
         ("--skip-onnx-check", {"dest": "run_onnx_check", "action": "store_false"},
          "Skip ONNX checker validation."),
-        ("--skip-runtime-smoke", {"dest": "run_onnxruntime_smoke", "action": "store_false"},
-         "Skip the ONNX Runtime CPU smoke inference."),
+        ("--skip-runtime-smoke", {"dest": "run_onnxruntime_check", "action": "store_false"},
+         "Skip CPU inference and comparison with the PyTorch outputs."),
     ):
         export_.add_argument(option_, **options_, help=help_)
     return parser_

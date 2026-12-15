@@ -1,4 +1,17 @@
-from .ModelHandlerONNx import ModelHandlerONNx
-from .OnnxRuntimeApi import OnnxRuntimeApi
+"""ONNX export and runtime APIs."""
 
-__all__ = ["ModelHandlerONNx", "OnnxRuntimeApi"]
+from typing import TYPE_CHECKING
+
+from pyTorchAutoForge._lazy_exports import Install_lazy_exports
+
+if TYPE_CHECKING:
+    from .OnnxModelHandler import OnnxModelHandler, OnnxOpsetMismatchError
+    from .OnnxRuntimeApi import OnnxRuntimeApi
+
+__all__ = ["OnnxModelHandler", "OnnxOpsetMismatchError", "OnnxRuntimeApi"]
+
+Install_lazy_exports(__name__, {
+    "OnnxModelHandler": ".OnnxModelHandler",
+    "OnnxOpsetMismatchError": ".OnnxModelHandler",
+    "OnnxRuntimeApi": ".OnnxRuntimeApi",
+})

@@ -18,6 +18,7 @@ from pyTorchAutoForge.model_building.sampling2d import (
     PixelTransform2d,
     Sample_in_chunks,
 )
+from tests.onnx_helpers import Cpu_session, Export_opset17
 
 
 def _Random_case(
@@ -446,3 +447,229 @@ def test_pixel_transform_validation() -> None:
     # Integer pixels would silently truncate the half-pixel offset (0.5 -> 0).
     with pytest.raises(TypeError, match="floating point"):
         PixelTransform2d.for_resize((2, 2), (4, 4)).apply(torch.tensor([[0, 1]]))
+
+
+# ----------------------------------------------------------------------------
+# ONNX opset 17 export and ONNX Runtime parity
+# ----------------------------------------------------------------------------
+
+
+class _TupleInputs(nn.Module):
+    """Thin adapter for OnnxModelHandler, which passes tuple samples as one argument."""
+
+    def __init__(self, module: nn.Module) -> None:
+        super().__init__()
+        self.module = module
+
+    def forward(self, inputs: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
+        return self.module(*inputs)
+
+
+def _Export(
+    module: nn.Module,
+    sample: tuple[Tensor, ...],
+    path: Path,
+    names: tuple[list[str], list[str]],
+    dynamic_axes: dict[str, dict[int, str]],
+) -> Path:
+    """Export a sampling module to opset 17 and check the saved graph.
+
+    Args:
+        module: Sampling module that takes the sample tensors as separate arguments.
+        sample: Example inputs, in the order of the input names.
+        path: Destination under the test's temporary directory.
+        names: Input and output names in graph order.
+        dynamic_axes: Symbolic dimensions by tensor name and axis.
+
+    Returns:
+        The path of the exported graph.
+    """
+    # The exporter passes a tuple sample as one argument. _TupleInputs unpacks it, so the
+    # sampler keeps its public forward signature.
+    exported_ = Export_opset17(_TupleInputs(module).eval(), sample, path, names, dynamic_axes)
+
+    # Check the exported graph and its public input and output names.
+    model_ = onnx.load(str(exported_))
+    onnx.checker.check_model(model_, full_check=True)
+    assert {(entry_.domain, entry_.version) for entry_ in model_.opset_import} == {("", 17)}
+    assert [node_.name for node_ in model_.graph.input] == names[0]
+    assert [node_.name for node_ in model_.graph.output] == names[1]
+    return exported_
+
+
+_QUERY_PROFILES = [
+    (2, 3, 5, 7, 23),
+    (1, 1, 1, 1, 5),
+    (3, 2, 1, 6, 9),
+    (1, 4, 6, 1, 9),
+    (2, 1, 32, 48, 300),
+    (1, 2, 5, 7, 0),
+]
+
+
+@pytest.mark.export
+def test_query_graph_opset17_matches_eager_for_all_outputs(tmp_path: Path) -> None:
+    for with_mask_ in (True, False):
+        generator_ = torch.Generator().manual_seed(21)
+        field_, mask_, points_ = _Random_case(generator_, 2, 3, 5, 7, 11)
+        names_ = ["field", "points_xy", *(["mask"] if with_mask_ else [])]
+        dynamic_axes_ = {
+            "field": {0: "batch", 1: "channels", 2: "height", 3: "width"},
+            "points_xy": {0: "batch", 1: "queries"},
+            "values": {0: "batch", 1: "queries", 2: "channels"},
+            "validity": {0: "batch", 1: "queries"},
+        }
+        if with_mask_:
+            dynamic_axes_["mask"] = {0: "batch", 2: "height", 3: "width"}
+        sample_ = (field_, points_, mask_) if with_mask_ else (field_, points_)
+        path_ = _Export(
+            BilinearPointSampler2d(),
+            sample_,
+            tmp_path / f"query_{with_mask_}.onnx",
+            (names_, ["values", "validity"]),
+            dynamic_axes_,
+        )
+
+        # Reuse the exported query graph across varying runtime profiles.
+        session_ = Cpu_session(path_)
+        for profile_ in _QUERY_PROFILES:
+            field_, mask_, points_ = _Random_case(generator_, *profile_)
+            field_[0, 0, 0, 0] = float("nan")
+            if profile_[-1] >= 6:
+                points_[0, 4] = torch.tensor([float("nan"), 0.0])
+                points_[0, 5] = torch.tensor([1e30, -float("inf")])
+            inputs_ = (field_, points_, mask_) if with_mask_ else (field_, points_)
+            expected_values_, expected_validity_ = BilinearPointSampler2d()(*inputs_)
+
+            # Pass NumPy arrays under the input names used at export.
+            feed_ = {
+                name_: tensor_.numpy() for name_, tensor_ in zip(names_, inputs_, strict=False)
+            }
+            values_, validity_ = session_.run(None, feed_)
+
+            # Check the runtime output sizes, dtypes and mask before comparing values.
+            assert values_.shape == tuple(expected_values_.shape)
+            assert values_.dtype == np.float32
+            assert validity_.dtype == np.bool_
+            np.testing.assert_array_equal(validity_, expected_validity_.numpy())
+            np.testing.assert_allclose(values_, expected_values_.numpy(), rtol=1e-6, atol=1e-6)
+            assert np.all(values_[~validity_] == 0)
+            assert np.isfinite(values_).all()
+
+
+@pytest.mark.export
+def test_resize_graph_opset17_matches_eager_for_all_outputs(tmp_path: Path) -> None:
+    generator_ = torch.Generator().manual_seed(4)
+    output_size_ = (9, 13)
+    field_ = torch.randn(2, 3, 6, 5, generator=generator_)
+    mask_ = torch.rand(2, 1, 6, 5, generator=generator_) > 0.2
+    dynamic_axes_ = {
+        "field": {0: "batch", 1: "channels", 2: "height", 3: "width"},
+        "mask": {0: "batch", 2: "height", 3: "width"},
+        "values": {0: "batch", 1: "channels"},
+        "validity": {0: "batch"},
+    }
+    names_ = (["field", "mask"], ["values", "validity"])
+    path_ = _Export(
+        BilinearResize2d(output_size_),
+        (field_, mask_),
+        tmp_path / "resize.onnx",
+        names_,
+        dynamic_axes_,
+    )
+    session_ = Cpu_session(path_)
+    for shape_ in [
+        (2, 3, 6, 5),
+        (1, 1, 1, 1),
+        (3, 2, 1, 7),
+        (1, 4, 20, 3),
+        (1, 1, 9, 13),
+        (2, 2, 40, 52),
+    ]:
+        field_ = torch.randn(*shape_, generator=generator_)
+        field_[0, 0, 0, -1] = float("inf")
+        mask_ = torch.rand(shape_[0], 1, *shape_[2:], generator=generator_) > 0.2
+        expected_values_, expected_validity_ = BilinearResize2d(output_size_)(field_, mask_)
+        values_, validity_ = session_.run(None, {"field": field_.numpy(), "mask": mask_.numpy()})
+        np.testing.assert_array_equal(validity_, expected_validity_.numpy())
+        np.testing.assert_allclose(values_, expected_values_.numpy(), rtol=1e-6, atol=1e-6)
+
+
+class _TinyDensePredictor(nn.Module):
+    """Small CNN fixture producing a positive one-channel field and a dense resize."""
+
+    def __init__(self, output_size: tuple[int, int]) -> None:
+        super().__init__()
+        self.body = nn.Sequential(
+            nn.Conv2d(3, 4, 3, padding=1), nn.ReLU(), nn.Conv2d(4, 1, 3, stride=2, padding=1)
+        )
+        self.resize = BilinearResize2d(output_size)
+
+    def forward(self, image: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        field_ = softplus(self.body(image))
+        resized_, validity_ = self.resize(field_)
+        return field_, resized_, validity_
+
+
+@pytest.mark.export
+def test_separate_dense_and_query_graphs_reuse_one_field_with_host_chunks(tmp_path: Path) -> None:
+    torch.manual_seed(0)
+    predictor_ = _TinyDensePredictor((20, 28)).eval()
+    image_ = torch.rand(1, 3, 16, 24)
+    dense_path_ = _Export(
+        predictor_,
+        (image_,),
+        tmp_path / "dense.onnx",
+        (["image"], ["field", "resized", "resized_validity"]),
+        {"image": {0: "batch", 2: "height", 3: "width"}, "field": {0: "batch", 2: "fh", 3: "fw"}},
+    )
+    query_names_ = ["field", "points_xy"]
+    query_path_ = _Export(
+        BilinearPointSampler2d(),
+        (torch.rand(1, 1, 8, 12), torch.rand(1, 5, 2)),
+        tmp_path / "query.onnx",
+        (query_names_, ["values", "validity"]),
+        {
+            "field": {0: "batch", 2: "height", 3: "width"},
+            "points_xy": {0: "batch", 1: "queries"},
+            "values": {0: "batch", 1: "queries"},
+            "validity": {0: "batch", 1: "queries"},
+        },
+    )
+
+    # Execute each graph on the CPU using a new input size.
+    dense_session_, query_session_ = Cpu_session(dense_path_), Cpu_session(query_path_)
+    image_ = torch.rand(1, 3, 22, 30)
+    with torch.no_grad():
+        eager_field_, eager_resized_, eager_validity_ = predictor_(image_)
+    field_, resized_, resized_validity_ = dense_session_.run(None, {"image": image_.numpy()})
+    np.testing.assert_allclose(field_, eager_field_.numpy(), rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(resized_, eager_resized_.numpy(), rtol=1e-5, atol=1e-6)
+    np.testing.assert_array_equal(resized_validity_, eager_validity_.numpy())
+
+    # Build query points spanning the predicted field and its exterior.
+    height_, width_ = field_.shape[2:]
+    points_ = torch.rand(1, 37, 2) * torch.tensor([width_ + 1.0, height_ + 1.0]) - 0.5
+    calls_: list[int] = []
+
+    # Feed each slice to the same runtime session and record its length.
+    def _Run_chunk(chunk: Tensor) -> tuple[Tensor, Tensor]:
+        calls_.append(chunk.shape[1])
+        values_, validity_ = query_session_.run(None, {"field": field_, "points_xy": chunk.numpy()})
+        return torch.from_numpy(values_), torch.from_numpy(validity_)
+
+    # Verify the results and call sizes for complete chunks and the final remainder.
+    values_, validity_ = Sample_in_chunks(_Run_chunk, points_, chunk_size=10)
+    expected_values_, expected_validity_ = BilinearPointSampler2d()(
+        torch.from_numpy(field_), points_
+    )
+    assert calls_ == [10, 10, 10, 7]
+    assert torch.equal(validity_, expected_validity_)
+    torch.testing.assert_close(values_, expected_values_, rtol=1e-6, atol=1e-6)
+
+    # Check that an empty runtime query preserves output metadata.
+    empty_values_, empty_validity_ = Sample_in_chunks(
+        _Run_chunk, torch.zeros(1, 0, 2), chunk_size=10
+    )
+    assert empty_values_.shape == (1, 0, 1)
+    assert empty_validity_.shape == (1, 0)
