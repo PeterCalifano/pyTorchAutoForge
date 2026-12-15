@@ -36,6 +36,12 @@ if TYPE_CHECKING:
     from .model_metadata import to_json_dict as to_json_dict
     from .recovery_checkpoints import load_recovery_checkpoint as load_recovery_checkpoint
     from .recovery_checkpoints import save_recovery_checkpoint as save_recovery_checkpoint
+    from .run_observers import Observer as Observer
+    from .run_observers import ObserverBinding as ObserverBinding
+    from .run_observers import RunJournal as RunJournal
+    from .run_observers import RunLoggerObserver as RunLoggerObserver
+    from .run_observers import RunStatus as RunStatus
+    from .run_observers import read_run_status as read_run_status
     from .sample_requests import CommittableSource as CommittableSource
     from .sample_requests import ExactReplaySource as ExactReplaySource
     from .sample_requests import RequestSource as RequestSource
@@ -55,6 +61,22 @@ if TYPE_CHECKING:
     from .step_protocols import SupportsStep as SupportsStep
     from .step_protocols import TrainingPhase as TrainingPhase
     from .step_protocols import WindowReducer as WindowReducer
+    from .training_checks import EpochParameterChanges as EpochParameterChanges
+    from .training_checks import FrozenNormRule as FrozenNormRule
+    from .training_checks import FrozenParameterCheck as FrozenParameterCheck
+    from .training_checks import count_changes_by_group as count_changes_by_group
+    from .training_checks import summarize_changes as summarize_changes
+    from .training_plan import EpochRecord as EpochRecord
+    from .training_plan import LinearSchedule as LinearSchedule
+    from .training_plan import RunResult as RunResult
+    from .training_plan import SchedulerInterval as SchedulerInterval
+    from .training_plan import StageProgress as StageProgress
+    from .training_plan import StageStartContext as StageStartContext
+    from .training_plan import StartCheckpoint as StartCheckpoint
+    from .training_plan import TrainingPlan as TrainingPlan
+    from .training_plan import TrainingPlanRunner as TrainingPlanRunner
+    from .training_plan import TrainingStage as TrainingStage
+    from .training_plan import find_resume_checkpoint as find_resume_checkpoint
     from .training_step import PairedOutput as PairedOutput
     from .training_step import SequenceConfig as SequenceConfig
     from .training_step import TrainingStep as TrainingStep
@@ -78,6 +100,9 @@ _MODULES = {
     "NTXentLoss": ".loss_terms",
     "SequenceConfig": ".training_step",
     "PairedOutput": ".training_step",
+    "TrainingStage": ".training_plan",
+    "TrainingPlan": ".training_plan",
+    "TrainingPlanRunner": ".training_plan",
 
     # Stages and files
     "read_model_metadata": ".model_metadata",
@@ -85,7 +110,19 @@ _MODULES = {
     "ModelFactory": ".model_metadata",
     "TensorSpec": ".model_metadata",
     "to_json_dict": ".model_metadata",
+    "StartCheckpoint": ".training_plan",
+    "SchedulerInterval": ".training_plan",
+    "LinearSchedule": ".training_plan",
+    "StageProgress": ".training_plan",
+    "EpochRecord": ".training_plan",
+    "RunResult": ".training_plan",
+    "StageStartContext": ".training_plan",
     "EpochResult": ".step_protocols",
+    "RunStatus": ".run_observers",
+    "ObserverBinding": ".run_observers",
+    "Observer": ".run_observers",
+    "RunJournal": ".run_observers",
+    "RunLoggerObserver": ".run_observers",
     "FrozenBatchNormModeSetter": ".mode_setters",
     "LoaderState": ".checkpoint_records",
     "PhaseRecord": ".checkpoint_records",
@@ -95,8 +132,10 @@ _MODULES = {
     "RecoveryComponent": ".checkpoint_records",
     "SupportsRecoveryDependencies": ".checkpoint_records",
     "RecoverySelection": ".checkpoint_records",
+    "find_resume_checkpoint": ".training_plan",
     "load_recovery_checkpoint": ".recovery_checkpoints",
     "save_recovery_checkpoint": ".recovery_checkpoints",
+    "read_run_status": ".run_observers",
 
     # Advanced
     "SupportsStep": ".step_protocols",
@@ -129,6 +168,11 @@ _MODULES = {
     "WorkerStartMethod": ".loaders",
     "build_loader": ".loaders",
     "move_data_to_device": ".loaders",
+    "FrozenParameterCheck": ".training_checks",
+    "FrozenNormRule": ".training_checks",
+    "EpochParameterChanges": ".training_checks",
+    "summarize_changes": ".training_checks",
+    "count_changes_by_group": ".training_checks",
 }
 
 # Export every name of the table and load its module on first use.

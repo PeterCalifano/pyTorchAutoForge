@@ -83,6 +83,68 @@ def test_state_dict_matches_torch(
     ]
 
 
+@pytest.mark.export
+def test_export_trained_weights_with_an_explicit_factory(
+    tmp_path: Path, linear_model: torch.nn.Linear,
+) -> None:
+    """Check training, explicit reconstruction, a dynamic batch and safe destinations."""
+    from pyTorchAutoForge.optimization.training import (
+        ModelFactory,
+        ModelMetadata,
+        TensorSpec,
+        TrainingEngine,
+        TrainingPlan,
+        TrainingPlanRunner,
+        TrainingStage,
+        TrainingStep,
+    )
+
+    # The initial weights are (2, -1). Train on (1, 0) with target 0.
+    # The gradient is (4, 0), so one step of size 1/4 gives (1, -1).
+    engine_ = TrainingEngine(
+        linear_model, torch.optim.SGD(linear_model.parameters(), lr=0.25),
+        TrainingStep.paired(torch.nn.MSELoss()),
+    )
+    runner_ = TrainingPlanRunner(
+        engine_, TrainingPlan("difference", (TrainingStage("fit", 1),)),
+        run_dir=tmp_path / "run",
+        model_metadata=ModelMetadata(
+            factory=ModelFactory(
+                "torch.nn:Linear", {"in_features": 2, "out_features": 1, "bias": False},
+            ),
+            inputs=(TensorSpec("features", "float32", ("batch", 2)),),
+            outputs=("difference",),
+        ),
+    )
+    result_ = runner_.run(lambda _: [(torch.tensor([[1.0, 0.0]]), torch.zeros(1, 1))])
+    request_ = ModelExportRequest(
+        result_.model_path, tmp_path / "difference.onnx",
+        (ModelInputSpec("features", "float32", (1, 2)),),
+        output_names=("difference",), factory="torch.nn:Linear", opset_version=17,
+    )
+
+    # Reject conflicting declarations before importing a factory or replacing a file.
+    metadata_ = Path(f"{result_.model_path}.json")
+    original_ = metadata_.read_bytes()
+    with pytest.raises(ValueError, match="sidecar"):
+        Export_model_to_onnx(replace(request_, report_path=metadata_, overwrite=True))
+    with pytest.raises(ValueError, match="factory"):
+        Export_model_to_onnx(replace(request_, factory="missing_project:build"))
+    with pytest.raises(ValueError, match="axis 1"):
+        Export_model_to_onnx(replace(
+            request_, input_specs=(ModelInputSpec("features", "float32", (1, 3)),),
+        ))
+    assert not request_.output_path.exists()
+    assert metadata_.read_bytes() == original_
+
+    # Run a different batch size to exercise the axis declared in the sidecar.
+    path_ = Export_model_to_onnx(request_)
+    session_ = Cpu_session(path_)
+    samples_ = torch.tensor([[3.0, 4.0], [-1.0, 2.0]])
+    actual_, = session_.run(["difference"], {"features": samples_.numpy()})
+    assert actual_.tolist() == [[-1.0], [-3.0]]
+
+
 def test_checkpoint_change_aborts_publication(linear_request: ModelExportRequest) -> None:
     request_ = replace(linear_request, loader=f"{__name__}:_Load_linear_then_change_checkpoint")
     with pytest.raises(RuntimeError, match="Checkpoint changed"):

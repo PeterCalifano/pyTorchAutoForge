@@ -13,11 +13,15 @@ from dataclasses import fields, is_dataclass
 from functools import partial
 from pathlib import Path
 from types import BuiltinFunctionType, FunctionType, MemberDescriptorType, MethodType
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
 
 from .model_state_files import to_json_value
+
+if TYPE_CHECKING:
+    from pyTorchAutoForge.optimization.training.training_plan import TrainingStage
 
 
 def named_module_types(module: nn.Module) -> list[tuple[str, str]]:
@@ -74,6 +78,19 @@ def json_digest(value: object) -> str:
         ValueError: If the declaration holds a NaN or infinite float.
     """
     return sha256_json(to_json_value(value))
+
+
+def stage_digest(stage: TrainingStage) -> str:
+    """Hash the stage's declared fields and caller-supplied version.
+
+    Args:
+        stage: Stage of a training plan.
+
+    Returns:
+        The hexadecimal SHA-256 digest of the stage declaration.
+    """
+    # Hash only the fields that the stage declares as its identity.
+    return json_digest(stage._identity_fields())
 
 
 def transition_digest(

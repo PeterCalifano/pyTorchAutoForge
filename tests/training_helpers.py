@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -18,6 +18,8 @@ from pyTorchAutoForge.optimization.training import (
     StepContext,
     StepResult,
     TrainingEngine,
+    TrainingPlan,
+    TrainingStage,
     TrainingStep,
 )
 
@@ -144,6 +146,22 @@ def Build_epoch_engine(
         EpochStep(),
         EngineConfig(accumulation_strategy=strategy),
     )
+
+
+def Single_stage_plan(
+    score: Callable[[EpochResult, EpochResult | None], float | None] | None = None,
+    epochs: int = 2,
+) -> TrainingPlan:
+    """Build a plan with one stage and a fixed plan identity.
+
+    Args:
+        score: Selection score of the stage, or ``None`` for no best selection.
+        epochs: Number of epochs of the stage.
+
+    Returns:
+        The plan ``"review-v1"`` with the single stage ``"s"``.
+    """
+    return TrainingPlan("review-v1", (TrainingStage("s", epochs, monitor=score),))
 
 
 def Epoch_score(train: EpochResult, validation: EpochResult | None) -> float:

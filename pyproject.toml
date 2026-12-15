@@ -116,13 +116,13 @@ python_functions = ["test_*", "*test", "test*", "Test*"]
 addopts = """--ignore=lib/
              --maxfail=10
              -raxs
-             --disable-warnings 
+             --disable-warnings
            """
 console_output_style = "count"
 markers = [
     "unit: fast test with no external service, large dataset, GPU, or long-running export requirement",
     "integration: test spanning multiple subsystems or external-style runtime behavior",
-    "slow: test intentionally excluded from default runs unless --run-slow is passed",
+    "slow: expensive integration, skipped unless --run-slow is passed",
     "gpu: test requiring a usable CUDA runtime, excluded unless --run-gpu is passed",
     "visual: plotting or visual-inspection-oriented test, excluded unless --run-visual is passed",
     "export: model export or runtime-serialization test",
@@ -130,7 +130,6 @@ markers = [
 
 # Specify folders to ignore
 norecursedirs = ["*deprecated*", "*data", "*cache", "**/site-packages", "dist", "build"]
-collect_ignore = ["**/*deprecated*"]
 
 # Adding additional pytest configurations if necessary
 # For example, you could set configuration for logging
