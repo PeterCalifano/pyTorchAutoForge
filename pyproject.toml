@@ -102,6 +102,11 @@ docs = [
 
 [tool.hatch.build]
 exclude = [
+    "/pyTorchAutoForge/api/telegram/bot_token_private.json",
+    # Non-runtime work-in-progress assets stay in the checkout, never in distributions.
+    "*.wip",
+    "/pyTorchAutoForge/**/.deprecated/**",
+    "/pyTorchAutoForge/**/.experimental.py",
     # Keep lint settings in the source archive, outside the installed package.
     "/pyTorchAutoForge/optimization/training/ruff.toml",
 ]
@@ -197,7 +202,17 @@ raw-options = { local_scheme = "no-local-version" }
 version-file = "_version.py"
 
 [tool.hatch.build.targets.sdist]
-only-include = ["pyTorchAutoForge", "conda_install.sh", "environment.yml", "examples/example_*", "README.md", "LICENSE", "pyproject.toml", "_version.py"]
+# Keep the release examples in the source archive. Hatch treats only-include entries as literal paths.
+include = [
+    "/pyTorchAutoForge/**",
+    "/conda_install.sh",
+    "/environment.yml",
+    "/examples/example_*.py",
+    "/README.md",
+    "/LICENSE",
+    "/pyproject.toml",
+    "/_version.py",
+]
 
 [tool.hatch.build.targets.sdist.force-include]
 "pyTorchAutoForge/optimization/training/ruff.toml" = "pyTorchAutoForge/optimization/training/ruff.toml"

@@ -113,9 +113,31 @@ bash doc/makedoc.sh -a    # build, then serve at http://127.0.0.1:8000
 `$CONDA_ENV`, else the active environment, else `autoforge`. If a docs package is missing, it installs
 `doc/requirements.txt` into that environment.
 
+(example-scripts)=
+## Example scripts
+
+The `examples/` folder of the repository holds complete scripts. Run them from the repository root, for
+example `python -m examples.example_RegressionSupervised`.
+
+| Script | What it does |
+| --- | --- |
+| `example_RegressionSupervised.py` | Fits two outputs with AdamW and a cosine learning-rate schedule on the CPU. It downloads nothing. |
+| `example_TrainingStepMixedLosses.py` | Learns from labels, input reconstruction and a latent penalty in one `TrainingStep`, first with `TrainingEngine`, then with `ModelTrainingManager`. It prints the calls of one update and runs on the CPU. |
+| `example_ClassificationCIFAR10.py` | Trains a ResNet-101 classifier on CIFAR-10. With `--pretrained` it fine-tunes the ImageNet weights: it trains a new head, then unfreezes the last residual stage. |
+| `example_ClassificationCIFAR10_HparamOptim.py` | Tunes the learning rate and batch size of a ResNet-101 trained from scratch, with Optuna and MLflow. |
+| `example_mlflow_optuna_cifar10_demo.py` | Chooses a CNN architecture by validation accuracy with Optuna and logs each trial to MLflow. |
+| `example_ModelProfiler.py` | Loads saved weights into a new model and profiles it on the CPU. |
+| `example_ModelExplainer.py` | Trains a CNN to locate blobs and explains its horizontal coordinate with SHAP and Integrated Gradients. It needs the `explain` extra. |
+| `example_XGBoostRegression.py` | Fits XGBoost with early stopping and reloads the model from JSON. It needs the `xgboost` extra. |
+| `example_PySRPresets.py` | Finds a polynomial and a speed equation with PySR presets. It needs the `pysr` extra. |
+
+The three CIFAR-10 scripts download the dataset on the first run.
+
 ## Next steps
 
 - [Model building](model_building.md): blocks, template networks, backbones and adapters.
 - [Datasets](datasets.md): image datasets, labels and augmentations.
 - [Runtime and export](runtime_export.md): saving models, ONNX and TensorRT.
-- `examples/`: complete scripts, such as training a regression model in `example_RegressionSupervised.py`.
+- [Training and monitoring](training_monitoring.md) fits a regressor and shows the resulting weights.
+- [Training steps, stages and recovery](training_engine.md) covers custom steps, spiking networks and
+  recovery checkpoints.

@@ -1,17 +1,15 @@
 # Training and monitoring
 
-{class}`~pyTorchAutoForge.optimization.ModelTrainingManager.ModelTrainingManager` runs the training
-and validation loop of a regression or classification model. After each epoch it validates the
-model, saves the best model as a checkpoint, and logs to MLflow if MLflow logging is on. The run
-loggers in {mod}`pyTorchAutoForge.monitoring` log parameters and metrics to MLflow and TensorBoard
-from a training loop that you write yourself.
+Use `ModelTrainingManager` to connect a model, a loss, data and run settings.
+It calls `TrainingPlanRunner` once. The runner schedules each stage and uses
+`TrainingEngine` for training and evaluation. The same operations work with
+[custom steps, sequences, online data and recovery](training_engine.md).
 
 ## Example
 
 Fit a linear model to targets made from known weights, then print the fitted weights.
 
 ```python
-from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import torch
@@ -40,12 +38,12 @@ valid_loader_ = DataLoader(
 )
 
 with TemporaryDirectory() as tmp_dir_:
-    # Turn MLflow off: it is on by default.
+    # Keep this example local to the temporary directory.
     config_ = ModelTrainingManagerConfig(
         tasktype=TaskType.REGRESSION,
         batch_size=32,
-        num_of_epochs=20,
-        initial_lr=0.05,
+        epochs=20,
+        learning_rate=0.05,
         optimizer=torch.optim.Adam,
         mlflow_logging=False,
         device="cpu",
@@ -53,97 +51,237 @@ with TemporaryDirectory() as tmp_dir_:
     )
     trainer_ = ModelTrainingManager(
         model=torch.nn.Linear(3, 1),
-        lossFcn=torch.nn.MSELoss(),
+        loss_fn=torch.nn.MSELoss(),
         config=config_,
-        dataLoaderIndex=DataloaderIndex(train_loader_, valid_loader_),
+        dataloader_index=DataloaderIndex(train_loader_, valid_loader_),
     )
-    best_model_ = trainer_.trainAndValidate()
+    best_model_ = trainer_.fit()
 
     print(
         [round(value_, 2) for value_ in best_model_.weight.flatten().tolist()],
         round(best_model_.bias.item(), 2),
     )
-    print([path_.name for path_ in Path(tmp_dir_).iterdir()])
+    print(trainer_.result.model_path.name)
 ```
 
-Output, after the training logs. The epoch number in the file name can differ.
+After the per-epoch summaries the example prints the fitted parameters and file name.
 
 ```text
 [1.0, -2.0, 0.5] 0.3
-['trained_model_epoch_16.pth']
+model.pth
 ```
 
+## Use several training signals
+
+For one paired criterion, pass it as `loss_fn`. To add other terms, build
+a [training step](training_engine.md#combine-losses-on-one-forward-pass) and
+pass `loss_fn=None`. Configure any paired transforms and target scale on that
+step. When you use `TrainingStep.paired`, the manager still takes the accuracy
+threshold and ignored class from its paired criterion, even with other losses. The following example uses the same prediction to learn from a target and
+to reconstruct an input.
+
+```python
+from tempfile import TemporaryDirectory
+
+import torch
+from torch import nn
+from pyTorchAutoForge.optimization import ModelTrainingManager, ModelTrainingManagerConfig, TaskType
+from pyTorchAutoForge.optimization.training import MeanLoss, TrainingStep
+
+# Give the extra signal half the weight of the labels.
+extra_ = MeanLoss("reconstruction", nn.MSELoss(), target=lambda batch: batch[0], coefficient=0.5)
+step_ = TrainingStep.paired(nn.MSELoss(), losses=[extra_])
+model_ = nn.Linear(1, 1, bias=False)
+nn.init.zeros_(model_.weight)
+
+# Train on one batch. The prediction is zero before the first update.
+with TemporaryDirectory() as folder_:
+    config_ = ModelTrainingManagerConfig(
+        tasktype=TaskType.REGRESSION, epochs=1, device="cpu",
+        checkpoint_dir=folder_, mlflow_logging=False,
+    )
+    manager_ = ModelTrainingManager(model_, None, config_, training_step=step_)
+    manager_.fit([(torch.ones(1, 1), torch.tensor([[3.0]]))])
+    assert manager_.result.history[0].train.loss == 9.5
+```
+
+(how-a-run-works)=
 ## How a run works
 
-`trainAndValidate()` needs a training and a validation loader. Pass them in a
-{class}`~pyTorchAutoForge.datasets.DataloaderIndex.DataloaderIndex` to the constructor or to
-`setDataloaders`. The method then:
+Pass a `DataloaderIndex` to the constructor or `set_dataloaders`, or call
+`trainer_.fit(train_loader_, valid_loader_)` directly. A supplied
+loader keeps its sampler, batching and collation. Omit the validation loader for
+a training-only run. If the training loader has no length, as with an
+`IterableDataset`, set `TrainingStage.max_batches`.
 
-1. Starts an MLflow run if `mlflow_logging` is true.
-2. Trains for one epoch. The optimizer steps every `batch_accumulation_factor` batches.
-3. Validates on the whole validation set, with twice the loader batch size and no shuffling.
-4. If the validation loss is equal to or lower than the best so far, copies the model to the CPU
-   and saves it as `<checkpoint_dir>/<modelName>_epoch_<N>.pth`, where `N` is the zero-based
-   epoch. The previous best checkpoint is deleted.
-5. Steps `lr_scheduler`, then repeats from step 2 until `num_of_epochs` or early stopping.
+For paired data, `TrainingStep.paired` moves both tensors to the model's device, applies
+the requested transforms and divides the targets by their scale once. The loss
+receives predictions and targets. Return a scalar mean or a mapping with the
+scalar under `lossValue` and extra scalar metrics under their own names. A mean
+over a varying number of elements, such as the valid pixels of a mask, needs that
+number to weight accumulated batches and the reported loss. Give it with
+`CustomLossFcn(function, count_fn=...)`, a function of the targets, or under
+`lossCount` in the mapping. A count of zero excludes only that term. Other
+terms, such as a reconstruction loss on an unlabelled example, still contribute. Use
+`CustomLossFcn(function, loss_params)` for a function with a third argument.
+The manager moves module losses and transforms to the model's device. The
+engine switches them to evaluation mode during validation and restores their
+state afterwards. When passing an optimizer or a stage factory, include every
+trainable loss parameter. Use `loss_.requires_grad_(False)` for a fixed loss
+network. A teacher updated with a moving average can stay out of the optimizer.
 
-At the end it saves the best model again, ends the MLflow run, and returns the best model on the
-CPU. With `keep_best=False` it returns the model of the last epoch instead. A checkpoint holds the
-whole module: load it with `LoadModel(None, path)` from {mod}`pyTorchAutoForge.api.torch`.
+- The optimizer steps after each group of `gradient_accumulation_steps` batches.
+  A short last group uses its own size. The reported loss keeps its original
+  units. For paired data without augmentation, the manager runs backward after
+  each batch, with counts taken from the targets. With a transform, sequence
+  chunks or terms that require predictions to count, it keeps the graphs until
+  the update, which uses more memory. A loss that
+  returns `lossCount` needs `accumulation_strategy=AccumulationStrategy.RETAIN_GRAPHS`.
+  The [training engine guide](training_engine.md#training-loss-terms)
+  explains how each loss counts its elements and how to choose the strategy.
+- Validation uses the same forward pass for loss and metrics. The scheduler steps
+  after a successful update or epoch according to its policy. For
+  `ReduceLROnPlateau` this includes the selection score. A missing score cannot
+  drive a plateau scheduler. The manager sets `mode="min"` for loss and
+  `"max"` for accuracy. A caller-supplied scheduler must agree with the
+  direction of the stage's selection score, including after a stage change.
+- `trainer_.result.history` holds one `EpochRecord` per completed epoch of this
+  attempt. Each record contains `train`, optional `validation`, the learning rates
+  after scheduling, the score and progress. Epoch numbers count completed epochs.
+  An earlier score wins a tie. Patience counts eligible epochs without improvement.
+- `fit()` returns the selected model on the training device. The
+  same object is in `trainer_.result.model`. Select the final stage's best
+  validation score or custom score with `load_best_model_at_end=True`. Without an eligible
+  validation or custom score, or with `load_best_model_at_end=False`, the last epoch wins.
+  `trainer_.model` and `trainer_.optimizer` stay together at the latest update.
+  Call `eval()` on the selected model for inference.
 
-The loss function receives the model output and the targets. It returns a scalar tensor or a
-dictionary with the scalar in the `"lossValue"` key.
+Each attempt gets a separate folder under `checkpoint_dir`. Read
+`trainer_.result.model_path` for the weights. Keep `model.pth.json` with
+`model.pth`. The pair describes the model for another application that can
+construct it. Training state requires explicit [recovery settings](training_engine.md#recovery-files).
 
-If the loop raises an error, for example for a NaN or infinite loss, `trainAndValidate` prints the
-traceback, marks the MLflow run as failed and stops the Python process with exit code 0. After
-Ctrl+C, it saves the best model so far and, with `EXIT_ON_PRUNING=True` (the default), stops the
-process.
+On Ctrl+C the runner publishes an available completed selection and marks the
+run interrupted. Set `prompt_on_interrupt=True` to ask whether to stop. Answer
+**N** to return the selected model (`None` before any selection) or to prune
+the current Optuna trial. **Y**, EOF or a 60-second timeout propagates
+`KeyboardInterrupt`. With `prompt_on_interrupt=False` the interrupt propagates
+immediately after cleanup. Other errors mark the run failed and propagate.
 
 ## Configuration
 
 {class}`~pyTorchAutoForge.optimization.ModelTrainingManager.ModelTrainingManagerConfig` is a
-dataclass. Create it in Python and pass it as `config`. The constructor also accepts a dictionary
-or a YAML file path, but in this version both fail with an `AttributeError`. The main fields are:
+dataclass. Pass an instance, a dictionary of field values, or a YAML file path as `config`.
+`ModelTrainingManagerConfig.load_from_dict` and `load_from_yaml` also return a configuration for
+use in Python. YAML uses task values such as `regression`, optimizer names such as `SGD`,
+and a mapping of fields for `lr_reduction_plateau_config`. Dictionaries accept the same values
+and their Python equivalents. Use keyword arguments in Python. Use YAML booleans
+`true` and `false` without quotes and write `augmentation_stages` as a list of
+stage names. The main fields are listed below.
 
-| Field | Default | Effect |
-|---|---|---|
-| `tasktype` | required | `TaskType.REGRESSION` or `TaskType.CLASSIFICATION`. Classification needs `nn.CrossEntropyLoss` and also reports accuracy. `SEGMENTATION` and `CUSTOM` are not implemented. |
-| `batch_size` | required | Printed and logged only. The loaders set the batch size. |
-| `num_of_epochs` | `100` | Maximum number of epochs. |
-| `optimizer` | `torch.optim.Adam` | An optimizer class (`SGD`, `Adam`, `AdamW`), an `enumOptimizerType` member, or an optimizer instance. |
-| `initial_lr` | `1e-4` | Learning rate for an optimizer given as a class or enum. |
-| `optim_momentum` | `0.75` | Momentum for `SGD` given as a class or enum. |
-| `lr_scheduler` | `None` | Scheduler stepped once per epoch. |
-| `keep_best` | `True` | Return the best model instead of the last one. |
-| `enable_early_pruning`, `pruning_patience` | `False`, `50` | Stop after this many epochs without a new best validation loss. |
-| `batch_accumulation_factor` | `1` | Number of batches per optimizer step. |
-| `checkpoint_dir`, `modelName` | `"./checkpoints"`, `"trained_model"` | Folder and name prefix of the checkpoints. |
-| `checkpoint_to_load`, `load_strict` | `None`, `False` | Checkpoint to load before training. The trainer validates it once to set the first best loss. |
-| `device` | `None` | Device to train on. `None` lets PTAF select a device, which can be a GPU. |
-| `use_torch_amp` | `False` | Mixed precision. It is turned off on the CPU. |
-| `label_scaling_factors` | `None` | Tensor. Targets are divided by it before the loss. |
-| `data_augmentation_module` | `None` | Module applied to `(inputs, targets)` of each training batch. |
-| `mlflow_logging` | `True` | Log to MLflow. |
-| `mlflow_experiment_name` | `None` | Subfolder of `checkpoint_dir` for the checkpoints. It does not select the MLflow experiment. |
-| `eval_example` | `False` | Print error statistics on `example_eval_size` validation samples (default 256) after each epoch. |
-| `optuna_trial` | `None` | Optuna trial to report to. |
+| Setting | How to use it |
+|---|---|
+| `tasktype` | Select `TaskType.REGRESSION`, `CLASSIFICATION` or `SEGMENTATION` for paired data. For classification and segmentation the manager computes top-1 accuracy for class scores or per-label accuracy for binary cross entropy. For a custom prediction problem pass `TaskType.CUSTOM`, `loss_fn=None` and `training_step=...`. |
+| `batch_size` | Set the training size requested from a loader factory. Fixed loaders must match it. A validation loader can choose its own size. |
+| `epochs` or `plan` | Use one epoch budget or a `TrainingPlan` with several stages. YAML declares these under `stages`. |
+| `optimizer`, `learning_rate`, `momentum` | Use an optimizer class, an `OptimizerType` member or an optimizer instance. New SGD instances use the supplied momentum. Existing instances keep their rates, groups and moments. |
+| `lr_scheduler` | Pass the same optimizer instance on which you built the scheduler. `enable_lr_reduction_on_plateau` adds a plateau step on its own or after the ordinary schedule. Supply its options in `lr_reduction_plateau_config`. |
+| `load_best_model_at_end`, `enable_early_pruning`, `pruning_patience` | Select the best epoch and optionally stop after the requested patience. Each stage has its own comparison. |
+| `checkpoint_dir`, `model_name` | Choose the parent folder and a file-name prefix for a unique run directory. |
+| `warm_start`, `warm_start_strict` | Load a new run's starting weights into your constructed model. Key matching is strict unless explicitly relaxed. With validation loss or a named validation metric, the initial model competes as epoch zero. Callbacks that use training results start after the first epoch. |
+| `device`, `amp`, `max_grad_norm` | Set the device explicitly for reproducibility. The manager uses bfloat16 autocast on the CPU and float16 on CUDA. It unscales before clipping. |
+| `augmentation`, `augmentation_stages` | Apply a paired transform in the listed stages or in all stages. Use `augment_validation` for validation and `augmentation_grad_enabled` for training through differentiable transforms. |
+| `target_scale` | Divide raw targets by these values. If `ImageAugmentationsHelper` already divides them, the declared factors must match. Report residuals in original units. |
+| `eval_example`, `example_eval_size` | Collect regression errors over at most this many examples. The loss still includes the whole phase. |
+| `swa_start_epoch` | Start stochastic weight averaging at this zero-based epoch index. Choose an index within the plan. The average goes to `swa.pth`. |
+| `log_every_n_steps` | Print progress every N successful optimizer updates. Zero leaves just the epoch summaries. |
 
-To use `lr_scheduler`, pass an optimizer instance as `optimizer` and build the scheduler on that
-instance. The trainer then moves the scheduler to the optimizer it builds for the model. With an
-optimizer class, the scheduler changes a different optimizer and has no effect.
-`enable_lr_reduction_on_plateau` adds a `ReduceLROnPlateau` step with the settings in
-`lr_reduction_plateau_config`. It runs only when `lr_scheduler` is also set.
+The manager averages the weights after each epoch from `swa_start_epoch` on that
+made an optimizer update. It writes `swa.pth` only if it averaged at least once. For
+a model with BatchNorm layers that track running statistics, also pass
+`swa_bn_loader` to the manager. The manager recalibrates those statistics on the
+averaged model, also in layers frozen for training.
 
-With `optuna_trial`, the trainer reports the mean of the training and validation loss to the trial
-after each epoch. It raises `optuna.TrialPruned` when the pruner stops the trial or a loss reaches
-1e8.
+For `nn.BCEWithLogitsLoss` or `binary_cross_entropy_with_logits` a score of zero or greater predicts the positive class.
+For `nn.BCELoss` a probability of 0.5 or greater does so. Each binary label counts
+once, including each pixel in a binary mask. Pass
+`metrics=ClassificationAccuracy(threshold=...)` from `pyTorchAutoForge.evaluation`
+for a custom binary loss. Use class scores along dimension 1 for multiclass targets.
+A two-argument `CustomLossFcn` around a PyTorch loss preserves its reduction,
+ignored index and class weights.
 
+### Stages and fine-tuning
+
+The sample `pyTorchAutoForge/optimization/sessionConfig.yaml` requests one
+warmup epoch at batch size 16, then two fine-tuning epochs at 32. Load it with
+`ModelTrainingManagerConfig.load_from_yaml(path_)`, supply the transform in
+Python and pass a function that returns your train loader for
+`progress_.batch_size`. The validation factory sees the same size and can use
+a different one. The training parser accepts `--config_file` on its own.
+Pass its optional `--num_epochs` as `num_epochs=` to the configuration reader
+to override a single stage. A multi-stage run needs an explicit budget per stage.
+
+An explicit `TrainingStage.config` is a complete `EngineConfig`. If the first
+stage supplies one, put AMP, clipping and accumulation there. Duplicated manager
+settings must agree. Each stage must use the same device as the manager. A stage
+without its own configuration inherits the current settings. To change AMP
+between stages also set `reset_scaler=True`.
+
+For an existing model, use `TrainingStage.trainable_patterns=("fc.*",)` to
+train only the classifier named `fc`. This also works when `Freeze_model(model_)`
+froze every layer before the first stage. Each pattern must match at least one
+parameter. Supply `reset_optimizer=True` and an `optimizer_factory` that builds
+an optimizer after the runner has set `requires_grad` on the selected parameters.
+Use `FrozenBatchNormModeSetter()` to preserve running
+statistics in frozen BatchNorm layers. The example
+`python -m examples.example_ClassificationCIFAR10 --pretrained` downloads
+ImageNet weights, fits a new head, then fine-tunes the last residual stage.
+For an offline fit run `python -m examples.example_RegressionSupervised`.
+
+### Optuna
+
+Pass a live single-objective trial as `optuna_trial`. Each completed epoch
+reports the stage's selection score once at a zero-based global step.
+The same score drives the plateau schedule, early stopping and model selection.
+
+- Minimize `TrialMetric.MEAN_TRAIN_VALIDATION_LOSS` to average the training and validation
+  epoch means equally. A trial without an explicit metric or stage score uses
+  this objective. It needs a training epoch, so it skips the initial comparison.
+- Minimize `TrialMetric.VALIDATION_LOSS` for validation loss alone.
+- Maximize `TrialMetric.ACCURACY` for validation accuracy. A flat configuration
+  can also select by accuracy without a trial.
+- For a custom metric, omit `trial_metric` and specify the same
+  `monitor` and `minimize` in every stage. For example, use
+  `monitor="accuracy"` and `minimize=False`. Named metrics work in YAML.
+  Supply validation data and a metric that reports the selected name.
+
+Return `result.best_score` for a best-model study. With `load_best_model_at_end=False`
+return `result.history[-1].score` to report the selected last epoch.
+A trial that spans several stages reports each epoch but selects within the
+final stage. For several objectives, omit `optuna_trial` and return the values
+directly to Optuna. Its intermediate reports support one objective.
+
+The pruner determines when to raise `optuna.TrialPruned`. Use a threshold
+pruner for a maximum finite loss. To continue after a nonfinite objective,
+pass `catch=(FloatingPointError,)` to `study.optimize`. Optuna records that
+trial as failed.
+
+The examples `example_ClassificationCIFAR10_HparamOptim.py` and
+`example_mlflow_optuna_cifar10_demo.py` use one local SQLite file per study
+in `testdata/optuna_db`. Each invocation adds trials. Successive halving
+can prune at step 2. A completed trial records the absolute `model_path` in
+its user attributes. Keep its JSON sidecar beside it. With MLflow enabled
+the trial also records `mlflow_ID` and `mlflow_name`.
+
+(mlflow-logging)=
 ## MLflow logging
 
-`mlflow_logging` is true by default. MLflow then writes to the tracking URI of the session: the
-`MLFLOW_TRACKING_URI` variable, or `./mlruns` if it is not set. Set the URI and the experiment
-before training. {func}`~pyTorchAutoForge.api.mlflow.mlflow_api.SetupMlflowTrackingSession` does
-both with a local SQLite database:
+Use `mlflow_logging=False` to run without MLflow. Otherwise set
+`mlflow_tracking_uri` and `mlflow_experiment_name` on the configuration.
+Omit the URI to use the current tracking store. Omitting the experiment name
+uses `Default` even if the caller set another active experiment. For a local
+SQLite database, you can obtain both values with
+{func}`~pyTorchAutoForge.api.mlflow.mlflow_api.SetupMlflowTrackingSession`.
 
 ```python
 from pyTorchAutoForge.api.mlflow import SetupMlflowTrackingSession
@@ -154,24 +292,48 @@ experiment_, tracking_uri_ = SetupMlflowTrackingSession(
     "line-fit",
     database_root_dir=".",
 )
+# Pass mlflow_experiment_name=experiment_.name and mlflow_tracking_uri=tracking_uri_
+# to ModelTrainingManagerConfig.
 ```
 
 Without `database_root_dir`, the database goes under the `SCRATCH` environment variable, or under
-the current folder if `SCRATCH` is not set. `DEBUG_MODE=True` uses the experiment `debug_session`.
-`use_mlflow_remote_server=True` sets the URI to `http://127.0.0.1:<local_port>` instead. To browse
+the current folder if `SCRATCH` is not set. `debug=True` uses the experiment `debug_session`.
+`use_tracking_server=True` sets the URI to `http://127.0.0.1:<server_port>` instead (default port 7500). To browse
 the runs, run `mlflow ui --backend-store-uri <tracking URI>` in a terminal.
 `StartMLflowUI(port=8080)`, imported from `pyTorchAutoForge.api`, returns the child process
 immediately. Set `MLFLOW_BACKEND_STORE_URI` to the store URI before calling it.
 
-During `trainAndValidate`, the trainer starts a new run. If a run was active when the trainer was
-created, the trainer ends that run first. The trainer logs:
+The manager uses `MlflowRunLogger.create_run`. It leaves the caller's active
+run alone. Nested parameters such as `{"head": {"width": 10}}` are logged as
+`head/width`. At each epoch the logger writes these metrics, with the global
+epoch as the step:
 
-- every config field as a parameter, plus the number of parameters and the size of the model;
-- the metrics `lr`, `train_loss`, `validation_loss`, `best_validation_loss` and `num_of_updates`,
-  with the epoch as step;
-- the parameter `checkpoint_best_epoch` at the end.
+- `train/loss`, `valid/loss` and the mean of each loss term as
+  `train/loss_term/<name>` and `valid/loss_term/<name>`.
+- `train/lr` for the first parameter group and `train/learning_rate/<index>`
+  for the others.
+- `train/optimizer_steps`, `train/stage_index` (from zero) and
+  `train/stage_epoch` (from one).
+- `train/best_epoch`, `train/best_score`, and `valid/best_loss` when the stage
+  selects by validation loss.
+- Progress and phase metrics, with the `train/` or `valid/` prefix. A loss term
+  such as `target` has an unweighted mean under `train/loss_term/target` or
+  `valid/loss_term/target`. The combined loss uses `train/loss` or `valid/loss`.
+  Choose unique metric names so each key has one value.
 
-The checkpoints are named after the MLflow run name instead of `modelName`.
+Pass an additional `run_logger=` to the manager for TensorBoard or another
+backend. The model files stay in the local run directory.
+
+For each manager stage, read `stage/0/optimizer`, `stage/0/param_groups/0/lr`,
+`stage/0/num_trainable_parameters` and `stage/0/num_total_parameters` in MLflow.
+Use `stage/1/` for the next stage. The manager reads these values after the
+stage freezes layers, builds the optimizer and restores any checkpoint. The
+first rate is the rate at entry to this attempt. Additional parameter groups use
+`param_groups/1/lr` and higher indices. SGD momentum is recorded when the group
+exposes it. TensorBoard uses the same keys under `params/` with a separate
+text summary for each stage. The epoch series `train/lr` reports the rate
+after the scheduler step. Settings for disabled plateau scheduling, early
+stopping, evaluation samples, augmentation and weight loading are omitted.
 
 ## Run loggers for your own loop
 
@@ -179,7 +341,9 @@ The checkpoints are named after the MLflow run name instead of `modelName`.
 {class}`~pyTorchAutoForge.monitoring.run_loggers.TensorBoardRunLogger` have the same methods:
 `log_run_params`, `log_epoch_data`, and `mark_run_finished`, `mark_run_failed` or
 `mark_run_killed`. {class}`~pyTorchAutoForge.monitoring.run_loggers.CompositeRunLogger` calls each
-method on several loggers. `ModelTrainingManager` does not use these loggers.
+method on every logger. If a backend raises an exception, the other backends still
+receive the event. The composite then raises the first exception. The manager
+accepts these same loggers.
 
 ```python
 from pathlib import Path
@@ -194,30 +358,30 @@ from pyTorchAutoForge.monitoring import (
 )
 
 with TemporaryDirectory() as tmp_dir_:
-    # Keep the MLflow files in the temporary folder.
-    mlflow.set_tracking_uri(Path(tmp_dir_, "mlruns").as_uri())
-
-    with mlflow.start_run() as run_:
-        logger_ = CompositeRunLogger(
-            MlflowRunLogger(),
-            TensorBoardRunLogger(
-                run_context=run_,
-                root_dir=str(Path(tmp_dir_, "tensorboard")),
-            ),
-        )
-        logger_.log_run_params({"initial_lr": 1e-3, "batch_size": 32})
-        for epoch_ in range(3):
-            logger_.log_epoch_data(epoch_num=epoch_,
-                                   train_metrics={"loss": 1.0 / (epoch_ + 1)},
-                                   valid_metrics={"loss": 1.5 / (epoch_ + 1)},
-                                   current_lr=1e-3)
-        logger_.close()
-
-    # Read back the validation loss that MLflow stored for each epoch.
-    history_ = mlflow.MlflowClient().get_metric_history(
-        run_.info.run_id,
-        "valid/loss",
+    # Bind both loggers to the same run without changing the active store.
+    uri_ = Path(tmp_dir_, "mlruns").as_uri()
+    tracking_ = MlflowRunLogger.create_run(uri_, "line-fit")
+    logger_ = CompositeRunLogger(
+        tracking_,
+        TensorBoardRunLogger(
+            run_id=tracking_.run_id,
+            experiment_id=tracking_.experiment_id,
+            root_dir=str(Path(tmp_dir_, "tensorboard")),
+        ),
     )
+    logger_.log_run_params({"initial_lr": 1e-3, "batch_size": 32})
+    for epoch_ in range(3):
+        logger_.log_epoch_data(
+            epoch_num=epoch_,
+            train_metrics={"loss": 1.0 / (epoch_ + 1)},
+            valid_metrics={"loss": 1.5 / (epoch_ + 1)},
+            current_lr=1e-3,
+        )
+    logger_.mark_run_finished()
+
+    # Read back the validation loss from this run's store.
+    client_ = mlflow.MlflowClient(tracking_uri=uri_)
+    history_ = client_.get_metric_history(tracking_.run_id, "valid/loss")
     print([(metric_.step, metric_.value) for metric_ in history_])
 ```
 
@@ -229,8 +393,13 @@ Output:
 
 `log_epoch_data` adds the prefix `train/` or `valid/` to each metric name, and logs `current_lr` as
 `train/lr` and `best_valid_loss` as `valid/best_loss`. It accepts a mapping or an object with an
-`as_dict()` method. Only numbers are logged; a pair of numbers becomes two metrics with the
+`as_dict()` method. It logs numbers and scalar tensors. A pair of numbers becomes two metrics with the
 suffixes `_x` and `_y`. Keys that start with `sample_` are skipped.
+
+For MLflow, choose distinct names that the store accepts, including the split prefix.
+Use `acc_1` for top-one accuracy. If a batch also contains a name such as `acc@1`,
+PTAF sends the valid metrics and raises `ValueError` with the rejected names.
+It never rewrites the keys. A critical logger error still fails the run.
 
 `MlflowRunLogger` logs to the active MLflow run unless you pass `run_id`. Without either, it prints
 a warning and logs nothing. `TensorBoardRunLogger`
@@ -241,8 +410,9 @@ attribute such as an MLflow run. It writes event files to
 ## API reference
 
 - {mod}`pyTorchAutoForge.optimization`: `ModelTrainingManager`, `ModelTrainingManagerConfig`,
-  `TaskType`, `enumOptimizerType`, `FreezeModel`.
-- {mod}`pyTorchAutoForge.monitoring`: `MlflowRunLogger`, `TensorBoardRunLogger`,
+  `TaskType`, `TrialMetric`, `OptimizerType`, `Freeze_model`, `CustomLossFcn`, `TrainingEngine`,
+  `EngineConfig`, `TrainingStep`.
+- {mod}`pyTorchAutoForge.monitoring`: `RunLogger`, `MlflowRunLogger`, `TensorBoardRunLogger`,
   `CompositeRunLogger`, `MetricSplit`.
-- {mod}`pyTorchAutoForge.api.mlflow`: `SetupMlflowTrackingSession`, `RecursiveLogParamsInDict`.
+- {mod}`pyTorchAutoForge.api.mlflow`: `SetupMlflowTrackingSession`, `StartMLflowUI`.
 - {mod}`pyTorchAutoForge.hparams_optim`: Optuna study helpers.

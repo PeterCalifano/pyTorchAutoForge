@@ -19,7 +19,7 @@ Run one file or one test:
 
 ```bash
 python -m pytest tests/model_building/test_poolingBlocks.py -q
-python -m pytest "tests/model_building/test_poolingBlocks.py::test_custom_adaptive_max_on_non_divisible_window"
+python -m pytest "tests/model_building/test_poolingBlocks.py::test_adaptive_max_resizes_when_windows_do_not_divide_input"
 ```
 
 `run_tests.sh` runs pytest with the Python of a conda environment, without activating it. Pass pytest arguments
@@ -35,7 +35,8 @@ after `--`:
 
 ## Tests skipped by default
 
-`tests/conftest.py` skips three groups of tests unless you pass the matching flag:
+`tests/conftest.py` skips slow, GPU and visual cases unless you pass the matching flags. A `-m`
+expression does not change this: `-m slow` still needs `--run-slow`.
 
 | Marker | Flag | Tests |
 | --- | --- | --- |
@@ -54,6 +55,30 @@ this check.
 
 The markers `integration` (tests that span several subpackages) and `export` (model export) only label tests. Select
 them with `-m`, for example `python -m pytest -m export`. The marker `unit` is defined, but no test uses it yet.
+
+(training-checks)=
+## Training checks
+
+The manager tests fine-tune a ResNet-18 head without downloading weights.
+The [spiking example](training_engine.md#train-a-spiking-network) checks full
+and truncated BPTT with Norse and snnTorch. These tests skip when their
+libraries are missing. The test extra includes snnTorch on x86-64.
+The CUDA AMP overflow check needs `--run-slow --run-gpu` and
+`PTAF_RUN_CUDA_INTEGRATION=1`. A CPU result covers neither GPU kernels nor
+the target deployment runtime.
+
+The wheel and the source distribution include `py.typed`. Older modules still
+have partial annotations. For a typed batch, pass a typed `collate_fn` to
+`build_loader`. PyTorch's default collation can change the container type.
+
+After a build, check the archives before you install them:
+
+```bash
+python scripts/check_distribution_contents.py dist/*.whl dist/*.tar.gz
+```
+
+The script reads only the member names. It fails if an archive holds the private
+Telegram configuration or a `*.wip` file, or does not hold exactly one `py.typed`.
 
 ## Tests that need data or network access
 
@@ -96,3 +121,4 @@ any Sphinx warning. After pushes to these branches and to `v*` tags, it publishe
 has `stable/` from `main`, `dev/` from `develop`, and one folder per tagged release whose docs have the version
 switcher. `doc/build_versioned_docs.sh <folder>` builds the same site locally. It reads the `origin/main` and
 `origin/develop` branches; set `PTAF_DOC_STABLE_REF` and `PTAF_DOC_DEV_REF` to build other refs.
+Set `PTAF_DOC_SWITCHER_JSON_URL` to read the version list from another URL.

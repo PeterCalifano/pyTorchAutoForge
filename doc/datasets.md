@@ -67,7 +67,7 @@ print(
 )
 ```
 
-Output, without the progress messages that the dataset and `DataloaderIndex` also print:
+The example prints these values after indexing the images.
 
 ```text
 8 (1, 16, 16) 0.235 [8.0, 8.0, 300.0]
@@ -94,7 +94,9 @@ Output, without the progress messages that the dataset and `DataloaderIndex` als
 - `lbl_vector_data_keys` lists the label keys, as `PTAF_Datakey` values or names. The label vector of a sample
   contains their values in this order.
 - `samples_limit_per_dataset` keeps at most this many samples of each dataset. The default `-1` keeps all.
-- `image_backend` is `"cv2"` (default) or `"pil"`. The PIL backend works only with `convert_rgb_to_grayscale=True`.
+- `image_backend` is `"cv2"` (default) or `"pil"`. Pillow expands palettes to RGB or RGBA
+  and decodes bilevel images to 0 and 255. Set `convert_rgb_to_grayscale=True` for one
+  luminance channel. Single-channel 16-bit images retain their precision.
 - `intensity_scaling_mode="dtype"` (default) divides 8-bit images by 255 and 16-bit images by 65535. `"none"` keeps
   the values, and `"custom"` multiplies them by `intensity_scale_value`.
 
@@ -115,13 +117,21 @@ by 65535 when it returns a sample.
 {py:class}`~pyTorchAutoForge.datasets.DataloaderIndex.DataloaderIndex` holds the loaders that the training manager
 uses.
 
-- `DataloaderIndex(train_loader, valid_loader)` stores both loaders. `testLoader` adds an optional test loader.
-- `DataloaderIndex(train_loader)` splits the dataset of `train_loader` with `split_ratio` (default 0.8) and
-  `split_seed` (default 42). It builds new loaders with the batch size and number of workers of `train_loader`.
-- `split_ratio=(train, valid, test)` also builds a test loader.
+- `DataloaderIndex(train_loader, val_loader)` stores both loaders. `test_loader` adds an optional test loader.
+- `DataloaderIndex(train_loader, split_ratio=0.8, split_seed=33)` partitions a map-style dataset
+  reproducibly. Ten samples give eight for training and two for validation.
+- `split_ratio=(0.6, 0.3, 0.1)` gives six training, three validation and one test sample out of ten.
+  Training and test counts are rounded down from the decimal fractions. For example,
+  `(0.57, 0.14, 0.29)` gives exactly 57, 14 and 29 samples out of 100.
+
+
+Splitting keeps the training loader's batch size, collate function, worker setup and pinning.
+It preserves ordinary random or sequential training order and `drop_last` for training.
+Validation and test use the split order and keep partial batches. For custom samplers,
+batch samplers or iterable datasets, supply the validation loader explicitly.
 
 `getTrainLoader()` and `getValidationLoader()` return the loaders. The test loader is the attribute
-`testingDataLoader`, which is `None` without a test split.
+`test_loader`, which is `None` without a test split.
 
 ## Labels
 
@@ -235,7 +245,7 @@ y_bias_ = Vector1dErrorModel(
     error_type=DistributionType.UNIFORM,
     parameters=UniformParams(low=0.5, high=0.5),
     target_keys=(PTAF_Datakey.CENTRE_OF_FIGURE,),
-    target_indices=(1,),  # index 1 of the centre of figure: y
+    target_indices=(1,),  # index 1 of the center of figure: y
 )
 range_bias_ = Vector1dErrorModel(
     variable_name="range_bias",
@@ -267,33 +277,93 @@ without a shape.
 
 ## Image augmentations
 
-{py:class}`~pyTorchAutoForge.datasets.ImagesAugmentation.ImageAugmentationsHelper` applies kornia augmentations to
-a batch of images and moves the keypoints with the image. It takes an
-{py:class}`~pyTorchAutoForge.datasets.ImagesAugmentation.AugmentationConfig`:
+{py:class}`~pyTorchAutoForge.datasets.ImagesAugmentation.ImageAugmentationsHelper`
+applies a Kornia pipeline to one image batch. Set `data_keys` on
+{py:class}`~pyTorchAutoForge.datasets.ImagesAugmentation.AugmentationConfig` and
+pass the matching inputs in that order. Put the reference image first. Use
+`[DataKey.IMAGE]` for classification, `[DataKey.IMAGE, DataKey.MASK]` for
+segmentation and `[DataKey.IMAGE, DataKey.KEYPOINTS]` for localization.
+Paired images and masks must have the same height and width. A mask keeps
+its `[B, H, W]`, `[B, C, H, W]` or `[B, H, W, C]` layout. The mask uses nearest
+neighbor interpolation on the image grid. Intensity effects apply only to images.
+Keypoints have shape
+`[B, 2]` or `[B, N, 2]`. The transform moves the first two coordinates and
+preserves additional columns such as range.
 
-- `input_data_keys` lists the kornia `DataKey` of each input, for example `[DataKey.IMAGE, DataKey.KEYPOINTS]`. Call
-  the helper with the inputs in this order.
-- The second input holds keypoints with shape `[B, 2]` or `[B, N, 2]`. Columns after the first two are returned
-  unchanged, so a label row `[x, y, range]` works.
-- Images are tensors with shape `[B, C, H, W]` and values in `[0, 1]`. A tensor whose last dimension is 1 or 3 is
-  read as `[B, H, W, C]`. The output images are clipped to `[0, 1]`.
-- Every augmentation has a probability, and all probabilities default to 0: `rotation_aug_prob`,
-  `shift_aug_prob`, `hflip_prob`, `vflip_prob`, `gaussian_noise_aug_prob`, `poisson_shot_noise_aug_prob`,
-  `gaussian_blur_aug_prob`, `brightness_aug_prob`, `contrast_aug_prob` and `softbinarize_aug_prob`. Other fields set
-  their ranges, for example `rotation_angle` and `max_shift_img_fraction`.
-- `return_transform_metadata=True` also returns a `GeometricTransformMetadata` with the 3x3 transform matrix of each
-  sample. Use it to update labels that are not keypoints, such as a direction angle.
+Set `is_torch_layout=True` for channels first and `False` for channels last.
+When `is_torch_layout` is `None`, a last dimension of 1 or 3 means channels last. For a batch
+of grayscale images use `[B, 1, H, W]` or `[B, H, W, 1]`. Every target requires
+one row per image, even with no transforms enabled. Image outputs are BCHW for
+tensors and BHWC for NumPy arrays. For raw unsigned integer images
+set `is_normalized=False` and `enable_auto_input_normalization=True`. For
+floats in [0, 1], set `is_normalized=True`. An `input_normalization_factor`
+of 255 then applies the effects in 8-bit intensity units. The helper clips
+returned images to [0, 1] and respects the caller's gradient context.
+For separate normalization, `ImageNormalization(torch.uint8)` divides by 255 even
+if the sensor returns floating-point counts. Pass `ImageNormalizationCoeff.SOURCE`
+from `pyTorchAutoForge.datasets.ImagesAugmentation` to read each image's own dtype.
 
-The helper does not support NumPy images or batches without keypoints.
+1. Flip, then rotate and translate in one affine warp. `rotation_aug_prob`
+   and `translate_prob` apply independently. A bright run along an edge
+   restricts movement to that edge.
+2. Apply brightness, contrast and soft binarization. The latter compares
+   luminance to a per-image threshold. It repeats the monochrome result on
+   all input channels. Black images stay black.
+3. Apply optical blur.
+4. Sample Poisson counts at the nonnegative intensity and add Gaussian noise.
+
+Set `random_apply_photometric=True` to sample groups from steps 2 to 4.
+`random_apply_minmax=(1, 2)` selects one or two active groups and preserves their
+order. Use `-1` for the maximum to include all available groups in the range.
+Each operation still has its own probability. Geometry always follows its own
+probabilities. `same_on_batch=True` shares the Kornia transform draw across images.
+
+With `check_bright_pixels=True`, `min_num_bright_pixels` sets how many
+bright pixels an image needs, both before Gaussian noise is added and in the
+result. The count is over spatial locations, so a white RGB pixel counts once.
+Each check uses its own brightness threshold:
+
+| Check | Threshold in 8-bit counts |
+| --- | --- |
+| Result after all effects | 1 |
+| Bright pixels along a border, which limit the shift | 2 |
+| Image before Gaussian read noise | 5 |
+
+For normalized input one count is 1/255 of full scale, also when the effects run
+in [0, 1]. If no pixel of an image exceeds the read noise threshold, the check
+before read noise uses five percent of that image's peak instead. Other images
+never change this decision. For Gaussian noise, `same_on_batch` shares the
+sampled standard deviation. Each image still gets its own pixel noise.
+
+Use `return_transform_metadata=True` to get the 3 by 3 matrix for every
+returned image. When batch validation restores an original image it also restores
+the original keypoints and an identity matrix. With `on_invalid_image="discard"`,
+`kept_indices` gives the retained input rows when any images were removed.
+Separate labels and vectors must have one row per input image under `"discard"`.
+The manager selects the same rows for them. The metadata reports `input_batch_size`
+before selection and `batch_size` afterwards. Use `"resample"` to retry only invalid
+rows up to `max_invalid_resample_attempts`. Failure to obtain a valid image raises
+`RuntimeError`. The `"original"` option restores an image without spending a retry.
 
 ## Image and vector augmentations together
 
 {py:class}`~pyTorchAutoForge.datasets.AugmentationsManager.AugmentationsManager` applies the image augmentations
-first, then the vector errors. The image helper receives the first inputs, one per entry of `input_data_keys`. The
+first, then the vector errors. The image helper receives the first inputs, one per entry of `data_keys`. The
 vector helper adds its errors to the input at `target_input_index` (default 1). The manager returns the inputs in
 the same order.
 
-This example flips the images horizontally, which moves the x coordinate of the centre of figure, and adds 10 to the
+To scale a paired target, set `target_scale` and `datakey_to_scale=DataKey.KEYPOINTS`.
+The helper divides the keypoints after geometry changes and before any vector errors.
+Divisors must broadcast without changing the target shape. A float64 divisor from
+NumPy leaves float32 targets in float32 for the loss.
+When you pass the helper or manager to `TrainingStep.paired`, validation without augmentation
+still uses the same units. If you also supply a target scale to the trainer, it must agree.
+Use `return_metadata=False` for the two-tensor interface. The vector helper adds its errors
+out of place, so the input stays unchanged. Set `return_error=True`
+on the vector configuration to return both the result and the error when calling that helper
+directly. A `return_error` argument of the call takes precedence over the configuration.
+
+This example flips the images horizontally, which moves the x coordinate of the center of figure, and adds 10 to the
 range:
 
 ```python
@@ -322,7 +392,7 @@ range_bias_ = Vector1dErrorModel(
 manager_ = AugmentationsManager(
     AugsManagerConfig(
         images_helper_config=AugmentationConfig(
-            input_data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
+            data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
             hflip_prob=1.0,
         ),
         vector_helper_config=Vector1dAugmentationConfig(

@@ -9,12 +9,14 @@ This page lists the generated module pages by area. Sphinx AutoAPI generates the
 ## Runtime and external interfaces
 
 - {mod}`pyTorchAutoForge.api`
+- {mod}`pyTorchAutoForge.api.export`
+- {mod}`pyTorchAutoForge.api.export.model_export`
 - {mod}`pyTorchAutoForge.api.matlab`
 - {mod}`pyTorchAutoForge.api.matlab.TorchModelMATLABwrapper`
 - {mod}`pyTorchAutoForge.api.mlflow`
 - {mod}`pyTorchAutoForge.api.mlflow.mlflow_api`
 - {mod}`pyTorchAutoForge.api.onnx`
-- {mod}`pyTorchAutoForge.api.onnx.ModelHandlerONNx`
+- {mod}`pyTorchAutoForge.api.onnx.OnnxModelHandler`
 - {mod}`pyTorchAutoForge.api.onnx.OnnxRuntimeApi`
 - {mod}`pyTorchAutoForge.api.runtime`
 - {mod}`pyTorchAutoForge.api.runtime.ModelRuntimeApi`
@@ -53,9 +55,11 @@ This page lists the generated module pages by area. Sphinx AutoAPI generates the
 - {mod}`pyTorchAutoForge.evaluation.ModelEvaluator`
 - {mod}`pyTorchAutoForge.evaluation.ModelProfiler`
 - {mod}`pyTorchAutoForge.evaluation.ResultsPlotter`
+- {mod}`pyTorchAutoForge.evaluation.metrics`
 - {mod}`pyTorchAutoForge.evaluation.explainability`
 - {mod}`pyTorchAutoForge.evaluation.explainability.explainer`
 - {mod}`pyTorchAutoForge.evaluation.explainability.groups`
+- {mod}`pyTorchAutoForge.evaluation.explainability.plots`
 - {mod}`pyTorchAutoForge.evaluation.explainability.result`
 
 ## Classical machine learning
@@ -69,30 +73,54 @@ This page lists the generated module pages by area. Sphinx AutoAPI generates the
 - {mod}`pyTorchAutoForge.model_building`
 - {mod}`pyTorchAutoForge.model_building.ModelAssembler`
 - {mod}`pyTorchAutoForge.model_building.ModelAutoBuilder`
-- {mod}`pyTorchAutoForge.model_building.ModelMutator`
+- {mod}`pyTorchAutoForge.model_building.factories.block_factories`
 - {mod}`pyTorchAutoForge.model_building.backbones`
 - {mod}`pyTorchAutoForge.model_building.backbones.base_backbones`
 - {mod}`pyTorchAutoForge.model_building.backbones.efficient_net`
 - {mod}`pyTorchAutoForge.model_building.backbones.image_processing_operators`
 - {mod}`pyTorchAutoForge.model_building.backbones.input_adapters`
 - {mod}`pyTorchAutoForge.model_building.backbones.spatial_features_operators`
+- {mod}`pyTorchAutoForge.model_building.conditioning`
 - {mod}`pyTorchAutoForge.model_building.convolutionalBlocks`
 - {mod}`pyTorchAutoForge.model_building.fullyConnectedBlocks`
 - {mod}`pyTorchAutoForge.model_building.modelBuildingBlocks`
 - {mod}`pyTorchAutoForge.model_building.poolingBlocks`
+- {mod}`pyTorchAutoForge.model_building.sampling2d`
+
+`ActivationType` and `NormalizationLayerType` have no module page. [Model building](../model_building.md) lists their members.
 
 ## Optimization and experiments
 
 - {mod}`pyTorchAutoForge.optimization`
 - {mod}`pyTorchAutoForge.optimization.ModelTrainingManager`
 - {mod}`pyTorchAutoForge.optimization.lossFunctionsClasses`
+- {mod}`pyTorchAutoForge.optimization.training`
+- {mod}`pyTorchAutoForge.optimization.training.checkpoint_records`
+- {mod}`pyTorchAutoForge.optimization.training.engine`
+- {mod}`pyTorchAutoForge.optimization.training.epoch_info`
+- {mod}`pyTorchAutoForge.optimization.training.loaders`
+- {mod}`pyTorchAutoForge.optimization.training.loss_terms`
+- {mod}`pyTorchAutoForge.optimization.training.mode_setters`
+- {mod}`pyTorchAutoForge.optimization.training.model_metadata`
+- {mod}`pyTorchAutoForge.optimization.training.recovery_checkpoints`
+- {mod}`pyTorchAutoForge.optimization.training.run_observers`
+- {mod}`pyTorchAutoForge.optimization.training.sample_requests`
+- {mod}`pyTorchAutoForge.optimization.training.step_protocols`
+- {mod}`pyTorchAutoForge.optimization.training.training_checks`
+- {mod}`pyTorchAutoForge.optimization.training.training_plan`
+- {mod}`pyTorchAutoForge.optimization.training.training_step`
+- {mod}`pyTorchAutoForge.optimization.training.update_policies`
 - {mod}`pyTorchAutoForge.hparams_optim`
-- {mod}`pyTorchAutoForge.hparams_optim.ModelHparamsOptimizer`
 - {mod}`pyTorchAutoForge.hparams_optim.OptunaStudyAnalyzer`
-- {mod}`pyTorchAutoForge.hparams_optim.optuna_auxiliary`
 - {mod}`pyTorchAutoForge.hparams_optim.seedNewOptunaStudy`
 - {mod}`pyTorchAutoForge.monitoring`
+- {mod}`pyTorchAutoForge.monitoring.run_logger_protocol`
 - {mod}`pyTorchAutoForge.monitoring.run_loggers`
+
+## Command line
+
+- {mod}`pyTorchAutoForge.cli`
+- {mod}`pyTorchAutoForge.cli.main`
 
 ## Setup and utilities
 
