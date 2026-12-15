@@ -16,13 +16,19 @@ if TYPE_CHECKING:
     )
     from .LossLandscapeVisualizer import Plot2DlossLandscape
     from .DeviceManager import GetDeviceMulti
-    from .conversion_utils import torch_to_numpy, numpy_to_torch, json2numpy
+    from .conversion_utils import (
+        Rgb_to_grayscale,
+        json2numpy,
+        numpy_to_torch,
+        torch_to_numpy,
+    )
     from .timing_utils import timeit_averaged, timeit_averaged_
     from .argument_parsers import PTAF_training_parser
     from .context_management import _timeout_handler, TimeoutException
 
 # Keep this a literal list: the top-level package parses it to build its lazy exports.
 __all__ = [
+    "Rgb_to_grayscale",
     'GetDevice',  
     'GetDeviceMulti', 
     'Align_batch_dim', 
@@ -43,6 +49,7 @@ __all__ = [
 
 # Say which module defines each public name, so that using one name loads only that module.
 Install_lazy_exports(__name__, {
+    "Rgb_to_grayscale": ".conversion_utils",
     "AddZerosPadding": ".utils",
     "GetSamplesFromDataset": ".utils",
     "getNumOfTrainParams": ".utils",

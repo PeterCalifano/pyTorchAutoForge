@@ -13,12 +13,13 @@ class OptionalDependencyImportWarning(UserWarning):
 
 _SYMBOL_TO_MODULE: dict[str, str] = {
     "Export_model_to_onnx": ".export",
+    "Load_model_export_bundle": ".export",
     "ModelExportBundle": ".export",
     "ModelExportLoader": ".export",
     "ModelExportRequest": ".export",
     "ModelInputSpec": ".export",
     "Parse_model_input_spec": ".export",
-    "ModelHandlerONNx": ".onnx",
+    "OnnxModelHandler": ".onnx",
     "ModelRuntimeApi": ".runtime",
     "DataProcessor": ".tcp",
     "pytcp_server": ".tcp",
@@ -37,6 +38,7 @@ _WARNED_IMPORTS: set[tuple[str, str]] = set()
 
 __all__ = [
     "Export_model_to_onnx",
+    "Load_model_export_bundle",
     "ModelExportBundle",
     "ModelExportLoader",
     "ModelExportRequest",
@@ -44,7 +46,7 @@ __all__ = [
     "Parse_model_input_spec",
     "LoadModel",
     "SaveModel",
-    "ModelHandlerONNx",
+    "OnnxModelHandler",
     "LoadDataset",
     "SaveDataset",
     "StartMLflowUI",

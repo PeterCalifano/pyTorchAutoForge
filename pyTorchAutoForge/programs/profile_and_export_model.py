@@ -1,27 +1,19 @@
-# TODO
+"""Profile one input through a supplied PyTorch model or a converted ONNX graph."""
+
 import argparse as argp
-import os, sys
 import logging
+import sys
+from pathlib import Path
 
-try:
-    import torch
-    from pyTorchAutoForge.evaluation import ModelProfilerHelper
-    from pyTorchAutoForge.api.torch import LoadModel, SaveModel, AutoForgeModuleSaveMode
-    from torch.profiler import profile, record_function, ProfilerActivity
-    from pyTorchAutoForge.utils.argument_parsers import ParseShapeString, ConfigArgumentParser
-    import onnx
-    from onnx2pytorch import ConvertModel as OnnxToTorch
-except ImportError as e:
-    print("Required libraries are not installed. Please install pyTorchAutoForge and its dependencies.")
-    sys.exit(1)
-    
-# Set up logging # TODO use logger to print info
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+import torch
+from torch.profiler import ProfilerActivity
 
-# CLI callable script to load a model, profile it and export to onnx if requested.
-# TODO add support to load config from yml, using ConfigArgumentParser in PTAF
-argparser = argp.ArgumentParser(
-    description="Program to profile a PyTorch/ONNx model and optionally export it to ONNX format and/or torch dynamo traced model.")
+from pyTorchAutoForge.api.torch import AutoForgeModuleSaveMode, LoadModel, SaveModel
+from pyTorchAutoForge.api.torch.torchModulesIO import _Set_evaluation_mode
+from pyTorchAutoForge.evaluation import ModelProfilerHelper
+from pyTorchAutoForge.utils.argument_parsers import ParseShapeString
+
+argparser = argp.ArgumentParser(description=__doc__)
 
 argparser.add_argument(
     '-l', '--library_add',
@@ -32,11 +24,14 @@ argparser.add_argument(
 )
 
 argparser.add_argument(
-    '-i', '--import_module',
-    type=str,
-    nargs='+',
-    default=None,
-    help="One or more import statements to execute before running the script"
+    "--loader",
+    help="Trusted module:function to reconstruct .pth weights, as for ptaf model export-onnx.",
+)
+
+argparser.add_argument(
+    "--factory",
+    help="Trusted module:callable that builds the model for .pth weights with a metadata "
+         "sidecar, as for ptaf model export-onnx.",
 )
 
 argparser.add_argument(
@@ -44,7 +39,7 @@ argparser.add_argument(
     "-p",
     type=str,
     required=True,
-    help="Path to the PyTorch/ONNx model file (.pt, .pth, .onnx).")
+    help="TorchScript (.pt), state dictionary (.pth) or ONNX model (.onnx).")
 
 argparser.add_argument(
     "--onnx_export",
@@ -53,17 +48,35 @@ argparser.add_argument(
     help="Export the model to ONNX format.")
 
 argparser.add_argument(
-    "--traced_export",
+    "--export_program",
     "-t",
     action='store_true',
-    help="Export the model as a traced script using torch dynamo API.")
+    help="Write a torch.export program (.pt2) from the supplied model.")
 
 argparser.add_argument(
     "--shape_input_sample",
     "-s",
     type=ParseShapeString,
     required=True,
-    help="Input tensor shape, comma-separated, e.g. --shape 1,3,224,224")
+    help="Input tensor shape, comma-separated, e.g. --shape_input_sample 1,3,224,224")
+
+argparser.add_argument("--input_name", default="input", help="Name of the single float32 input.")
+argparser.add_argument("--output_name", default="output", help="Name of the model output.")
+
+argparser.add_argument(
+    "--onnx_opset",
+    type=int,
+    default=11,
+    help="ONNX opset to request (default: 11). The saved graph must declare exactly this "
+         "default-domain opset; a different serialized version is an error, never an upgrade.")
+
+argparser.add_argument(
+    "--onnx_backend",
+    type=str,
+    choices=("torchscript", "dynamo"),
+    default="torchscript",
+    help="Explicit ONNX exporter backend (default: 'torchscript', the TorchScript exporter that "
+         "honours opsets below 18). No fallback to another backend is attempted.")
 
 argparser.add_argument("--device",
                     "-d",
@@ -77,10 +90,63 @@ argparser.add_argument(
     action='store_true',
     help="Open the model in Netron for visualization after profiling and export.")
 
-# %% Main program    
-def main():
+def Export_onnx_with_opset(model: "torch.nn.Module",
+                                    input_sample: "torch.Tensor",
+                                    onnx_output_path: str,
+                                    opset_version: int,
+                                    backend: str,
+                                    *,
+                                    io_names: dict[str, list[str]] | None = None,
+                                    dynamic_axes: dict[str, dict[int, str]] | None = None) -> str:
+    """Export with an explicit backend and requested opset; never upgrade silently.
 
-    # Parse command line arguments
+    The shared handler raises ``OnnxOpsetMismatchError`` when the saved graph
+    declares a different default-domain opset (for example the Torch 2.7 dynamo
+    exporter, which writes opset 18, under an opset-11 request). Fallback to
+    another backend is disabled so the selected exporter is the one recorded.
+
+    Args:
+        model: Module to trace.
+        input_sample: One positional input on the model device.
+        onnx_output_path: ONNX file or directory for the handler.
+        opset_version: Required operator set.
+        backend: Explicit exporter, torchscript or dynamo.
+        io_names: Names of the input and output in the graph.
+        dynamic_axes: Loader's symbolic dimensions. An empty mapping fixes all sizes.
+
+    Returns:
+        Path of the validated ONNX file.
+
+    Raises:
+        ValueError: If the backend is unknown.
+        OnnxOpsetMismatchError: If the file declares a different opset.
+
+    Example:
+        >>> import contextlib, io, tempfile, onnx
+        >>> with contextlib.redirect_stdout(io.StringIO()):
+        ...     path = Export_onnx_with_opset(
+        ...         torch.nn.Linear(2, 1).eval(), torch.zeros(1, 2), tempfile.mkdtemp(), 11, "torchscript")
+        >>> path.endswith(".onnx"), onnx.load(path).opset_import[0].version
+        (True, 11)
+    """
+    if backend not in ("torchscript", "dynamo"):
+        raise ValueError(f"Unsupported ONNX backend selection: {backend!r}.")
+    from pyTorchAutoForge.api.onnx import OnnxModelHandler
+
+    onnx_handler = OnnxModelHandler(model=model,
+                                    dummy_input_sample=input_sample,
+                                    opset_version=opset_version,
+                                    onnx_export_path=onnx_output_path)
+    return onnx_handler.export_onnx(
+        backend=backend, fallback_to_torchscript=False, IO_names=io_names, dynamic_axes=dynamic_axes,
+    )
+
+
+# %% Main program
+def main() -> None:
+    """Profile the model and run the requested exports on the specified device."""
+    logging.basicConfig(level=logging.INFO)
+
     args = argparser.parse_args()
 
     # If a custom library is specified, add it to the system path
@@ -90,166 +156,92 @@ def main():
                 sys.path.insert(0, lib_path)
         logging.info(f"Added library paths: {args.library_add}")
 
-    # If import_module is specified, import the module
-    if args.import_module:
-        import importlib
+    path_ = Path(args.model_path)
+    if not path_.is_file():
+        argparser.error(f"Model file does not exist: {path_}")
+    if (args.loader is not None or args.factory is not None) and path_.suffix != ".pth":
+        argparser.error("--loader and --factory are only valid for a .pth state dictionary.")
+    if args.onnx_export and path_.suffix == ".onnx":
+        argparser.error("--onnx_export needs a PyTorch model. The input is already ONNX.")
+    if args.export_program and path_.suffix == ".pt":
+        argparser.error("--export_program needs the original module. Use .pth with --loader for .pt2.")
+    if args.device.startswith("cuda") and not torch.cuda.is_available():
+        argparser.error("CUDA is unavailable. Use --device cpu for CPU profiling.")
 
-        for class_path in args.import_module:
-            module_name, class_name = class_path.rsplit('.', 1)
-            module = importlib.import_module(module_name)
-            cls = getattr(module, class_name)
-            # Inject into globals so Unpickler can find it
-            globals()[class_name] = cls
-            print(f"Registered {class_name} from {module_name} for pickle.")
+    # Replace only the original extension so epoch.v1 and epoch.v2 stay distinct.
+    output_ = path_.parent / "exported_models" / path_.name
+    axes_: dict[str, dict[int, str]] | None = None
+    model_: torch.nn.Module
+    input_: torch.Tensor
+    if path_.suffix != ".pth":
+        input_ = torch.randn(args.shape_input_sample, device=args.device)
+    if path_.suffix == ".pt":
+        model_ = LoadModel(
+            None, path_, AutoForgeModuleSaveMode.TORCHSCRIPT, map_location=args.device,
+        )
+    elif path_.suffix == ".pth":
+        if (args.loader is None) == (args.factory is None):
+            argparser.error(
+                "A state dictionary requires either --loader module:function "
+                "or --factory module:callable."
+            )
+        from pyTorchAutoForge.api.export import (
+            Load_model_export_bundle,
+            ModelExportRequest,
+            ModelInputSpec,
+        )
 
+        # Load .pth files with the same loader function as ptaf model export-onnx.
+        request_ = ModelExportRequest(
+            path_, output_.with_suffix(".onnx"),
+            (ModelInputSpec(args.input_name, "float32", args.shape_input_sample),),
+            output_names=(args.output_name,), device=torch.device(args.device),
+            loader=args.loader, factory=args.factory, opset_version=args.onnx_opset,
+        )
+        bundle_ = Load_model_export_bundle(request_)
+        model_, input_ = bundle_.model, bundle_.sample_inputs[0].to(args.device)
+        axes_ = bundle_.dynamic_axes
+    elif path_.suffix == ".onnx":
+        import onnx
+        from onnx2pytorch import ConvertModel
 
-    # %% Output paths definitions
-    # Get paths from CLI input
-    root_dir_path = os.path.dirname(p=args.model_path)
-    model_filename = os.path.basename(p=args.model_path)
-    model_name_noext = os.path.splitext(model_filename)[0]
-
-    if not os.path.exists(root_dir_path):
-        logging.error(f"Error: specified model path '{args.model_path}' does not exist.")
-        sys.exit(1)
-
-    export_output_path = os.path.join(root_dir_path, "exported_models")
-    traced_output_path = os.path.join(export_output_path, model_name_noext)
-    onnx_output_path = os.path.join(export_output_path, model_name_noext)
-
-    # Imports and overrides
-    try:
-        from pyTorchAutoForge.api.onnx import ModelHandlerONNx
-    except ImportError as e:
-        print("ONNX support in pyTorchAutoForge.api.onnx is not available. Export will be disabled.")
-        args.onnx_export = False
-
-    if not(torch.cuda.is_available()) and args.device.startswith('cuda'):
-        print("CUDA is not available on this system. Switching to CPU.")
-        args.device = 'cpu'
-
-    load_as_traced = False
-    if args.model_path.endswith('.pt'):
-        load_as_traced = True
-
-    # Determine input sample shape
-    input_sample_shape = args.shape_input_sample
-    input_sample = torch.randn(input_sample_shape)
-    
-    # Options recap and printing
-    print("\033[96;1m\033[1m\n-------- Model profiling and export program options --------\033[0m")
-    print(f"\033[96;1m\033[1mModel path:\033[0m {args.model_path}")
-    print(
-        f"\033[96;1m\033[1m\033[96;1m\033[1mONNX export:\033[0m {args.onnx_export}")
-    print(f"\033[96;1m\033[1mTraced export:\033[0m {args.traced_export}")
-    print(f"\033[96;1m\033[1mInput sample shape:\033[0m {input_sample_shape}")
-    print(f"\033[96;1m\033[1mDevice:\033[0m {args.device}")
-    print(f"\033[96;1m\033[1mExport path:\033[0m {onnx_output_path}")
-    print(f"\033[96;1m\033[1mNetron visualization:\033[0m {args.netron}\n\n")
-    
-    # Check if model exist
-    if not os.path.exists(args.model_path):
-        print("\033[91m" + f"Model file '{args.model_path}' does not exist. Please provide a valid model path." + "\033[0m")
-        sys.exit(1)
-
-    # %% Model profiling
-    # Load model
-    if args.model_path.endswith('.onnx'):
-        onnx_model = onnx.load(args.model_path)
-
-        # Convert model to torch using onnx2pytorch package
-        model = OnnxToTorch(onnx_model)
-
-    elif args.model_path.endswith('.pth') or args.model_path.endswith('.pt'):
-
-        # Get model from file
-        model = LoadModel(model=None,
-                          model_filename=args.model_path,
-                          load_as_traced=load_as_traced)
+        model_ = ConvertModel(onnx.load(path_))
     else:
-        raise ValueError(
-            f"\033[91mUnsupported model file format: {args.model_path}. Supported formats are .pt, .pth, and .onnx.\033[0m")
-    model.eval()
-    print("\t--> Model loaded from: ", args.model_path)
+        argparser.error("Expected a .pt, .pth or .onnx model.")
 
-    # Determine activities to profile
-    profile_activities = []
-    profile_activities.append(ProfilerActivity.CPU)
+    # Profile exactly the input shape and device used for export.
+    _Set_evaluation_mode(model_)
+    activities_ = [ProfilerActivity.CPU]
+    if args.device.startswith("cuda"):
+        activities_.append(ProfilerActivity.CUDA)
+    profiler_ = ModelProfilerHelper(
+        model=model_, input_shape_or_sample=input_, device=args.device, activities=tuple(activities_),
+    )
+    profiler_.run_prof()
+    profiler_.make_summary()
 
-    if torch.cuda.is_available() and args.device.startswith('cuda'):
-        profile_activities.append(ProfilerActivity.CUDA)
-
-    # Run model profiler
-    model_profiler = ModelProfilerHelper(model=model,
-                                         input_shape_or_sample=input_sample,
-                                         device=args.device,
-                                         activities=tuple(profile_activities))
-
-    obj_profile = model_profiler.run_prof()
-    model_summary = model_profiler.make_summary()
-
-    # %% Model tracing and export to ONNX
-    try: 
-        if not load_as_traced and args.traced_export:
-            logging.info("Exporting model as TRACED_DINAMO...")
-            SaveModel(model=model,
-                    model_filename=traced_output_path,
-                    save_mode=AutoForgeModuleSaveMode.TRACED_DINAMO,
-                    example_input=input_sample)
-            logging.info(f"Model traced and saved to: {traced_output_path}.pt")
-        else:   
-            logging.info("Model was loaded as a traced model. Skipping tracing...")
-
-    except Exception as e:
-        logging.error(f"Error during model tracing: {e}")
-        load_as_traced = False
-
-
-    onnx_filepath = None
+    # Report the path that was actually written. Never guess a device or format suffix.
+    visualization_ = path_
     try:
-        if args.onnx_export and not args.model_path.endswith('.onnx') and args.onnx_export:
-            # TODO: try to add onnx simply 
+        if args.export_program:
+            visualization_ = SaveModel(
+                model_, output_.with_suffix(".pt2"), AutoForgeModuleSaveMode.EXPORTED_PROGRAM,
+                example_input=input_, target_device=args.device,
+            )
+            logging.info("Saved torch.export program to %s", visualization_)
+        if args.onnx_export:
+            visualization_ = Path(Export_onnx_with_opset(
+                model_, input_, str(output_.with_suffix("")), args.onnx_opset, args.onnx_backend,
+                io_names={"input": [args.input_name], "output": [args.output_name]},
+                dynamic_axes=axes_,
+            ))
+            logging.info("Saved ONNX graph to %s", visualization_)
+    except Exception as error_:
+        logging.error("Model export failed: %s", error_)
+        raise SystemExit(1) from error_
 
-            logging.info("Exporting model to ONNX format...")
-            onnx_handler = ModelHandlerONNx(model=model,
-                                            dummy_input_sample=input_sample,
-                                            opset_version=11,
-                                            onnx_export_path=onnx_output_path)
-            
-            # FIXME: adaptive pooling seems to have export issues and torch_dynamo_export does not work
-            #onnx_filepath = onnx_handler.torch_export()
-            onnx_filepath = onnx_handler.torch_dynamo_export()
-            
-            model_exported_to_onnx = True
-            logging.info(f"Model exported to ONNX format at: {onnx_filepath}")
-        else:
-            model_exported_to_onnx = False
-
-    except Exception as e:
-        print("\033[91m" + f"Error during ONNX export: {e}" + "\033[0m")
-        onnx_filepath = None
-        model_exported_to_onnx = False
-
-    # %% Open netron diagram
     if args.netron:
-        try:
-            import netron
-            logging.info("Generating and opening Netron diagram...")
-            if model_exported_to_onnx and onnx_filepath is not None:
-                netron_filepath = onnx_filepath
-
-            elif load_as_traced or args.traced_export:
-                netron_filepath = traced_output_path + ".pt"
-
-            else:
-                raise ValueError(
-                    f"\033[91mNo model available for Netron visualization. Please export the model to ONNX or trace it.\033[0m")
-
-            model_profiler.make_netron_diagram(model_path=netron_filepath)
-        
-        except ImportError:
-            print("\033[91m" + "Netron is not installed. Please install it to visualize the model." + "\033[0m")
-
+        profiler_.make_netron_diagram(model_path=str(visualization_))
 
 
 if __name__ == "__main__":

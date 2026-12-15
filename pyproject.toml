@@ -87,7 +87,9 @@ explain = [
 ]
 test = [
     "coverage[toml]",
+    "snntorch>=0.9; platform_machine == 'x86_64'",
     "pytest-cov",
+    "ruff",
 ]
 docs = [
     "sphinx",
@@ -96,6 +98,17 @@ docs = [
     "sphinx-autoapi",
     "sphinx-copybutton",
     "sphinx-design",
+]
+
+[tool.hatch.build]
+exclude = [
+    "/pyTorchAutoForge/api/telegram/bot_token_private.json",
+    # Non-runtime work-in-progress assets stay in the checkout, never in distributions.
+    "*.wip",
+    "/pyTorchAutoForge/**/.deprecated/**",
+    "/pyTorchAutoForge/**/.experimental.py",
+    # Keep lint settings in the source archive, outside the installed package.
+    "/pyTorchAutoForge/optimization/training/ruff.toml",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -109,13 +122,13 @@ python_functions = ["test_*", "*test", "test*", "Test*"]
 addopts = """--ignore=lib/
              --maxfail=10
              -raxs
-             --disable-warnings 
+             --disable-warnings
            """
 console_output_style = "count"
 markers = [
     "unit: fast test with no external service, large dataset, GPU, or long-running export requirement",
     "integration: test spanning multiple subsystems or external-style runtime behavior",
-    "slow: test intentionally excluded from default runs unless --run-slow is passed",
+    "slow: expensive integration, skipped unless --run-slow is passed",
     "gpu: test requiring a usable CUDA runtime, excluded unless --run-gpu is passed",
     "visual: plotting or visual-inspection-oriented test, excluded unless --run-visual is passed",
     "export: model export or runtime-serialization test",
@@ -123,7 +136,6 @@ markers = [
 
 # Specify folders to ignore
 norecursedirs = ["*deprecated*", "*data", "*cache", "**/site-packages", "dist", "build"]
-collect_ignore = ["**/*deprecated*"]
 
 # Adding additional pytest configurations if necessary
 # For example, you could set configuration for logging
@@ -141,6 +153,14 @@ show_missing = true
 
 [tool.coverage.html]
 directory = "coverage_html_report"
+
+[tool.ruff]
+# Skip the same scratch files as the old flake8 call.
+extend-exclude = [".deprecated", ".experimental.py"]
+
+[tool.ruff.lint]
+# Fail on syntax errors and undefined names, as the flake8 check did.
+select = ["E9", "F63", "F7", "F82"]
 
 #mypy configuration
 [tool.mypy]
@@ -182,4 +202,17 @@ raw-options = { local_scheme = "no-local-version" }
 version-file = "_version.py"
 
 [tool.hatch.build.targets.sdist]
-only-include = ["pyTorchAutoForge", "conda_install.sh", "environment.yml", "examples/example_*", "README.md", "LICENSE", "pyproject.toml", "_version.py"]
+# Keep the release examples in the source archive. Hatch treats only-include entries as literal paths.
+include = [
+    "/pyTorchAutoForge/**",
+    "/conda_install.sh",
+    "/environment.yml",
+    "/examples/example_*.py",
+    "/README.md",
+    "/LICENSE",
+    "/pyproject.toml",
+    "/_version.py",
+]
+
+[tool.hatch.build.targets.sdist.force-include]
+"pyTorchAutoForge/optimization/training/ruff.toml" = "pyTorchAutoForge/optimization/training/ruff.toml"

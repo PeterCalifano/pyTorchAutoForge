@@ -1,234 +1,133 @@
-import kornia.augmentation as K
-from logging import warning
-from warnings import warn
+"""Sample shot noise and additive read noise in image intensity units."""
+
+import math
 from typing import Any
-from collections.abc import Sequence
 
-try:
-    import kornia
-    from kornia.augmentation import AugmentationSequential
-    import kornia.augmentation as K
-    import kornia.geometry as KG
-    from kornia import augmentation as kornia_aug
-    from kornia.constants import DataKey
-    from kornia.augmentation import IntensityAugmentationBase2D, GeometricAugmentationBase2D
-
-    has_kornia = True
-
-except ImportError:
-    has_kornia = False
-
-from typing import Literal, TypeAlias
 import torch
-import torch.nn.functional as F
-from torch import nn, Tensor
-from abc import ABC, abstractmethod
-from dataclasses import dataclass
-import numpy as np
-from numpy.typing import NDArray
-from enum import Enum
-import colorama
-from torchvision import transforms
-from pyTorchAutoForge.utils.conversion_utils import torch_to_numpy, numpy_to_torch
-from pyTorchAutoForge.datasets.AugmentationsBaseClasses import AugsBaseClass
+from kornia.augmentation import IntensityAugmentationBase2D
 
 
 class PoissonShotNoise(IntensityAugmentationBase2D):
-    """
-    Applies Poisson shot noise to a batch of images.
-
-    This module simulates photon shot noise, where the variance of the noise 
-    is proportional to the pixel intensity. The noise is applied to a random 
-    subset of the batch based on the specified probability.
+    """Sample pixel counts with conditional mean and variance equal to the rate.
 
     Args:
-        probability (float): Probability of applying Poisson noise to each image in the batch.
-
-    Attributes:
-        probability (float): Probability of applying Poisson noise to each 
-            image in the batch.
-
-    Example:
-        >>> noise = PoissonShotNoise(probability=0.5)
-        >>> noisy_images = noise(images)
+        p: Probability of applying shot noise to each image.
     """
 
-    def __init__(self, probability: float = 0.0):
-        super().__init__(p=probability)
+    def __init__(self, p: float = 0.0) -> None:
+        super().__init__(p=p)
 
-    def apply_transform(self,
-                        input: torch.Tensor,
-                        params: dict[str, torch.Tensor],
-                        flags: dict[str, Any],
-                        transform: torch.Tensor | None = None) -> torch.Tensor:
-        """
-        Applies Poisson shot noise to the input batch of images.
+    def apply_transform(
+        self,
+        input: torch.Tensor,
+        params: dict[str, torch.Tensor],
+        flags: dict[str, Any],
+        transform: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Sample detected counts after the intensity and optical transforms."""
+        # Dimming can fall below black. The draw already includes the signal.
+        return torch.poisson(input.clamp_min(0))
 
-        Args:
-            x (torch.Tensor | tuple[torch.Tensor]): Input images as a tensor or tuple of tensors.
-            labels (torch.Tensor | tuple[torch.Tensor] | None, optional): Optional labels associated with the images.
 
-        Returns:
-            torch.Tensor | tuple[torch.Tensor, ...]: Images with Poisson shot noise applied, or a tuple containing such images.
+def _Has_bright_pixels(
+    images: torch.Tensor, minimum: int, threshold: float, *, adapt_if_dim: bool = False,
+) -> torch.Tensor:
+    """Check each image for enough distinct bright pixel locations.
 
-        """
-        # Randomly sample a boolean mask to index batch size
-        B = input.shape[0]
-        device, dtype = input.device, input.dtype
+    Args:
+        images: Floating point images in BCHW layout.
+        minimum: Number of locations required above the threshold.
+        threshold: Minimum intensity in the current image units.
+        adapt_if_dim: For read noise, use five percent of an image's peak when
+            none of its pixels exceed the specified threshold.
 
-        # Pixel value is the variance of the Photon Shot Noise (higher where brighter).
-        # Therefore, the mean rate parameter mu is equal to the DN at the specific pixel.
-        photon_shot_noise = torch.poisson(input)
-
-        # Sum noise to the original images
-        return input + photon_shot_noise
-
-    def generate_parameters(self,
-                            shape: tuple[int, ...]) -> dict:
-        return {}  # Not needed for this kind of noise
-
-    def compute_transformation(self, input: torch.Tensor, params: dict, flags: dict) -> torch.Tensor:
-        return torch.empty(0)  # Not used in IntensityAugmentationBase2D
+    Returns:
+        One Boolean per image. A bright location in several channels counts once.
+    """
+    # Count locations before clipping. Negative intensities will become black.
+    intensity_ = images.amax(dim=1).flatten(1)
+    cutoff_: float | torch.Tensor = threshold
+    if adapt_if_dim:
+        peak_ = intensity_.amax(dim=1, keepdim=True).clamp_min(0)
+        cutoff_ = torch.where(peak_ <= threshold, 0.05 * peak_, threshold)
+    return (intensity_ > cutoff_).sum(dim=1) >= minimum
 
 
 class RandomGaussianNoiseVariableSigma(IntensityAugmentationBase2D):
-    """
-    Applies per-sample Gaussian noise with variable sigma.
-    This augmentation adds Gaussian noise to each sample in a batch, where the standard deviation (sigma) can be a scalar, a (min, max) tuple for random sampling, or a per-sample array/tensor. The noise is applied to each sample with a specified probability.
+    """Add Gaussian read noise with a fixed or uniformly sampled standard deviation.
 
     Args:
-        sigma_noise (float or tuple[float, float]): Standard deviation of the Gaussian noise. Can be a scalar
-            or a tuple specifying the (min, max) range for random sampling per sample.
-        gaussian_noise_aug_prob (float, optional): Probability of applying noise to each sample. Defaults to 0.5.
+        std: A fixed nonnegative standard deviation, as in Kornia
+            ``RandomGaussianNoise(std=)``, or nondecreasing limits ``(low, high)``
+            to draw one deviation per image.
+        p: Probability of adding noise to each image.
+        skip_dark_images: Skip images with too little foreground.
+        min_num_bright_pixels: Minimum number of bright pixel locations.
+        bright_pixel_threshold: Threshold in image units. If an image never
+            exceeds it, use five percent of that image's peak.
 
-    Example:
-        >>> aug = RandomGaussianNoiseVariableSigma(sigma_noise=(0.1, 0.5), gaussian_noise_aug_prob=0.7)
-        >>> noisy_imgs = aug(images)
+    Raises:
+        ValueError: A noise range or validation limit is invalid.
     """
 
-    def __init__(self,
-                 sigma_noise: int | float | tuple[float | int, float | int],
-                 gaussian_noise_aug_prob: float = 0.5,
-                 keep_scalar_sigma_fixed: bool = False,
-                 enable_img_validation_mode: bool = True,
-                 validation_min_num_bright_pixels: int = 50,
-                 validation_pixel_threshold: float = 5.0):
+    def __init__(
+        self,
+        std: float | tuple[float, float],
+        p: float = 0.5,
+        skip_dark_images: bool = True,
+        min_num_bright_pixels: int = 50,
+        bright_pixel_threshold: float = 5.0,
+    ) -> None:
+        super().__init__(p=p)
 
-        # Init superclass
-        super().__init__(p=gaussian_noise_aug_prob)
-
-        # Store parameters
-        self.sigma_gaussian_noise_dn = sigma_noise
-        self.keep_scalar_sigma_fixed: bool = keep_scalar_sigma_fixed
-
-        self.enable_img_validation_mode: bool = enable_img_validation_mode
-        self.validation_min_num_bright_pixels: int = validation_min_num_bright_pixels
-
-        # Pixel intensity threshold to consider a pixel "bright"
-        self.validation_pixel_threshold: float | Tensor = validation_pixel_threshold
-
-        # Initialization checks on sigma values
-        if isinstance(self.sigma_gaussian_noise_dn, (tuple, list)):
-            if len(self.sigma_gaussian_noise_dn) != 2:
-                raise ValueError(
-                    f'Invalid sigma_noise tuple length. Expected 2 got {len(self.sigma_gaussian_noise_dn)}')
-            if self.sigma_gaussian_noise_dn[0] < 0 or self.sigma_gaussian_noise_dn[1] < 0:
-                raise ValueError(
-                    'Sigma noise values must be non-negative.')
-            if self.sigma_gaussian_noise_dn[0] >= self.sigma_gaussian_noise_dn[1]:
-                raise ValueError(
-                    'Invalid sigma noise range. Minimum must be less than maximum.')
-            # Cast to tuple to ensure immutability
-            self.sigma_gaussian_noise_dn = tuple(
-                self.sigma_gaussian_noise_dn)  # type:ignore
-
-        elif isinstance(self.sigma_gaussian_noise_dn, (int, float)):
-            if self.sigma_gaussian_noise_dn < 0:
-                raise ValueError('Sigma noise value must be non-negative.')
-            # Cast to float
-            self.sigma_gaussian_noise_dn = float(self.sigma_gaussian_noise_dn)
-
+        # Reject a nonfinite deviation before it can corrupt the whole batch.
+        values_ = std if isinstance(std, (tuple, list)) else (std,)
+        if not all(
+            isinstance(value_, (int, float)) and not isinstance(value_, bool)
+            and math.isfinite(value_) and value_ >= 0 for value_ in values_
+        ):
+            raise ValueError("std requires finite nonnegative numbers.")
+        self.sigma_gaussian_noise_dn: float | tuple[float, float]
+        if isinstance(std, (tuple, list)):
+            if len(std) != 2 or std[0] > std[1]:
+                raise ValueError("Use two nondecreasing limits for std.")
+            self.sigma_gaussian_noise_dn = (float(std[0]), float(std[1]))
         else:
-            raise TypeError(
-                f'Invalid sigma_noise value. Expected int, float or tuple[float | int, float | int] got {type(self.sigma_gaussian_noise_dn)}')
+            self.sigma_gaussian_noise_dn = float(std)
 
-    def apply_transform(self,
-                        input: torch.Tensor,
-                        params: dict[str, torch.Tensor],
-                        flags: dict[str, Any],
-                        transform: torch.Tensor | None = None) -> torch.Tensor:
+        # Keep foreground detection independent of the other images in the batch.
+        if type(min_num_bright_pixels) is not int or min_num_bright_pixels < 0:
+            raise ValueError("min_num_bright_pixels requires a nonnegative integer.")
+        if not math.isfinite(bright_pixel_threshold) or bright_pixel_threshold < 0:
+            raise ValueError("bright_pixel_threshold must be finite and nonnegative.")
+        self.skip_dark_images = skip_dark_images
+        self.min_num_bright_pixels = min_num_bright_pixels
+        self.bright_pixel_threshold = bright_pixel_threshold
 
-        # Expect BCHW
+    def apply_transform(
+        self, input: torch.Tensor, params: dict[str, torch.Tensor], flags: dict[str, Any],
+        transform: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Draw noise in the input precision and preserve rows with too little signal."""
         if input.ndim != 4:
-            raise ValueError(
-                f"Expected 4D BCHW, got shape {tuple(input.shape)}")
+            raise ValueError(f"Expected BCHW images, got {tuple(input.shape)}.")
 
-        B, C, H, W = input.shape
-        device = input.device
-
-        # Determine sigma per sample
-        sigma_val = self.sigma_gaussian_noise_dn
-
-        if isinstance(sigma_val, (tuple, list)):
-            # Get min-max values
-            min_s, max_s = sigma_val
-
-            # Do uniform sampling per sample
-            sigma_array = (max_s - min_s) * \
-                torch.rand(B, device=device) + min_s
-
-        elif isinstance(sigma_val, (float, int)):
-
-            if self.keep_scalar_sigma_fixed:
-                # Use same assigned sigma as fixed value
-                sigma_array = torch.full((B,), float(sigma_val), device=device)
-
-            else:
-                # Randomize using interval [0, sigma_val]
-                sigma_array = (sigma_val * torch.rand(B, device=device))
+        # Use a single draw for the deviation when the Kornia batch shares parameters.
+        limits_ = self.sigma_gaussian_noise_dn
+        low_, high_ = limits_ if isinstance(limits_, tuple) else (limits_, limits_)
+        count_ = 1 if self.same_on_batch else input.shape[0]
+        if low_ == high_:
+            sigma_ = torch.full((count_,), low_, device=input.device)
         else:
-            raise TypeError(
-                f'Invalid sigma_noise value. Expected int, float or tuple[float | int, float | int] got {type(sigma_val)}')
+            sigma_ = low_ + (high_ - low_) * torch.rand(count_, device=input.device)
 
-        # If validation mode, check image content first. Set sigma to zero for those entries before applying
-        if self.enable_img_validation_mode:
+        # A dark frame must not pass the subsequent image check just because of noise.
+        if self.skip_dark_images:
+            valid_ = _Has_bright_pixels(
+                input, self.min_num_bright_pixels, self.bright_pixel_threshold,
+                adapt_if_dim=True,
+            )
+            sigma_ = sigma_ * valid_
 
-            # Check threshold validity (auto-correct based on maximum value in images)
-            max_img_value = input.abs().max()
-            flat_input = input.abs().reshape(B, -1)
-
-            if self.validation_pixel_threshold >= max_img_value:
-
-                print(f"{colorama.Fore.LIGHTYELLOW_EX}WARNING: validation_pixel_threshold ({self.validation_pixel_threshold}) is greater than or equal to the maximum image pixel value ({max_img_value}). Adjusting threshold it automatically to 0.05 * median of max per sample: {self.validation_pixel_threshold}.{colorama.Style.RESET_ALL}")
-
-                # Get max per sample
-                max_per_sample = flat_input.max(dim=1).values
-
-                # Compute as 0.05 of median of max image values
-                validation_pixel_threshold_ = 0.05 * max_per_sample
-            else:
-                # Use the configured scalar threshold for all samples
-                validation_pixel_threshold_ = torch.full((B,),
-                                                         float(
-                    self.validation_pixel_threshold),
-                    device=input.device,
-                    dtype=flat_input.dtype,
-                )
-
-            # Count number of bright pixels per image in batch
-            is_pixel_bright_count_mask = flat_input.gt(validation_pixel_threshold_.view(
-                B, 1)).sum(dim=1)  # Get count of bright pixels per image
-
-            # Determine valid images mask
-            # Get bool mask where >= min_bright pixels shapes as (B,)
-            is_valid_mask = is_pixel_bright_count_mask.ge(
-                self.validation_min_num_bright_pixels)
-
-            # Set sigma to zero for invalid images by multiplying with bool mask
-            sigma_array = sigma_array * is_valid_mask.to(sigma_array.dtype)
-
-        # Sample image noise and apply to input batch
-        sigma_array = sigma_array.view(B, 1, 1, 1)
-        noise = torch.randn_like(input) * sigma_array
-
-        return input + noise
+        # Match the image precision so AMP does not promote the entire batch.
+        return input + torch.randn_like(input) * sigma_.to(input.dtype).view(-1, 1, 1, 1)

@@ -1,172 +1,140 @@
+"""Check image transformations, paired labels and optional device behavior."""
+
 import os
-import torch
-from pyTorchAutoForge.datasets.ImagesAugmentation import (
-    PoissonShotNoise,
-    RandomGaussianNoiseVariableSigma,
-    BorderAwareRandomAffine,
-    RandomSoftBinarizeImage,
-)
-import pytest
-import matplotlib.pyplot as plt
-from pyTorchAutoForge.datasets import ImagesLabelsCachedDataset, AugmentationConfig, ImageAugmentationsHelper
-from pyTorchAutoForge.utils.conversion_utils import torch_to_numpy, numpy_to_torch
-from tests.helpers import CudaIsUsable, RequireCudaUsable
-import numpy as np
+from dataclasses import replace
+from pathlib import Path
 from time import perf_counter
-import PIL
+from typing import Literal, cast
+
+import kornia.augmentation as K
+import matplotlib.pyplot as plt
+import numpy as np
+import pytest
+import torch
 from kornia.constants import DataKey
+from PIL import Image
 
-# Helper functions
-def _should_show_plots() -> bool:
-    """Enable interactive plot display only when explicitly requested."""
-    return os.getenv("PTAF_ENABLE_TEST_PLOTS") == "1" and plt.get_backend().lower() != "agg"
-
-
-def _load_sample_images(max_num: int = 5):  # -> list[Any]:
-    # Load images in samples_imgs folder
-    import os
-    test_data_path = os.path.dirname(__file__)
-    sample_imgs_path = os.path.join(
-        test_data_path, "..", ".test_samples/test_images")
-
-    sample_imgs = os.listdir(sample_imgs_path)
-
-    # Apply random shuffling of sample_imgs
-    np.random.shuffle(sample_imgs)
-
-    images = []
-    for idx, img_file in enumerate(sample_imgs):
-        if idx >= max_num:
-            break
-
-        img_path = os.path.join(sample_imgs_path, img_file)
-        images.append(np.array(PIL.Image.open(img_path).convert("L")))
-
-    assert len(images) > 0, "No images found in the sample_imgs folder."
-    assert all(isinstance(img, np.ndarray)
-               for img in images), "All images should be NumPy arrays."
-
-    return images
+from pyTorchAutoForge.datasets import AugmentationConfig, ImageAugmentationsHelper
+from pyTorchAutoForge.datasets.ImagesAugmentation import ImageNormalization, ImageNormalizationCoeff
+from pyTorchAutoForge.datasets.noise_models.GeometricAugs import BorderAwareRandomAffine
+from pyTorchAutoForge.datasets.noise_models.IntensityAugs import RandomSoftBinarizeImage
+from pyTorchAutoForge.datasets.noise_models.NoiseErrorsAugs import RandomGaussianNoiseVariableSigma
+from tests.helpers import CudaIsUsable, RequireCudaUsable
 
 
-def _assert_module_device(module, device: torch.device) -> None:
-    """Helper function to assert that a nn.Module is on a specific device"""
-    for name, param in module.named_parameters(recurse=False):
-        assert param.device.type == device.type, (
-            f"{module.__class__.__name__}.{name} on {param.device}, expected {device}."
-        )
-
-    for name, buf in module.named_buffers(recurse=False):
-        assert buf.device.type == device.type, (
-            f"{module.__class__.__name__}.{name} on {buf.device}, expected {device}."
-        )
-
-    mod_device = getattr(module, "device", None)
-    if isinstance(mod_device, torch.device):
-        assert mod_device.type == device.type, (
-            f"{module.__class__.__name__}.device is {mod_device}, expected {device}."
-        )
-
-    param_gen = getattr(module, "_param_generator", None)
-    if param_gen is not None:
-        gen_device = getattr(param_gen, "device", None)
-        if isinstance(gen_device, torch.device):
-            assert gen_device.type == device.type, (
-                f"{module.__class__.__name__}._param_generator.device is {gen_device}, expected {device}."
-            )
+def _Load_grayscale_images() -> np.ndarray:
+    """Load a repeatable grayscale batch for the three headless plot checks."""
+    folder_ = Path(__file__).parent.parent / ".test_samples" / "test_images"
+    images_ = []
+    for path_ in sorted(folder_.glob("*.png"))[:5]:
+        # Match the coordinate system of the test keypoints before batching.
+        with Image.open(path_) as image_:
+            gray_ = image_.convert("L").resize((1024, 1024), Image.Resampling.LANCZOS)
+            images_.append(np.asarray(gray_))
+    return np.stack(images_)
 
 
-def _assert_helper_modules_on_device(augs_helper: ImageAugmentationsHelper,
-                                     device: torch.device,
-                                     ) -> None:
-    """Helper function to assert that modules loaded in ImageAugmentationsHelper are on a specific device"""
-    if augs_helper.kornia_augs_module is not None:
-        for module in augs_helper.kornia_augs_module.children():
-            _assert_module_device(module, device)
-
-    if augs_helper.torchvision_augs_module is not None:
-        for module in augs_helper.torchvision_augs_module.children():
-            _assert_module_device(module, device)
+def _Assert_device(helper: ImageAugmentationsHelper, device: torch.device) -> None:
+    """Check all registered parameters and buffers through the public module interface."""
+    for tensor_ in (*helper.parameters(), *helper.buffers()):
+        assert tensor_.device.type == device.type
 
 
-def _time_augmentation_helper(augs_helper: ImageAugmentationsHelper,
-                              images: torch.Tensor,
-                              labels: torch.Tensor,
-                              num_iters: int = 100,
-                              ) -> tuple[float, float]:
-    """Helper function to time execution of ImageAugmentationsHelper forward pass (compare cpu vs gpu)"""
+def _Time_augmentation_helper(
+    helper: ImageAugmentationsHelper, images: torch.Tensor, labels: torch.Tensor, iterations: int,
+) -> float:
+    """Measure elapsed time after warming both CPU and device kernels."""
     for _ in range(3):
-        augs_helper(images, labels)
+        helper(images, labels)
 
-    if images.device.type == "cuda":
-        torch.cuda.synchronize()
-
-    start = perf_counter()
-    for _ in range(num_iters):
-        augs_helper(images, labels)
-
-    if images.device.type == "cuda":
-        torch.cuda.synchronize()
-
-    return perf_counter() - start, (perf_counter() - start) / num_iters
-
-# %% Augmentation modules-specific tests
+    # Count completed device operations, excluding asynchronous warmup work.
+    if images.is_cuda:
+        torch.cuda.synchronize(images.device)
+    start_ = perf_counter()
+    for _ in range(iterations):
+        helper(images, labels)
+    if images.is_cuda:
+        torch.cuda.synchronize(images.device)
+    return perf_counter() - start_
 
 
-def test_random_gaussian_noise_variable_sigma_no_noise():
-    # gaussian_noise_aug_prob=0 ⇒ output equals input
-    x = torch.randn(5, 3, 4, 4)
-    out = RandomGaussianNoiseVariableSigma(
-        sigma_noise=2.0, gaussian_noise_aug_prob=0.0
-    )(x)
-    assert torch.allclose(out, x)
+@pytest.mark.parametrize(("sigma", "probability"), [(2.0, 0.0), (0.0, 1.0)])
+def test_zero_probability_or_deviation_preserves_pixels(sigma: float, probability: float) -> None:
+    """Disable the noise source by either of its two physical controls."""
+    pixels_ = torch.tensor([[[[0.0, 0.5, 1.0]]]])
+    add_noise_ = RandomGaussianNoiseVariableSigma(
+        std=sigma, p=probability,
+    )
+    torch.testing.assert_close(add_noise_(pixels_), pixels_)
 
 
-def test_random_gaussian_noise_variable_sigma_zero_sigma():
-    # sigma_noise=0 & prob=1 ⇒ output equals input
-    x = torch.randn(2, 1, 3, 3)
-    out = RandomGaussianNoiseVariableSigma(
-        sigma_noise=0.0, gaussian_noise_aug_prob=1.0
-    )(x)
-    assert torch.allclose(out, x)
-
-
-def test_random_gaussian_noise_variable_sigma_shape_dtype():
-    # shape and dtype preserved
-    x = torch.randn(7, 2, 5, 5, dtype=torch.float32)
-    out = RandomGaussianNoiseVariableSigma(
-        sigma_noise=(0.1, 0.5), gaussian_noise_aug_prob=1.0
-    )(x)
-    assert out.shape == x.shape
-    assert out.dtype == x.dtype
-
-
-def test_random_gaussian_noise_validation_filters_dark_images():
-    # Validation should zero sigma for images without enough bright pixels
+@pytest.mark.parametrize("std", [2.0, (2.0, 2.0)])
+def test_scalar_or_equal_limits_give_a_fixed_noise_deviation(
+    std: float | tuple[float, float],
+) -> None:
+    """Measure a deviation of 2 over 40,000 pixels. The estimate's relative error is near 0.4%."""
     torch.manual_seed(0)
-    bright_img = torch.full((1, 1, 24, 24), 10.0)
-    dark_img = torch.zeros((1, 1, 24, 24))
-    half_img = torch.zeros((1, 1, 24, 24))
+    image_ = torch.zeros(1, 1, 200, 200)
+    noise_ = RandomGaussianNoiseVariableSigma(std=std, p=1.0, skip_dark_images=False)(image_)
+    assert noise_.std().item() == pytest.approx(2.0, rel=0.03)
 
-    # Add some content in half_img
-    half_img[0, 0, 4:8, 9:17] = 1.0
 
-    x = torch.cat([bright_img, dark_img, half_img], dim=0)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_gaussian_noise_preserves_precision(dtype: torch.dtype) -> None:
+    """Keep the original image precision when drawing a per-image deviation."""
+    signal_ = torch.ones(3, 1, 5, 5, dtype=dtype)
+    noisy_ = RandomGaussianNoiseVariableSigma(
+        std=(0.1, 0.5), p=1.0, skip_dark_images=False,
+    )(signal_)
+    assert noisy_.shape == signal_.shape and noisy_.dtype == dtype
+    assert torch.isfinite(noisy_).all() and torch.any(noisy_ != signal_)
 
-    aug = RandomGaussianNoiseVariableSigma(sigma_noise=1.0,
-                                           gaussian_noise_aug_prob=1.0,
-                                           keep_scalar_sigma_fixed=True,
-                                           enable_img_validation_mode=True,
-                                           validation_min_num_bright_pixels=10,
-                                           validation_pixel_threshold=15.0,  # Force auto-adjust branch
-                                           )
 
-    out = aug(x)
+def test_gaussian_noise_threshold_depends_only_on_the_current_image() -> None:
+    """Recognize dim foreground regardless of the other images in the batch."""
+    # The first and last rows have four bright pixels. A single white RGB
+    # location is still one pixel. Negative intensities clip to black.
+    images_ = torch.zeros(4, 3, 5, 6)
+    images_[0, :, 1:3, 1:3] = 1.0
+    images_[1, :, 2, 1] = 1.0
+    images_[2] = -20.0
+    images_[3, 0, 1:3, 1:3] = 20.0
+    noise_ = RandomGaussianNoiseVariableSigma(
+        std=1.0, p=1.0,
+        skip_dark_images=True, min_num_bright_pixels=4,
+        bright_pixel_threshold=5.0,
+    )
+    torch.manual_seed(0)
+    changed_ = (noise_(images_) != images_).flatten(1).any(1)
+    assert changed_.tolist() == [True, False, False, True]
 
-    # Noise applied only to the bright image; dark image remains unchanged
-    assert not torch.allclose(out[0], x[0])
-    assert torch.allclose(out[1], x[1])
-    assert not torch.allclose(out[2], x[2])
+    # Reject a nonfinite deviation before corrupting any training input.
+    for sigma_ in (float("nan"), float("inf"), (0.0, float("inf"))):
+        with pytest.raises(ValueError, match="std"):
+            RandomGaussianNoiseVariableSigma(std=sigma_, p=1.0)
+
+
+@pytest.mark.parametrize("scale", [1.0, 255.0])
+def test_bright_pixels_and_border_constraints_share_image_units(scale: float) -> None:
+    """Keep the same two lines in normalized and 8-bit intensity units."""
+    # One white RGB location fails a two-pixel minimum. The left border line
+    # must stay fixed. A quarter turn takes the interior line at x=3 to y=3.
+    images_ = torch.zeros(3, 3, 16, 16)
+    images_[0, :, 8, 8] = 1
+    images_[1, :, 2:14, 0] = 1
+    images_[2, :, 2:14, 3] = 1
+    transform_ = ImageAugmentationsHelper(AugmentationConfig(
+        data_keys=[DataKey.IMAGE], rotation_aug_prob=1.0, rotation_angle=(90.0, 90.0),
+        is_torch_layout=True, is_normalized=True, input_normalization_factor=scale,
+        check_bright_pixels=True, min_num_bright_pixels=2,
+        on_invalid_image="discard",
+    ))
+    results_, metadata_ = transform_(images_, return_transform_metadata=True)
+    expected_ = torch.zeros(2, 3, 16, 16)
+    expected_[0, :, 2:14, 0] = 1
+    expected_[1, :, 3, 2:14] = 1
+    torch.testing.assert_close(results_[0], expected_, atol=3e-6, rtol=0.0)
+    torch.testing.assert_close(metadata_.kept_indices, torch.tensor([1, 2]))
 
 
 def test_detect_border_crossing_white_masks():
@@ -186,381 +154,204 @@ def test_detect_border_crossing_white_masks():
     imgs[3, 0, 2:8, 0] = 255.0
 
     crossing_type, vertical, horizontal = BorderAwareRandomAffine.Detect_border_crossing(
-        imgs, num_pix_detect=4, intensity_threshold_uint8=7.0)
+        imgs, min_run_length=4, intensity_threshold=7.0)
 
     assert crossing_type.tolist() == [0, 1, 2, 3]
     assert vertical.squeeze(-1).tolist() == [False, True, False, True]
     assert horizontal.squeeze(-1).tolist() == [False, False, True, True]
 
-# %% Integrated tests
+
+def test_border_affine_blocks_rotation_of_a_unit_range_image_without_a_threshold() -> None:
+    # A half-bright run of 12 pixels on the left border of an image in [0, 1] is a
+    # crossing, so the quarter turn is dropped and the image comes back unchanged.
+    images_ = torch.zeros(1, 1, 16, 16)
+    images_[0, 0, 2:14, 0] = 0.5
+    affine_ = BorderAwareRandomAffine(K.RandomAffine(degrees=(90.0, 90.0), p=1.0))
+
+    torch.testing.assert_close(affine_(images_), images_, atol=1e-5, rtol=0.0)
 
 
-@pytest.mark.integration
-@pytest.mark.slow
-@pytest.mark.visual
-def test_synthetic_mask_augmentation():
-
-    augs_datakey = [DataKey.IMAGE, DataKey.KEYPOINTS]
-    lbl_datakey = DataKey.KEYPOINTS
-
-    cfg = AugmentationConfig(
-        max_shift_img_fraction=(0.5, 0.5),
-        input_data_keys=augs_datakey,
-        shift_aug_prob=0.35,
-        is_normalized=False,
-        rotation_angle=(-180, 180),
-        rotation_aug_prob=1.0,
-        sigma_gaussian_noise_dn=15,
-        gaussian_noise_aug_prob=1.0,
-        gaussian_blur_aug_prob=1.0,
-        softbinarize_aug_prob=0.5,
-        softbinarize_thr_quantile=0.005,
-        softbinarize_blending_factor_minmax=(0.3, 0.7),
-        is_torch_layout=False,
-        min_max_brightness_factor=(0.6, 1.2),
-        min_max_contrast_factor=(0.6, 1.2),
-        brightness_aug_prob=1.0,
-        contrast_aug_prob=1.0,
-        input_normalization_factor=255.0,
-        enable_auto_input_normalization=True,
-        device='cuda' if CudaIsUsable() else 'cpu'
-    )
-
-    augs_helper = ImageAugmentationsHelper(cfg)
-
-    # Create a batch of 4 random grayscale images and simple point labels
-    batch_size = 6
-    imgs = np.zeros((batch_size, 1024, 1024, 1), dtype=np.uint8)
-    center = (512, 512)
-    radius = 200
-
-    for i in range(batch_size):
-        # Random grayscale color between 0 and 255
-        color_gray = np.random.randint(low=0, high=256)
-        # Draw a white disk in the center of each grayscale image
-        y, x = np.ogrid[:1024, :1024]
-        # Asymmetric ellipse radii
-        radius_x = radius
-        radius_y = radius // 2
-        # Create an axis‐aligned elliptical mask
-        mask = ((x - center[0])**2 / radius_x**2 +
-                (y - center[1])**2 / radius_y**2) <= 1
-        imgs[i, mask] = color_gray
-
-    lbls = np.tile(np.array([[512, 512]]), (batch_size, 1))
-    out_imgs, out_lbls = augs_helper(
-        numpy_to_torch(imgs), numpy_to_torch(lbls))
-    out_imgs = torch_to_numpy(out_imgs.permute(0, 2, 3, 1))
-    out_lbls = torch_to_numpy(out_lbls)
-
-    # Plot inputs and outputs in a 2×batch_size grid
-    fig, axs = plt.subplots(2, batch_size, figsize=(4*batch_size, 8))
-    test_name = "Synthetic mask augs"
-
-    # Set figure name
-    fig.suptitle(test_name, fontsize=16)
-
-    for i in range(batch_size):
-        # Input
-        axs[0, i].imshow(imgs[i], cmap='gray')
-        axs[0, i].scatter(lbls[i, 0], lbls[i, 1], c='r', s=20)
-        axs[0, i].set_title(f"Input {i}")
-        axs[0, i].axis('off')
-        # Output (rescale if needed)
-        disp = out_imgs[i]
-
-        if cfg.is_normalized or cfg.enable_auto_input_normalization:
-            disp = (disp * 255).astype(np.uint8)
-        else:
-            disp = disp.astype(np.uint8)
-
-        axs[1, i].imshow(disp, cmap='gray')
-        axs[1, i].scatter(out_lbls[i, 0], out_lbls[i, 1], c='r', s=20)
-        axs[1, i].set_title(f"Output {i}")
-        axs[1, i].axis('off')
-
-    plt.tight_layout()
-    if _should_show_plots():
-        plt.show()
-    plt.close()
-
-
-@pytest.mark.integration
-@pytest.mark.slow
-@pytest.mark.visual
-def test_sample_images_augmentation():
-    # Load sample images
-    imgs = _load_sample_images()
-
-    # Zero out everything that is below 1
-    for i in range(len(imgs)):
-        imgs[i][imgs[i] < 1] = 0
-
-    # Make all images of same type and size
-    resolution = (1024, 1024)
-    imgs = [np.array(PIL.Image.fromarray(img).resize(
-        resolution, resample=PIL.Image.LANCZOS)) for img in imgs]
-
-    # Downscale to uint8 if larger
-    for i in range(len(imgs)):
-        if imgs[i].dtype != np.uint8 and imgs[i].max() >= 255:
-            imgs[i] = (imgs[i] / 255.0).astype(np.uint8)
-
-        elif imgs[i].dtype != np.uint8:
-            imgs[i] = imgs[i].astype(np.uint8)
-
-    # Convert to batch numpy array
-    batch_size = len(imgs)
-    imgs = np.stack(imgs, axis=0)
-
-    # Define augmentation helper
-    augs_datakey = [DataKey.IMAGE, DataKey.KEYPOINTS]
-    lbl_datakey = DataKey.KEYPOINTS
-
-    cfg = AugmentationConfig(max_shift_img_fraction=(0.5, 0.5),
-                             input_data_keys=augs_datakey,
-                             shift_aug_prob=0.35,
-                             is_normalized=False,
-                             rotation_angle=(-180, 180),
-                             rotation_aug_prob=1.0,
-                             sigma_gaussian_noise_dn=15,
-                             gaussian_noise_aug_prob=1.0,
-                             gaussian_blur_aug_prob=1.0,
-                             softbinarize_aug_prob=0.5,
-                             softbinarize_thr_quantile=0.01,
-                             softbinarize_blending_factor_minmax=(0.3, 0.7),
-                             is_torch_layout=False,
-                             min_max_brightness_factor=(0.6, 1.2),
-                             min_max_contrast_factor=(0.6, 1.2),
-                             brightness_aug_prob=1.0,
-                             contrast_aug_prob=1.0,
-                             input_normalization_factor=255.0,
-                             enable_auto_input_normalization=True,
-                             enable_batch_validation_check=True,
-                             device='cuda' if CudaIsUsable() else 'cpu'
-                             )
-
-    augs_helper = ImageAugmentationsHelper(cfg)
-
-    # Apply augs and plot
-    lbls = np.tile(
-        np.array([resolution[0] / 2, resolution[1] / 2]), (batch_size, 1))
-
-    num_trials = 10
-
-    for idTrial in range(num_trials):
-
-        out_imgs, out_lbls = augs_helper(numpy_to_torch(
-            imgs, dtype=torch.float32), numpy_to_torch(lbls, dtype=torch.float32))
-        out_imgs = torch_to_numpy(out_imgs.permute(0, 2, 3, 1))
-        out_lbls = torch_to_numpy(out_lbls)
-
-        # Plot inputs and outputs in a 2×batch_size grid
-        fig, axs = plt.subplots(2, batch_size, figsize=(4*batch_size, 8))
-        test_name = "Sample images augmentation (full module)"
-        # Set figure name
-        fig.suptitle(test_name, fontsize=16)
-
-        for i in range(batch_size):
-            # Input
-            axs[0, i].imshow(imgs[i], cmap='gray')
-            axs[0, i].scatter(lbls[i, 0], lbls[i, 1], c='r', s=20)
-            axs[0, i].set_title(f"Input {i}")
-            axs[0, i].axis('off')
-            # Output (rescale if needed)
-            disp = out_imgs[i]
-
-            if cfg.is_normalized or cfg.enable_auto_input_normalization:
-                disp = (disp * 255).astype(np.uint8)
-            else:
-                disp = disp.astype(np.uint8)
-
-            axs[1, i].imshow(disp, cmap='gray')
-            axs[1, i].scatter(out_lbls[i, 0], out_lbls[i, 1], c='r', s=20)
-            axs[1, i].set_title(f"Output {i}")
-            axs[1, i].axis('off')
-
-        plt.tight_layout()
-        # plt.pause(2)
-        if _should_show_plots():
+def _Plot_augmented_images(
+    title: str, images: np.ndarray, outputs: np.ndarray,
+    points: np.ndarray | None = None, moved: np.ndarray | None = None,
+) -> None:
+    """Show grayscale image pairs on a common scale with their own keypoints."""
+    figure_, axes_ = plt.subplots(2, len(images), figsize=(4 * len(images), 8), squeeze=False)
+    figure_.suptitle(title)
+    try:
+        # Keep the pixel coordinates of each row on the image they describe.
+        for row_, (batch_, labels_) in enumerate(((images, points), (outputs, moved))):
+            for axis_, index_ in zip(axes_[row_], range(len(images)), strict=True):
+                axis_.imshow(batch_[index_], cmap="gray", vmin=0, vmax=255)
+                if labels_ is not None:
+                    xy_ = labels_[index_].reshape(-1, 2)
+                    axis_.scatter(xy_[:, 0], xy_[:, 1], c="r", s=20)
+                axis_.axis("off")
+        figure_.tight_layout()
+        if os.getenv("PTAF_ENABLE_TEST_PLOTS") == "1" and plt.get_backend().lower() != "agg":
             plt.show()
-        plt.close()
+    finally:
+        plt.close(figure_)
+
+
+@pytest.mark.integration
+@pytest.mark.slow
+@pytest.mark.visual
+@pytest.mark.parametrize("synthetic", [True, False], ids=["ellipses", "sample-images"])
+def test_all_effects_keep_shapes_and_range_on_tensor_and_numpy(synthetic: bool) -> None:
+    """Exercise all effects on tensor ellipses and on grayscale NumPy images."""
+    # Vary intensity across the batch without changing the ellipse center.
+    if synthetic:
+        y_, x_ = np.ogrid[:1024, :1024]
+        ellipse_ = ((x_ - 512) / 200) ** 2 + ((y_ - 512) / 100) ** 2 <= 1
+        images_ = np.array([25, 50, 100, 150, 200, 250], np.uint8)[:, None, None] * ellipse_
+    else:
+        images_ = _Load_grayscale_images()
+    points_ = np.tile(np.array([512, 512], dtype=np.float32), (len(images_), 1))
+
+    # Use a fixed draw so a failed visual check is reproducible.
+    torch.manual_seed(11)
+    helper_ = ImageAugmentationsHelper(AugmentationConfig(
+        data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
+        max_translate_fraction=(0.5, 0.5), translate_prob=0.35,
+        rotation_angle=(-180, 180), rotation_aug_prob=1.0,
+        sigma_gaussian_noise_dn=(0.0, 15.0), gaussian_noise_aug_prob=1.0,
+        gaussian_blur_aug_prob=1.0, softbinarize_aug_prob=0.5,
+        softbinarize_thr_quantile=0.005 if synthetic else 0.01,
+        min_max_brightness_factor=(0.6, 1.2), brightness_aug_prob=1.0,
+        min_max_contrast_factor=(0.6, 1.2), contrast_aug_prob=1.0,
+        is_torch_layout=False, is_normalized=False, input_normalization_factor=255.0,
+        enable_auto_input_normalization=True, check_bright_pixels=not synthetic,
+        device="cuda" if CudaIsUsable() else "cpu",
+    ))
+
+    # Compare both return layouts on the same display grid.
+    if synthetic:
+        result_, xy_ = helper_(torch.from_numpy(images_[..., None]), torch.from_numpy(points_))
+        outputs_, moved_ = result_[:, 0].cpu().numpy(), xy_.cpu().numpy()
+    else:
+        result_, moved_ = helper_(images_[..., None], points_)
+        outputs_ = result_[..., 0]
+    assert outputs_.shape == images_.shape and moved_.shape == points_.shape
+    assert np.isfinite(moved_).all() and 0 <= outputs_.min() <= outputs_.max() <= 1
+    _Plot_augmented_images("Augmented images", images_, outputs_ * 255, points_, moved_)
 
 
 @pytest.mark.visual
-def test_random_softbinarize_only_sample_images_with_viz():
-    # Load sample images
-    np.random.seed(0)
+def test_soft_binarization_on_sample_images() -> None:
+    """Check that the foreground changes before comparing the two renders."""
     torch.manual_seed(0)
-    imgs = _load_sample_images()
+    images_ = _Load_grayscale_images()
+    images_[images_ < 2] = 0
 
-    # Make all images of same type and size
-    resolution = (1024, 1024)
-    imgs = [np.array(PIL.Image.fromarray(img).resize(
-        resolution, resample=PIL.Image.LANCZOS)) for img in imgs]
-
-    # Downscale to uint8 if larger
-    for i in range(len(imgs)):
-        if imgs[i].dtype != np.uint8 and imgs[i].max() >= 255:
-            imgs[i] = (imgs[i] / 255.0).astype(np.uint8)
-
-        elif imgs[i].dtype != np.uint8:
-            imgs[i] = imgs[i].astype(np.uint8)
-
-    # Convert to batch numpy array
-    batch_size = len(imgs)
-    imgs = np.stack(imgs, axis=0)
-
-    # Zero out everything that is below 2
-    imgs[imgs < 2] = 0
-
-    imgs_t = numpy_to_torch(imgs, dtype=torch.float32)
-    if imgs_t.ndim == 3:
-        imgs_t = imgs_t.unsqueeze(1)
-
-    aug = RandomSoftBinarizeImage(
-        aug_prob=1.0,
-        masking_quantile=0.01,
-        blending_factor_minmax=(0.1, 0.9),
-    )
-
-    out_imgs = aug(imgs_t)
-
-    assert out_imgs.shape == imgs_t.shape
-    assert out_imgs.dtype == imgs_t.dtype
-    per_sample_delta = (
-        out_imgs - imgs_t).abs().view(batch_size, -1).max(dim=1).values
-    assert torch.any(per_sample_delta > 0)
-
-    out_imgs = torch_to_numpy(out_imgs)
-    if out_imgs.ndim == 4:
-        out_imgs = out_imgs[:, 0, :, :]
-
-    fig, axs = plt.subplots(2, batch_size, figsize=(4 * batch_size, 8))
-    test_name = "RandomSoftBinarizeImage only (sample images)"
-    fig.suptitle(test_name, fontsize=16)
-
-    for i in range(batch_size):
-        # Input
-        axs[0, i].imshow(imgs[i], cmap='gray')
-        axs[0, i].set_title(f"Input {i}")
-        axs[0, i].axis('off')
-
-        # Output
-        disp = out_imgs[i]
-        if disp.max() <= 1.0:
-            disp = (disp * 255).astype(np.uint8)
-        else:
-            disp = disp.astype(np.uint8)
-
-        axs[1, i].imshow(disp, cmap='gray')
-        axs[1, i].set_title(f"SoftBinarize {i}")
-        axs[1, i].axis('off')
-
-    plt.tight_layout()
-    if _should_show_plots():
-        plt.show()
-    plt.close()
+    # Keep the black background out of the foreground quantile.
+    pixels_ = torch.from_numpy(images_).float().unsqueeze(1)
+    outputs_ = RandomSoftBinarizeImage(
+        aug_prob=1.0, masking_quantile=0.01, blending_factor_minmax=(0.1, 0.9),
+    )(pixels_)
+    assert outputs_.shape == pixels_.shape and outputs_.dtype == pixels_.dtype
+    assert torch.isfinite(outputs_).all() and torch.any(outputs_ != pixels_)
+    _Plot_augmented_images("Soft binarization", images_, outputs_[:, 0].numpy())
 
 
 @pytest.mark.integration
 @pytest.mark.visual
-def test_AugmentationSequential():
-    from kornia.augmentation import AugmentationSequential, RandomAffine, RandomHorizontalFlip
-    from kornia.constants import DataKey
+def test_horizontal_flip_of_a_mask_and_two_points() -> None:
+    """Move the leftmost column to the right while keeping both point heights."""
+    images_ = _Load_grayscale_images()[1:2]
+    points_ = np.array([[[0.0, 16.0], [750.0, 610.0]]], dtype=np.float32)
+    masks_ = np.zeros_like(images_, dtype=bool)
+    masks_[0, 16, 0] = masks_[0, 610, 750] = True
 
-    # Get sample image
-    imgs = _load_sample_images()
-
-    data_augmentation_module = AugmentationSequential(
-        RandomAffine(degrees=0.0,
-                     translate=(0.4, 0.4),
-                     p=1.0,
-                     keepdim=True),
-        RandomHorizontalFlip(p=1.0),
+    # Check the public pipeline including its type conversions for paired inputs.
+    helper_ = ImageAugmentationsHelper(AugmentationConfig(
         data_keys=[DataKey.IMAGE, DataKey.MASK, DataKey.KEYPOINTS],
-        same_on_batch=False
-    )
+        is_torch_layout=False, is_normalized=False, enable_auto_input_normalization=True,
+        hflip_prob=1.0,
+    ))
+    outputs_, flipped_, moved_ = helper_(images_[..., None], masks_, points_)
+    assert flipped_.dtype == bool
+    assert np.argwhere(flipped_).tolist() == [[0, 16, 1023], [0, 610, 273]]
+    np.testing.assert_allclose(moved_, [[[1023, 16], [273, 610]]])
+    _Plot_augmented_images("Horizontal flip", images_, outputs_[..., 0] * 255, points_, moved_)
 
-    def augment_data_batch(*inputs: torch.Tensor) -> tuple[torch.Tensor, ...]:
 
-        # Apply augmentations
-        outputs = data_augmentation_module(*inputs)
-        return outputs
+def test_flips_keep_numpy_masks_images_and_points_aligned() -> None:
+    """Flip a rectangle around both axes without swapping height and channels."""
+    # Give each point a distinct class and a range that geometry must preserve.
+    images_ = np.zeros((2, 7, 9, 1), dtype=np.float32)
+    images_[0, 2, 1, 0] = images_[1, 6, 8, 0] = 1
+    masks_ = np.zeros_like(images_, dtype=np.uint8)
+    masks_[0, 2, 1, 0], masks_[1, 6, 8, 0] = 5, 11
+    points_ = np.array([[1, 2, 7], [8, 6, 9]], dtype=np.float32)
+    helper_ = ImageAugmentationsHelper(AugmentationConfig(
+        data_keys=[DataKey.IMAGE, DataKey.MASK, DataKey.KEYPOINTS],
+        is_torch_layout=False, hflip_prob=1.0, vflip_prob=1.0,
+    ))
 
-    img = imgs[1]
-    image_tensor = numpy_to_torch(img, dtype=torch.float32)
-    bin_mask = image_tensor > 0.5  # Example binary mask
-    keypoints = torch.tensor(
-        # Example keypoints
-        [[512, 512], [750, 750]], dtype=torch.float32)  # Note that kornia uses the points in the (N,2) format (assuming 1 image!)
+    # The last column moves to x=0 and the last row moves to y=0.
+    flipped_, classes_, moved_ = helper_(images_, masks_, points_)
+    assert np.argwhere(flipped_).tolist() == [[0, 4, 7, 0], [1, 0, 0, 0]]
+    assert classes_.shape == (2, 7, 9, 1) and classes_.dtype == np.uint8
+    assert np.argwhere(classes_).tolist() == [[0, 4, 7, 0], [1, 0, 0, 0]]
+    assert classes_[0, 4, 7, 0] == 5 and classes_[1, 0, 0, 0] == 11
+    np.testing.assert_allclose(moved_, [[7, 4, 7], [0, 0, 9]], atol=1e-6)
 
-    augmented_image, bin_mask, aug_keypoints = augment_data_batch(
-        image_tensor, bin_mask, keypoints)
 
-    # Show image and transformed image
-    import matplotlib.pyplot as plt
+def test_affine_uses_the_same_pixel_centers_for_image_and_mask() -> None:
+    """Rotate a rectangular image using corner-aligned sampling for both inputs."""
+    helper_ = ImageAugmentationsHelper(AugmentationConfig(
+        data_keys=[DataKey.IMAGE, DataKey.MASK],
+        is_torch_layout=True, affine_align_corners=True,
+        rotation_angle=(30.0, 30.0), rotation_aug_prob=1.0,
+    ))
+    image_ = torch.zeros(1, 1, 3, 9)
+    image_[0, 0, 2, 0] = 1
+    mask_ = torch.zeros(1, 3, 9, dtype=torch.long)
+    mask_[0, 2, 0] = 19
 
-    # Convert tensors to numpy arrays for display
-    orig_img = img
-    aug_img = augmented_image.squeeze().detach().cpu().numpy()
+    # About (4, 1), the upper left samples (0.036, 2.134). Its nearest class is 19.
+    rotated_, classes_ = helper_(image_, mask_)
+    assert float(rotated_[0, 0, 0, 0]) == pytest.approx(0.835, abs=1e-3)
+    assert classes_[0, 0, 0] == 19
 
-    if aug_img.ndim == 3 and aug_img.shape[0] in [1, 3]:
-        # Move channel to last if needed
-        aug_img = np.transpose(aug_img, (1, 2, 0))
 
-    if orig_img.ndim == 3 and orig_img.shape[2] == 1:
-        orig_img = orig_img.squeeze(-1)
+def test_class_index_masks_keep_their_rank_when_restoring_dark_rows() -> None:
+    """Restore the second label with its source image after the flip."""
+    # Keep one bright row. The second image fails the intensity check.
+    images_ = torch.zeros(2, 1, 7, 9)
+    images_[0, 0, 2, 1] = 1
+    masks_ = torch.zeros(2, 7, 9, dtype=torch.long)
+    masks_[0, 2, 1], masks_[1, 6, 8] = 5, 11
+    helper_ = ImageAugmentationsHelper(AugmentationConfig(
+        data_keys=[DataKey.IMAGE, DataKey.MASK],
+        is_torch_layout=True, hflip_prob=1.0, input_normalization_factor=255.0,
+        check_bright_pixels=True, min_num_bright_pixels=1,
+        on_invalid_image="original",
+    ))
 
-    if aug_img.ndim == 3 and aug_img.shape[2] == 1:
-        aug_img = aug_img.squeeze(-1)
+    # A class-index loss needs a long target with no channel axis.
+    flipped_, classes_ = helper_(images_, masks_)
+    assert flipped_.nonzero().tolist() == [[0, 0, 2, 7]]
+    assert classes_.shape == (2, 7, 9) and classes_.dtype == torch.long
+    assert classes_.nonzero().tolist() == [[0, 2, 7], [1, 6, 8]]
+    assert classes_[0, 2, 7] == 5 and classes_[1, 6, 8] == 11
+    with pytest.raises(ValueError, match="mask.*spatial"):
+        helper_(images_, masks_[:, :5, :])
 
-    fig, axs = plt.subplots(1, 2, figsize=(8, 4))
-    # Plot original image
-    axs[0].imshow(orig_img, cmap='gray')
-    axs[0].set_title("Original Image")
-    axs[0].axis('off')
-
-    # Plot original point
-    axs[0].scatter(keypoints[0, 0].item(), keypoints[0, 0].item(),
-                   c='r', s=40, label='Original Point')
-    axs[0].scatter(keypoints[1, 1].item(), keypoints[1, 1].item(),
-                   c='g', s=40, label='Original Point 2')
-
-    # Plot augmented image
-    axs[1].imshow(aug_img, cmap='gray')
-    axs[1].set_title("Augmented Image")
-    axs[1].axis('off')
-
-    # Plot transformed point if available
-    aug_point = aug_keypoints.detach().cpu().numpy()
-    axs[1].scatter(keypoints[0, 0].item(), keypoints[0, 1].item(),
-                   c='r', s=40, label='Original Point 1')
-    axs[1].scatter(keypoints[1, 0].item(), keypoints[1, 1].item(),
-                   c='g', s=40, label='Original Point 2')
-
-    axs[1].scatter(aug_point[0, 0], aug_point[0, 1], c='r', s=40,
-                   label='Transformed Point 1', marker='x')
-    axs[1].scatter(aug_point[1, 0], aug_point[1, 1], c='g',
-                   s=40, label='Transformed Point 2', marker='x')
-
-    plt.tight_layout()
-    if _should_show_plots():
-        plt.show()
-    plt.close()
 
 # Chain parametrize to test combinations
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
-@pytest.mark.parametrize("shift_aug_prob", [0, 1])
+@pytest.mark.parametrize("translate_prob", [0, 1])
 @pytest.mark.parametrize("rotation_aug_prob", [0, 1])
 @pytest.mark.parametrize("gaussian_noise_aug_prob", [0, 1])
 @pytest.mark.parametrize("gaussian_blur_aug_prob", [0, 1])
 @pytest.mark.parametrize("brightness_aug_prob", [0, 1])
 @pytest.mark.parametrize("contrast_aug_prob", [0, 1])
 def test_augmentation_helper_preserves_device(device,
-                                              shift_aug_prob,
+                                              translate_prob,
                                               rotation_aug_prob,
                                               gaussian_noise_aug_prob,
                                               gaussian_blur_aug_prob,
@@ -572,9 +363,9 @@ def test_augmentation_helper_preserves_device(device,
 
     # Create a minimal configuration for the augmentations helper.
     cfg = AugmentationConfig(
-        max_shift_img_fraction=(0.8, 0.8),
-        input_data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
-        shift_aug_prob=shift_aug_prob,
+        max_translate_fraction=(0.8, 0.8),
+        data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
+        translate_prob=translate_prob,
         is_normalized=False,
         rotation_angle=(-10, 10),
         rotation_aug_prob=rotation_aug_prob,
@@ -584,7 +375,7 @@ def test_augmentation_helper_preserves_device(device,
         softbinarize_aug_prob=0.5,
         softbinarize_thr_quantile=0.01,
         softbinarize_blending_factor_minmax=(0.3, 0.7),
-        is_torch_layout=False,
+        is_torch_layout=True,
         min_max_brightness_factor=(1.0, 1.0),
         min_max_contrast_factor=(1.0, 1.0),
         brightness_aug_prob=brightness_aug_prob,
@@ -597,7 +388,7 @@ def test_augmentation_helper_preserves_device(device,
     augs_helper = ImageAugmentationsHelper(cfg)
 
     device_t = torch.device(device)
-    _assert_helper_modules_on_device(augs_helper, device_t)
+    _Assert_device(augs_helper, device_t)
 
     # Create dummy inputs on the target device
     x = torch.randn(1, 1, 64, 64, device=device)
@@ -606,25 +397,26 @@ def test_augmentation_helper_preserves_device(device,
     out_img, out_lbl = augs_helper(x, lbl)
 
     # Verify that outputs remain on the target device
+    assert out_img.shape == (1, 1, 64, 64)
     assert out_img.device.type == device
     assert out_lbl.device.type == device
-    _assert_helper_modules_on_device(augs_helper, device_t)
+    _Assert_device(augs_helper, device_t)
 
 
 @pytest.mark.gpu
 @pytest.mark.slow
-def test_augmentation_helper_timing_cpu_vs_cuda():
-    """Test execution time cpu vs cuda for augmentations helper"""
+def test_augmentation_helper_timing_cpu_vs_cuda() -> None:
+    """Time the same paired augmentation on CPU and CUDA."""
     RequireCudaUsable()
     num_iters_ = 500
-    cfg_kwargs = dict(
-        max_shift_img_fraction=(0.2, 0.2),
-        input_data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
-        shift_aug_prob=1.0,
+    config_ = AugmentationConfig(
+        max_translate_fraction=(0.2, 0.2),
+        data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
+        translate_prob=1.0,
         is_normalized=True,
         rotation_angle=(-10, 10),
         rotation_aug_prob=1.0,
-        sigma_gaussian_noise_dn=0.2,
+        sigma_gaussian_noise_dn=(0.0, 0.2),
         gaussian_noise_aug_prob=1.0,
         gaussian_blur_aug_prob=1.0,
         softbinarize_aug_prob=1.0,
@@ -639,504 +431,255 @@ def test_augmentation_helper_timing_cpu_vs_cuda():
         enable_auto_input_normalization=False,
     )
 
-    cpu_helper = ImageAugmentationsHelper(
-        AugmentationConfig(**cfg_kwargs)).to("cpu")
-    cuda_helper = ImageAugmentationsHelper(
-        AugmentationConfig(**cfg_kwargs)).to("cuda")
-
-    batch_size = 64
-    x_cpu = torch.rand(batch_size, 1, 256, 256, device="cpu")
-    lbl_cpu = torch.tensor(
-        [[128, 128]], dtype=torch.float32).repeat(batch_size, 1)
-
-    x_cuda = x_cpu.to("cuda")
-    lbl_cuda = lbl_cpu.to("cuda")
-
-    cpu_time_total, cpu_time_avg = _time_augmentation_helper(
-        cpu_helper, x_cpu, lbl_cpu, num_iters=num_iters_)
-    cuda_time_total, cuda_time_avg = _time_augmentation_helper(
-        cuda_helper, x_cuda, lbl_cuda, num_iters=num_iters_)
-
-    assert cpu_time_total > 0.0
-    assert cuda_time_total > 0.0
-    print(
-        f"ImageAugmentationsHelper timing - cpu: {cpu_time_total:.4f}s, cuda: {cuda_time_total:.4f}s"
-    )
-    print(
-        f"ImageAugmentationsHelper timing avg. per call - cpu: {cpu_time_avg:.4f}s, cuda avg: {cuda_time_avg:.4f}s")
-
-def test_zero_augs_input_unchanged():
-    device = 'cpu'
-    cfg = AugmentationConfig(
-        max_shift_img_fraction=(0.8, 0.8),
-        input_data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
-        shift_aug_prob=0.0,
-        is_normalized=True,
-        rotation_angle=(-10, 10),
-        rotation_aug_prob=0.0,
-        sigma_gaussian_noise_dn=0.0,       # Disable noise for simplicity
-        gaussian_noise_aug_prob=0.0,
-        gaussian_blur_aug_prob=0.0,
-        is_torch_layout=True,
-        min_max_brightness_factor=(1.0, 1.0),
-        min_max_contrast_factor=(1.0, 1.0),
-        brightness_aug_prob=0.0,
-        contrast_aug_prob=0.0,
-        input_normalization_factor=1.0,
-        enable_auto_input_normalization=False,
-    )
-
-    augs_helper = ImageAugmentationsHelper(cfg)
-
-    # Create dummy inputs
-    x = torch.clamp(torch.randn(1, 1, 64, 64, device=device), 0, 1)
-    lbl = torch.tensor([[32, 32]], dtype=torch.float32, device=device)
-
-    out_img, out_lbl = augs_helper(x, lbl)
-
-    # Verify that outputs are the same as inputs
-    assert torch.allclose(
-        out_img, x), "Output image should be the same as input"
-    assert torch.allclose(
-        out_lbl, lbl), "Output labels should be the same as input labels"
-
-
-def test_transform_metadata_identity_when_no_geom_aug():
-    cfg = AugmentationConfig(
-        input_data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
-        shift_aug_prob=0.0,
-        rotation_aug_prob=0.0,
-        hflip_prob=0.0,
-        vflip_prob=0.0,
-        brightness_aug_prob=0.0,
-        contrast_aug_prob=0.0,
-        gaussian_blur_aug_prob=0.0,
-        gaussian_noise_aug_prob=0.0,
-        is_torch_layout=True,
-        is_normalized=True,
-        input_normalization_factor=1.0,
-        enable_auto_input_normalization=False,
-        device="cpu",
-    )
-
-    helper = ImageAugmentationsHelper(cfg)
-    x = torch.rand(3, 1, 32, 32, dtype=torch.float32)
-    lbl = torch.tensor([[10.0, 15.0], [12.0, 8.0], [4.0, 18.0]], dtype=torch.float32)
-
-    (out_img, out_lbl), metadata = helper(x, lbl, return_transform_metadata=True)
-
-    assert out_img.shape == x.shape
-    assert out_lbl.shape == lbl.shape
-    assert metadata is not None
-    assert metadata.batch_size == x.shape[0]
-    assert metadata.per_op_matrices_3x3 == {}
-    assert metadata.geometric_ops_order == ()
-    expected = torch.eye(3, dtype=out_img.dtype).unsqueeze(0).repeat(x.shape[0], 1, 1)
-    assert torch.allclose(metadata.combined_matrix_3x3.cpu(), expected, atol=1e-6)
-
-
-def test_transform_metadata_affine_composition_and_getter():
-    cfg = AugmentationConfig(
-        input_data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
-        shift_aug_prob=1.0,
-        max_shift_img_fraction=(0.2, 0.2),
-        rotation_aug_prob=1.0,
-        rotation_angle=(-30.0, 30.0),
-        hflip_prob=1.0,
-        vflip_prob=0.0,
-        brightness_aug_prob=0.0,
-        contrast_aug_prob=0.0,
-        gaussian_blur_aug_prob=0.0,
-        gaussian_noise_aug_prob=0.0,
-        is_torch_layout=True,
-        is_normalized=True,
-        input_normalization_factor=1.0,
-        enable_auto_input_normalization=False,
-        device="cpu",
-    )
-
-    helper = ImageAugmentationsHelper(cfg)
-    x = torch.rand(2, 1, 64, 64, dtype=torch.float32)
-    lbl = torch.tensor([[20.0, 12.0], [40.0, 39.0]], dtype=torch.float32)
-
-    (_, _), metadata = helper(x, lbl, return_transform_metadata=True)
-
-    assert metadata is not None
-    assert len(metadata.geometric_ops_order) >= 2
-    assert metadata.combined_matrix_3x3.shape == (x.shape[0], 3, 3)
-
-    composed = torch.eye(3, dtype=metadata.combined_matrix_3x3.dtype).unsqueeze(0).repeat(x.shape[0], 1, 1)
-    for op_key in metadata.geometric_ops_order:
-        assert op_key in metadata.per_op_matrices_3x3
-        op_matrix = metadata.per_op_matrices_3x3[op_key]
-        assert op_matrix.shape == (x.shape[0], 3, 3)
-        composed = op_matrix @ composed
-
-    assert torch.allclose(metadata.combined_matrix_3x3, composed, atol=1e-5)
-
-    cached_metadata = helper.Get_last_batch_transform_metadata()
-    assert cached_metadata is not None
-    assert torch.allclose(cached_metadata.combined_matrix_3x3, metadata.combined_matrix_3x3, atol=1e-6)
-
-    cached_matrix = helper.Get_last_batch_transform_matrix_3x3()
-    assert cached_matrix is not None
-    assert torch.allclose(cached_matrix, metadata.combined_matrix_3x3, atol=1e-6)
-
-
-def test_forward_default_signature_remains_compatible():
-    cfg = AugmentationConfig(
-        input_data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
-        shift_aug_prob=0.0,
-        rotation_aug_prob=0.0,
-        brightness_aug_prob=0.0,
-        contrast_aug_prob=0.0,
-        gaussian_blur_aug_prob=0.0,
-        gaussian_noise_aug_prob=0.0,
-        is_torch_layout=True,
-        is_normalized=True,
-        input_normalization_factor=1.0,
-        enable_auto_input_normalization=False,
-        device="cpu",
-    )
-
-    helper = ImageAugmentationsHelper(cfg)
-    x = torch.rand(1, 1, 16, 16, dtype=torch.float32)
-    lbl = torch.tensor([[5.0, 8.0]], dtype=torch.float32)
-
-    out = helper(x, lbl)
-    assert isinstance(out, (tuple, list))
-    assert len(out) == 2
-    assert torch.is_tensor(out[0])
-    assert torch.is_tensor(out[1])
-
-
-def test_update_clockwise_angle_identity_transform():
-    input_clockwise_angle_from_positive_x_rad_batch = torch.tensor(
-        [0.0, torch.pi / 2, torch.pi, 1.25], dtype=torch.float32
-    )
-    geometric_transform_matrix_batch_3x3 = torch.eye(3, dtype=torch.float32).unsqueeze(0).repeat(4, 1, 1)
-
-    updated_clockwise_angle_from_positive_x_rad_batch = (
-        ImageAugmentationsHelper.Update_clockwise_angle_from_positive_x_using_geometric_transform(
-            clockwise_angle_from_positive_x_rad_batch=input_clockwise_angle_from_positive_x_rad_batch,
-            geometric_transform_matrix_batch=geometric_transform_matrix_batch_3x3,
-            wrap_output_to_0_2pi=True,
+    # Give each helper its own config since module.to changes the selected device.
+    images_ = torch.rand(64, 1, 256, 256)
+    labels_ = torch.tensor([[128.0, 128.0]]).repeat(64, 1)
+    for device_ in ("cpu", "cuda"):
+        helper_ = ImageAugmentationsHelper(replace(config_)).to(device_)
+        elapsed_ = _Time_augmentation_helper(
+            helper_, images_.to(device_), labels_.to(device_), num_iters_,
         )
-    )
-
-    expected_clockwise_angle_from_positive_x_rad_batch = torch.remainder(
-        input_clockwise_angle_from_positive_x_rad_batch, 2 * torch.pi
-    )
-    assert torch.allclose(
-        updated_clockwise_angle_from_positive_x_rad_batch,
-        expected_clockwise_angle_from_positive_x_rad_batch,
-        atol=1e-6,
-    )
+        assert elapsed_ > 0
+        print(f"{device_} took {elapsed_:.4f}s overall and {elapsed_ / num_iters_:.6f}s per call")
 
 
-def test_update_clockwise_angle_rotation_transform():
-    rotation_delta_rad = torch.tensor(0.35, dtype=torch.float32)
-    input_clockwise_angle_from_positive_x_rad_batch = torch.tensor(
-        [0.25, 1.1, 2.4], dtype=torch.float32
-    )
-
-    cos_delta = torch.cos(rotation_delta_rad)
-    sin_delta = torch.sin(rotation_delta_rad)
-    geometric_transform_matrix_batch_3x3 = torch.tensor(
-        [[
-            [cos_delta.item(), -sin_delta.item(), 0.0],
-            [sin_delta.item(), cos_delta.item(), 0.0],
-            [0.0, 0.0, 1.0],
-        ]],
-        dtype=torch.float32,
-    ).repeat(input_clockwise_angle_from_positive_x_rad_batch.shape[0], 1, 1)
-
-    updated_clockwise_angle_from_positive_x_rad_batch = (
-        ImageAugmentationsHelper.Update_clockwise_angle_from_positive_x_using_geometric_transform(
-            clockwise_angle_from_positive_x_rad_batch=input_clockwise_angle_from_positive_x_rad_batch,
-            geometric_transform_matrix_batch=geometric_transform_matrix_batch_3x3,
-            wrap_output_to_0_2pi=True,
-        )
-    )
-
-    expected_clockwise_angle_from_positive_x_rad_batch = torch.remainder(
-        input_clockwise_angle_from_positive_x_rad_batch + rotation_delta_rad,
-        2 * torch.pi,
-    )
-    assert torch.allclose(
-        updated_clockwise_angle_from_positive_x_rad_batch,
-        expected_clockwise_angle_from_positive_x_rad_batch,
-        atol=1e-5,
-    )
+def test_images_and_transform_are_unchanged_with_geometry_disabled() -> None:
+    """Preserve both the data and the identity transform of a two-image batch."""
+    helper_ = ImageAugmentationsHelper(AugmentationConfig(
+        data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
+        translate_prob=0.0, rotation_aug_prob=0.0, hflip_prob=0.0, vflip_prob=0.0,
+        is_torch_layout=True, is_normalized=True, input_normalization_factor=1.0,
+    ))
+    images_ = torch.tensor([[[[0.0, 0.25]]], [[[0.5, 1.0]]]])
+    points_ = torch.tensor([[0.0, 0.0], [1.0, 0.0]])
+    (unchanged_, labels_), geometry_ = helper_(images_, points_, return_transform_metadata=True)
+    torch.testing.assert_close(unchanged_, images_)
+    torch.testing.assert_close(labels_, points_)
+    assert geometry_.batch_size == 2 and geometry_.geometric_ops_order == ()
+    assert geometry_.per_op_matrices_3x3 == {}
+    torch.testing.assert_close(geometry_.combined_matrix_3x3, torch.stack([torch.eye(3)] * 2))
 
 
-def test_update_clockwise_angle_horizontal_flip_transform():
-    input_clockwise_angle_from_positive_x_rad_batch = torch.tensor(
-        [0.2, 0.9, 2.7], dtype=torch.float32
-    )
-    geometric_transform_matrix_batch_3x3 = torch.tensor(
-        [[[-1.0, 0.0, 0.0],
-          [0.0, 1.0, 0.0],
-          [0.0, 0.0, 1.0]]],
-        dtype=torch.float32,
-    ).repeat(input_clockwise_angle_from_positive_x_rad_batch.shape[0], 1, 1)
-
-    updated_clockwise_angle_from_positive_x_rad_batch = (
-        ImageAugmentationsHelper.Update_clockwise_angle_from_positive_x_using_geometric_transform(
-            clockwise_angle_from_positive_x_rad_batch=input_clockwise_angle_from_positive_x_rad_batch,
-            geometric_transform_matrix_batch=geometric_transform_matrix_batch_3x3,
-            wrap_output_to_0_2pi=True,
-        )
+def test_metadata_maps_a_flipped_point_through_a_quarter_turn() -> None:
+    """Map (1, 2) to (5, 2) and then to (4, 5) about the center (3, 3)."""
+    helper_ = ImageAugmentationsHelper(AugmentationConfig(
+        data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS], is_torch_layout=True,
+        rotation_angle=(90.0, 90.0), rotation_aug_prob=1.0, hflip_prob=1.0,
+    ))
+    (_, moved_), metadata_ = helper_(
+        torch.zeros(1, 1, 7, 7), torch.tensor([[1.0, 2.0]]), return_transform_metadata=True,
     )
 
-    expected_clockwise_angle_from_positive_x_rad_batch = torch.remainder(
-        torch.pi - input_clockwise_angle_from_positive_x_rad_batch,
-        2 * torch.pi,
+    # Read each transform separately so a reversed product cannot pass.
+    flip_, turn_ = metadata_.geometric_ops_order
+    torch.testing.assert_close(metadata_.per_op_matrices_3x3[flip_], torch.tensor([
+        [[-1., 0., 6.], [0., 1., 0.], [0., 0., 1.]],
+    ]))
+    torch.testing.assert_close(metadata_.per_op_matrices_3x3[turn_], torch.tensor([
+        [[0., -1., 6.], [1., 0., 0.], [0., 0., 1.]],
+    ]))
+    combined_ = torch.tensor([[[0., -1., 6.], [-1., 0., 6.], [0., 0., 1.]]])
+    torch.testing.assert_close(moved_, torch.tensor([[4.0, 5.0]]))
+    torch.testing.assert_close(metadata_.combined_matrix_3x3, combined_)
+    assert helper_.Get_last_batch_transform_metadata() is metadata_
+    torch.testing.assert_close(helper_.Get_last_batch_transform_matrix_3x3(), combined_)
+
+
+def test_one_intensity_group_with_required_geometry_and_numpy_keypoints() -> None:
+    """Apply a flip, then brightness and contrast, to a single NumPy batch."""
+    config_ = AugmentationConfig(
+        data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
+        is_torch_layout=False, is_normalized=True, input_normalization_factor=1.0,
+        hflip_prob=1.0, random_apply_photometric=True, random_apply_minmax=(1, 1),
+        brightness_aug_prob=1.0, min_max_brightness_factor=(1.25, 1.25),
+        contrast_aug_prob=1.0, min_max_contrast_factor=(0.5, 0.5),
     )
-    assert torch.allclose(
-        updated_clockwise_angle_from_positive_x_rad_batch,
-        expected_clockwise_angle_from_positive_x_rad_batch,
-        atol=1e-5,
+    images_ = np.array([[[[0.0], [0.25], [0.5], [0.75]]]], dtype=np.float32)
+    points_ = np.array([[0.0, 0.0, 6.0]], dtype=np.float32)
+    (output_, labels_), geometry_ = ImageAugmentationsHelper(config_)(
+        images_, points_, return_transform_metadata=True,
+    )
+
+    # Reverse the four pixels, add 1/4 and halve. Keep the third label column.
+    np.testing.assert_allclose(output_.ravel(), [0.5, 0.375, 0.25, 0.125])
+    np.testing.assert_allclose(labels_, [[3.0, 0.0, 6.0]])
+    torch.testing.assert_close(
+        geometry_.combined_matrix_3x3,
+        torch.tensor([[[-1.0, 0.0, 3.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]]),
     )
 
 
-def test_update_clockwise_angle_degenerate_transform_preserves_input_and_supports_2x3():
-    input_clockwise_angle_from_positive_x_rad_batch = torch.tensor(
-        [[0.5], [1.4], [2.2]], dtype=torch.float32
+def test_grayscale_batch_needs_one_target_row_per_image() -> None:
+    """Reject accidental broadcasting even when the transform is disabled."""
+    config_ = AugmentationConfig(
+        data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
+        is_torch_layout=False, is_normalized=True, input_normalization_factor=1.0,
     )
-    geometric_transform_matrix_2x3 = torch.tensor(
-        [[0.0, 0.0, 0.0],
-         [0.0, 0.0, 0.0]],
-        dtype=torch.float32,
-    )
+    images_ = torch.tensor([[[[1.0], [0.0], [0.0]]], [[[0.0], [1.0], [0.0]]]])
+    points_ = torch.tensor([[0.0, 0.0], [1.0, 0.0]])
+    with pytest.raises(ValueError, match="one row per image"):
+        ImageAugmentationsHelper(config_)(images_, points_[:1])
 
-    updated_clockwise_angle_from_positive_x_rad_batch = (
-        ImageAugmentationsHelper.Update_clockwise_angle_from_positive_x_using_geometric_transform(
-            clockwise_angle_from_positive_x_rad_batch=input_clockwise_angle_from_positive_x_rad_batch,
-            geometric_transform_matrix_batch=geometric_transform_matrix_2x3,
-            wrap_output_to_0_2pi=False,
-        )
-    )
-
-    assert updated_clockwise_angle_from_positive_x_rad_batch.shape == input_clockwise_angle_from_positive_x_rad_batch.shape
-    assert torch.allclose(
-        updated_clockwise_angle_from_positive_x_rad_batch,
-        input_clockwise_angle_from_positive_x_rad_batch,
-        atol=1e-6,
-    )
+    # The left pixel moves to x=2 while the central pixel stays at x=1.
+    config_.hflip_prob = 1.0
+    flipped_, targets_ = ImageAugmentationsHelper(config_)(images_, points_)
+    torch.testing.assert_close(flipped_[:, 0, 0], torch.tensor([[0., 0., 1.], [0., 1., 0.]]))
+    torch.testing.assert_close(targets_, torch.tensor([[2., 0.], [1., 0.]]))
 
 
-def test_update_clockwise_angle_full_composed_affine_transform_matches_sequential_application():
-    input_clockwise_angle_from_positive_x_rad_batch = torch.tensor(
-        [0.15, 0.85, 1.65, 2.55], dtype=torch.float32
+def test_binarization_keeps_rgb_channels_independently_writable() -> None:
+    """Writing red in a black frame must leave both other channels black."""
+    transform_ = RandomSoftBinarizeImage(
+        aug_prob=1.0, masking_quantile=0.5, blending_factor_minmax=None,
     )
+    image_ = transform_(torch.zeros(1, 3, 2, 2))
+    image_[0, 0, 0, 0] = 1.0
+    torch.testing.assert_close(image_[0, :, 0, 0], torch.tensor([1.0, 0.0, 0.0]))
 
-    horizontal_flip_matrix_3x3 = torch.tensor(
-        [[-1.0, 0.0, 0.0],
-         [0.0, 1.0, 0.0],
-         [0.0, 0.0, 1.0]],
-        dtype=torch.float32,
-    )
-    vertical_flip_matrix_3x3 = torch.tensor(
-        [[1.0, 0.0, 0.0],
-         [0.0, -1.0, 0.0],
-         [0.0, 0.0, 1.0]],
-        dtype=torch.float32,
-    )
-    rotation_angle_rad = torch.tensor(0.43, dtype=torch.float32)
-    rotation_matrix_3x3 = torch.tensor(
-        [[torch.cos(rotation_angle_rad).item(), -torch.sin(rotation_angle_rad).item(), 0.0],
-         [torch.sin(rotation_angle_rad).item(), torch.cos(rotation_angle_rad).item(), 0.0],
-         [0.0, 0.0, 1.0]],
-        dtype=torch.float32,
-    )
-    scale_shear_matrix_3x3 = torch.tensor(
-        [[1.20, 0.18, 0.0],
-         [-0.07, 0.92, 0.0],
-         [0.0, 0.0, 1.0]],
-        dtype=torch.float32,
-    )
-    translation_matrix_3x3 = torch.tensor(
-        [[1.0, 0.0, 13.0],
-         [0.0, 1.0, -9.0],
-         [0.0, 0.0, 1.0]],
-        dtype=torch.float32,
-    )
 
-    composed_geometric_transform_matrix_3x3 = (
-        translation_matrix_3x3
-        @ scale_shear_matrix_3x3
-        @ rotation_matrix_3x3
-        @ vertical_flip_matrix_3x3
-        @ horizontal_flip_matrix_3x3
-    )
+@pytest.mark.parametrize("restore_dark_rows", [False, True])
+def test_binarization_keeps_a_black_rgb_frame_finite(restore_dark_rows: bool) -> None:
+    """Preserve the three input channels beside a completely black image."""
+    # Use two equal highlights so the upper quantile is exactly their intensity.
+    frames_ = torch.zeros(2, 3, 1, 3, dtype=torch.uint8)
+    frames_[0, 1, 0] = torch.tensor([10, 200, 200])
+    helper_ = ImageAugmentationsHelper(AugmentationConfig(
+        data_keys=[DataKey.IMAGE], is_torch_layout=True,
+        is_normalized=False, enable_auto_input_normalization=True,
+        softbinarize_aug_prob=1.0, softbinarize_thr_quantile=0.0,
+        softbinarize_blending_factor_minmax=None, min_num_bright_pixels=1,
+        check_bright_pixels=restore_dark_rows, on_invalid_image="original",
+    ))
 
-    updated_angles_from_composed_transform_rad_batch = (
-        ImageAugmentationsHelper.Update_clockwise_angle_from_positive_x_using_geometric_transform(
-            clockwise_angle_from_positive_x_rad_batch=input_clockwise_angle_from_positive_x_rad_batch,
-            geometric_transform_matrix_batch=composed_geometric_transform_matrix_3x3,
-            wrap_output_to_0_2pi=True,
-        )
-    )
+    # Green at 200 contributes 117.4 units of luminance to each output channel.
+    (output_,) = helper_(frames_)
+    assert output_.shape == (2, 3, 1, 3) and torch.isfinite(output_).all()
+    torch.testing.assert_close(output_[1], torch.zeros(3, 1, 3))
+    for channel_ in output_[0]:
+        torch.testing.assert_close(channel_, torch.tensor([[0.0, 117.4 / 255, 117.4 / 255]]))
 
-    updated_angles_from_sequential_transforms_rad_batch = input_clockwise_angle_from_positive_x_rad_batch.clone()
-    for geometric_transform_matrix_3x3 in (
-        horizontal_flip_matrix_3x3,
-        vertical_flip_matrix_3x3,
-        rotation_matrix_3x3,
-        scale_shear_matrix_3x3,
-        translation_matrix_3x3,
-    ):
-        updated_angles_from_sequential_transforms_rad_batch = (
-            ImageAugmentationsHelper.Update_clockwise_angle_from_positive_x_using_geometric_transform(
-                clockwise_angle_from_positive_x_rad_batch=updated_angles_from_sequential_transforms_rad_batch,
-                geometric_transform_matrix_batch=geometric_transform_matrix_3x3,
-                wrap_output_to_0_2pi=True,
-            )
+
+def test_dimming_and_shot_noise_in_order_leave_black_pixels_black() -> None:
+    """Clamp negative intensities at the sensor even when both groups are drawn."""
+    helper_ = ImageAugmentationsHelper(AugmentationConfig(
+        data_keys=[DataKey.IMAGE], is_torch_layout=True,
+        is_normalized=True, input_normalization_factor=1.0,
+        brightness_aug_prob=1.0, min_max_brightness_factor=(0.5, 0.5),
+        poisson_shot_noise_aug_prob=1.0, random_apply_photometric=True,
+        random_apply_minmax=(2, 2),
+    ))
+
+    # Dimming by 1/2 takes both pixels below zero. A zero rate always draws zero.
+    (output_,) = helper_(torch.tensor([[[[0.0, 0.25]]]]))
+    torch.testing.assert_close(output_, torch.zeros(1, 1, 1, 2))
+
+
+def test_horizontal_shift_without_rotation_moves_only_the_x_coordinate() -> None:
+    """Expose the shift even with rotation probability zero."""
+    helper_ = ImageAugmentationsHelper(AugmentationConfig(
+        data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
+        translate_prob=1.0, max_translate_fraction=(0.25, 0.0), rotation_aug_prob=0.0,
+        is_torch_layout=True, is_normalized=True, input_normalization_factor=1.0,
+    ))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(7)
+        (_, keypoints_), metadata_ = helper_(
+            torch.zeros(1, 1, 8, 16), torch.tensor([[6.0, 4.0]]), return_transform_metadata=True,
         )
 
-    assert torch.allclose(
-        updated_angles_from_composed_transform_rad_batch,
-        updated_angles_from_sequential_transforms_rad_batch,
-        atol=1e-5,
+    # The displacement fits in one quarter of 16 pixels. Neither axis rotates.
+    dx_ = metadata_.combined_matrix_3x3[0, 0, 2].item()
+    assert 0 < abs(dx_) <= 4
+    torch.testing.assert_close(metadata_.combined_matrix_3x3[0, :2, :2], torch.eye(2))
+    torch.testing.assert_close(keypoints_, torch.tensor([[6.0 + dx_, 4.0]]))
+
+
+def test_restoring_a_dark_image_also_restores_its_keypoint_and_transform() -> None:
+    """Keep the original coordinates only on the row that failed validation."""
+    config_ = AugmentationConfig(
+        data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
+        is_torch_layout=True, is_normalized=True, input_normalization_factor=255.0,
+        hflip_prob=1.0, check_bright_pixels=True, min_num_bright_pixels=1,
+        on_invalid_image="original", max_invalid_resample_attempts=0,
+    )
+    images_ = torch.zeros(2, 1, 1, 4)
+    images_[1, 0, 0, 0] = 1.0
+    (outputs_, points_), metadata_ = ImageAugmentationsHelper(config_)(
+        images_, torch.tensor([[0, 0, 6], [0, 0, 9]]), return_transform_metadata=True,
+    )
+
+    # The dark row stays put. The bright pixel and its keypoint move from x=0 to x=3.
+    torch.testing.assert_close(outputs_[:, 0, 0], torch.tensor([[0., 0., 0., 0.], [0., 0., 0., 1.]]))
+    torch.testing.assert_close(points_, torch.tensor([[0., 0., 6.], [3., 0., 9.]]))
+    torch.testing.assert_close(
+        metadata_.combined_matrix_3x3[:, 0], torch.tensor([[1., 0., 0.], [-1., 0., 3.]]),
     )
 
 
-def test_update_clockwise_angle_different_transform_orders_produce_different_results():
-    input_clockwise_angle_from_positive_x_rad_batch = torch.tensor(
-        [0.35, 1.45, 2.75], dtype=torch.float32
+def test_resampling_a_dark_frame_stops_when_the_attempts_run_out() -> None:
+    """A flip cannot recover any bright pixels in a black frame."""
+    settings_ = AugmentationConfig(
+        data_keys=[DataKey.IMAGE], hflip_prob=1.0, is_torch_layout=True,
+        check_bright_pixels=True, min_num_bright_pixels=1, on_invalid_image="resample",
+        max_invalid_resample_attempts=2,
+    )
+    with pytest.raises(RuntimeError, match="resample"):
+        ImageAugmentationsHelper(settings_)(torch.zeros(1, 1, 3, 5))
+    with pytest.raises(ValueError, match="on_invalid_image"):
+        replace(settings_, on_invalid_image=cast(Literal["discard", "resample", "original"], "skip"))
+
+
+def test_source_normalization_tracks_the_current_integer_range() -> None:
+    """Normalize consecutive 8-bit and 16-bit frames with the same callable."""
+    normalize_ = ImageNormalization(ImageNormalizationCoeff.SOURCE)
+    torch.testing.assert_close(normalize_(torch.tensor([255], dtype=torch.uint8)), torch.ones(1))
+    torch.testing.assert_close(normalize_(torch.tensor([65535], dtype=torch.uint16)), torch.ones(1))
+
+    # A sensor can supply raw counts in a floating-point container.
+    fixed_ = ImageNormalization(torch.uint8)
+    torch.testing.assert_close(fixed_(torch.tensor([127.5])), torch.tensor([0.5]))
+
+
+def test_clockwise_directions_for_different_affine_orders() -> None:
+    """Check clockwise image angles on five independent linear maps."""
+    # Read the first column for a vector pointing along +X. Ignore translation.
+    maps_ = torch.tensor([
+        [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],    # identity
+        [[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]],   # clockwise quarter turn
+        [[0., -1., 0.], [-1., 0., 0.], [0., 0., 1.]],  # flip, then turn
+        [[0., 1., 0.], [1., 0., 0.], [0., 0., 1.]],    # turn, then flip
+        [[-1., 2., 13.], [-1., 0., -9.], [0., 0., 1.]],  # shear and translate
+    ])
+    result_ = ImageAugmentationsHelper.Update_clockwise_angle_from_positive_x_using_geometric_transform(
+        torch.zeros(5), maps_, wrap_output_to_0_2pi=True,
+    )
+    torch.testing.assert_close(
+        result_, torch.tensor([0., torch.pi / 2, 3 * torch.pi / 2, torch.pi / 2, 5 * torch.pi / 4]),
     )
 
-    horizontal_flip_matrix_3x3 = torch.tensor(
-        [[-1.0, 0.0, 0.0],
-         [0.0, 1.0, 0.0],
-         [0.0, 0.0, 1.0]],
-        dtype=torch.float32,
-    )
-    rotation_angle_rad = torch.tensor(0.61, dtype=torch.float32)
-    rotation_matrix_3x3 = torch.tensor(
-        [[torch.cos(rotation_angle_rad).item(), -torch.sin(rotation_angle_rad).item(), 0.0],
-         [torch.sin(rotation_angle_rad).item(), torch.cos(rotation_angle_rad).item(), 0.0],
-         [0.0, 0.0, 1.0]],
-        dtype=torch.float32,
-    )
 
-    composed_transform_rotate_then_flip_3x3 = horizontal_flip_matrix_3x3 @ rotation_matrix_3x3
-    composed_transform_flip_then_rotate_3x3 = rotation_matrix_3x3 @ horizontal_flip_matrix_3x3
-
-    updated_angles_rotate_then_flip_rad_batch = (
-        ImageAugmentationsHelper.Update_clockwise_angle_from_positive_x_using_geometric_transform(
-            clockwise_angle_from_positive_x_rad_batch=input_clockwise_angle_from_positive_x_rad_batch,
-            geometric_transform_matrix_batch=composed_transform_rotate_then_flip_3x3,
-            wrap_output_to_0_2pi=True,
-        )
+def test_single_degenerate_affine_preserves_signed_column_angles() -> None:
+    """A zero linear part gives no new direction to either sample."""
+    angles_ = torch.tensor([[0.5], [-1.25]])
+    result_ = ImageAugmentationsHelper.Update_clockwise_angle_from_positive_x_using_geometric_transform(
+        angles_, torch.zeros(2, 3), wrap_output_to_0_2pi=False,
     )
-    updated_angles_flip_then_rotate_rad_batch = (
-        ImageAugmentationsHelper.Update_clockwise_angle_from_positive_x_using_geometric_transform(
-            clockwise_angle_from_positive_x_rad_batch=input_clockwise_angle_from_positive_x_rad_batch,
-            geometric_transform_matrix_batch=composed_transform_flip_then_rotate_3x3,
-            wrap_output_to_0_2pi=True,
-        )
+    torch.testing.assert_close(result_, angles_)
+
+
+def test_update_sun_direction_separately_from_position_and_range() -> None:
+    """A left-right flip maps a southeast direction to southwest."""
+    labels_ = torch.tensor([[2., 1., 45., torch.pi / 4], [6., 3., 90., torch.pi]])
+    helper_ = ImageAugmentationsHelper(AugmentationConfig(
+        data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS], is_torch_layout=True, hflip_prob=1.0,
+    ))
+    (_, moved_), metadata_ = helper_(torch.zeros(2, 1, 4, 8), labels_, return_transform_metadata=True)
+    torch.testing.assert_close(
+        moved_, torch.tensor([[5., 1., 45., torch.pi / 4], [1., 3., 90., torch.pi]]),
     )
 
-    assert not torch.allclose(
-        updated_angles_rotate_then_flip_rad_batch,
-        updated_angles_flip_then_rotate_rad_batch,
-        atol=1e-6,
+    # The caller chooses which extra columns describe directions.
+    result_ = helper_.Update_clockwise_angle_from_positive_x_using_geometric_transform(
+        moved_[:, 3], metadata_.combined_matrix_3x3, wrap_output_to_0_2pi=False,
     )
-
-
-def test_helper_metadata_supports_external_sun_direction_label_update():
-    torch.manual_seed(11)
-
-    batch_size = 4
-    input_image_batch = torch.rand(batch_size, 1, 48, 48, dtype=torch.float32)
-    input_label_batch = torch.tensor(
-        [
-            [24.0, 20.0, 45.0, 0.25],
-            [12.0, 10.0, 60.0, 1.00],
-            [36.0, 30.0, 90.0, 2.20],
-            [18.0, 28.0, 15.0, 5.60],
-        ],
-        dtype=torch.float32,
-    )
-
-    augmentation_config = AugmentationConfig(
-        input_data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
-        is_torch_layout=True,
-        is_normalized=True,
-        input_normalization_factor=1.0,
-        enable_auto_input_normalization=False,
-        # deterministic geometric transform for expected-angle check
-        hflip_prob=1.0,
-        vflip_prob=0.0,
-        shift_aug_prob=0.0,
-        rotation_aug_prob=0.0,
-        brightness_aug_prob=0.0,
-        contrast_aug_prob=0.0,
-        gaussian_blur_aug_prob=0.0,
-        gaussian_noise_aug_prob=0.0,
-        device="cpu",
-    )
-
-    augmentation_helper = ImageAugmentationsHelper(augmentation_config)
-    (augmented_image_batch, augmented_label_batch), batch_geometric_transform_metadata = augmentation_helper(
-        input_image_batch, input_label_batch, return_transform_metadata=True
-    )
-    assert batch_geometric_transform_metadata is not None
-    assert batch_geometric_transform_metadata.combined_matrix_3x3.shape == (batch_size, 3, 3)
-
-    # The helper updates only KEYPOINTS (x, y); extra label entries remain unchanged.
-    assert torch.allclose(augmented_label_batch[:, 3], input_label_batch[:, 3], atol=1e-6)
-
-    updated_sun_direction_angle_from_positive_x_rad_batch = (
-        ImageAugmentationsHelper.Update_clockwise_angle_from_positive_x_using_geometric_transform(
-            clockwise_angle_from_positive_x_rad_batch=input_label_batch[:, 3],
-            geometric_transform_matrix_batch=batch_geometric_transform_metadata.combined_matrix_3x3,
-            wrap_output_to_0_2pi=True,
-        )
-    )
-
-    expected_updated_sun_direction_angle_from_positive_x_rad_batch = torch.remainder(
-        torch.pi - input_label_batch[:, 3],
-        2 * torch.pi,
-    )
-
-    assert torch.allclose(
-        updated_sun_direction_angle_from_positive_x_rad_batch,
-        expected_updated_sun_direction_angle_from_positive_x_rad_batch,
-        atol=1e-5,
-    )
-
-    # This is the angle update that external training code should apply.
-    externally_updated_label_batch = augmented_label_batch.clone()
-    externally_updated_label_batch[:, 3] = updated_sun_direction_angle_from_positive_x_rad_batch
-    assert not torch.allclose(externally_updated_label_batch[:, 3], input_label_batch[:, 3], atol=1e-6)
-
-
-# %% MANUAL TEST CALLS
-if __name__ == '__main__':
-
-    device = "cuda" if CudaIsUsable() else "cpu"
-    shift_aug_prob = 0.0
-    rotation_aug_prob = 0.0
-    gaussian_noise_aug_prob = 0.0
-    gaussian_blur_aug_prob = 0.0
-    brightness_aug_prob = 0.0
-    contrast_aug_prob = 0.0
-
-    # test_synthetic_mask_augmentation()
-    # test_sample_images_augmentation()
-    # test_random_softbinarize_only_sample_images_visualization()
-    # test_AugmentationSequential()
-    #test_augmentation_helper_preserves_device(device,
-    #                                        shift_aug_prob,
-    #                                        rotation_aug_prob,
-    #                                        gaussian_noise_aug_prob,
-    #                                        gaussian_blur_aug_prob,
-    #                                        brightness_aug_prob,
-    #                                        contrast_aug_prob)
-    # test_zero_augs_input_unchanged()
-    # test_random_gaussian_noise_validation_filters_dark_images()
-    # test_detect_border_crossing_white_masks()
-    test_augmentation_helper_timing_cpu_vs_cuda()
+    torch.testing.assert_close(result_, torch.tensor([3 * torch.pi / 4, 0.0]))

@@ -8,12 +8,12 @@ from pathlib import Path
 import subprocess
 import sys
 
-import onnxruntime
 import pytest
 import torch
 
 from pyTorchAutoForge.api.export import ModelExportBundle, ModelExportRequest
 from pyTorchAutoForge.cli import main
+from tests.onnx_helpers import Cpu_session
 
 
 class _AffineModel(torch.nn.Module):
@@ -114,7 +114,7 @@ def test_torchscript_export_matches_torch(
     assert report_["validation"] == {"onnx_checker": "passed", "onnxruntime_smoke": "passed"}
 
     sample_ = torch.tensor([[1.0, -3.0]])
-    session_ = onnxruntime.InferenceSession(str(output_), providers=["CPUExecutionProvider"])
+    session_ = Cpu_session(output_)
     (actual_,) = session_.run(["prediction"], {"input": sample_.numpy()})
     with torch.inference_mode():
         torch.testing.assert_close(torch.from_numpy(actual_), _AffineModel()(sample_))

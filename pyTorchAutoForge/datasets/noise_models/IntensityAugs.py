@@ -1,38 +1,11 @@
-import kornia.augmentation as K
-from logging import warning
-from warnings import warn
+"""Apply intensity changes before optical blur and sensor noise."""
+
 from typing import Any
-from collections.abc import Sequence
 
-try:
-    import kornia
-    from kornia.augmentation import AugmentationSequential
-    import kornia.augmentation as K
-    import kornia.geometry as KG
-    from kornia import augmentation as kornia_aug
-    from kornia.constants import DataKey
-    from kornia.augmentation import IntensityAugmentationBase2D, GeometricAugmentationBase2D
-
-    has_kornia = True
-
-except ImportError:
-    has_kornia = False
-
-from typing import Literal, TypeAlias
 import torch
-import torch.nn.functional as F
-from torch import nn, Tensor
-from abc import ABC, abstractmethod
-from dataclasses import dataclass
-import numpy as np
-from numpy.typing import NDArray
-from enum import Enum
-import colorama
-from torchvision import transforms
-from pyTorchAutoForge.utils.conversion_utils import torch_to_numpy, numpy_to_torch
-from pyTorchAutoForge.datasets.AugmentationsBaseClasses import AugsBaseClass
+from kornia.augmentation import IntensityAugmentationBase2D
 
-# %% Intensity augmentations
+from pyTorchAutoForge.utils.conversion_utils import Rgb_to_grayscale
 
 
 class RandomNoiseTexturePattern(IntensityAugmentationBase2D):
@@ -75,83 +48,69 @@ class RandomNoiseTexturePattern(IntensityAugmentationBase2D):
 
 
 class RandomSoftBinarizeImage(IntensityAugmentationBase2D):
-    def __init__(self,
-                 aug_prob: float = 0.5,
-                 masking_quantile: float = 0.01,
-                 blending_factor_minmax: None | tuple[float, float] = (0.3, 0.7)):
+    """Threshold luminance and optionally blend the bright pixels with their input.
+
+    Args:
+        aug_prob: Probability of applying the transform to each image.
+        masking_quantile: Suppress brightness at or below this per-image quantile.
+        blending_factor_minmax: Range of weights for the bright reference value.
+            Use None to replace each foreground pixel with that value.
+
+    Raises:
+        ValueError: A quantile or blending range is outside [0, 1].
+    """
+
+    def __init__(
+        self,
+        aug_prob: float = 0.5,
+        masking_quantile: float = 0.01,
+        blending_factor_minmax: tuple[float, float] | None = (0.3, 0.7),
+    ) -> None:
         super().__init__(p=aug_prob)
+
+        # Reject invalid quantiles and blending bounds before the first random draw.
+        if not 0 <= masking_quantile <= 1:
+            raise ValueError("masking_quantile must be in [0, 1].")
+        if blending_factor_minmax is not None:
+            low_, high_ = blending_factor_minmax
+            if not 0 <= low_ < high_ <= 1:
+                raise ValueError("blending_factor_minmax requires 0 <= minimum < maximum <= 1.")
         self.masking_quantile = masking_quantile
         self.blending_factor_minmax = blending_factor_minmax
 
-        # Assert blending factor minmax validity
-        if blending_factor_minmax is not None:
-            assert blending_factor_minmax[0] >= 0.0 and blending_factor_minmax[1] <= 1.0, \
-                "Blending factor minmax values must be in [0, 1] range."
-            assert blending_factor_minmax[0] < blending_factor_minmax[1], \
-                "Blending factor min must be smaller than blending factor max."
+    def apply_transform(
+        self,
+        input: torch.Tensor,
+        params: dict[str, torch.Tensor],
+        flags: dict[str, Any],
+        transform: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Return the same number of channels even for an all-black RGB frame."""
+        # Compute both quantiles together in a dtype supported by torch.nanquantile.
+        gray_ = Rgb_to_grayscale(input)
+        flat_ = gray_.flatten(2)
+        if flat_.dtype in (torch.float16, torch.bfloat16):
+            flat_ = flat_.float()
+        quantiles_ = flat_.new_tensor([self.masking_quantile, 0.999])
 
-        # Assert validity of masking quantile
-        assert masking_quantile >= 0.0 and masking_quantile <= 1.0, \
-            "Masking quantile must be in [0, 1] range."
+        # Keep each row independent. Exclude sub-unit values in raw intensity units.
+        # An empty foreground needs a zero reference to keep black pixels finite.
+        floor_ = (flat_.abs().amax(dim=2, keepdim=True) > 1).to(flat_.dtype)
+        valid_ = flat_ >= floor_
+        foreground_ = flat_.masked_fill(~valid_, torch.nan)
+        foreground_ = torch.where(valid_.any(dim=2, keepdim=True), foreground_, 0.0)
+        threshold_, bright_ = torch.nanquantile(
+            foreground_, quantiles_, dim=2, keepdim=True,
+        ).unsqueeze(-1).to(gray_.dtype)
 
-    def apply_transform(self,
-                        input: torch.Tensor,
-                        params: dict[str, torch.Tensor],
-                        flags: dict[str, Any],
-                        transform: torch.Tensor | None = None) -> torch.Tensor:
-
-        img_batch = input.contiguous()
-        B = input.shape[0]
-        device, dtype = img_batch.device, img_batch.dtype
-
-        # Convert rgb to gray if needed
-        gray_brightness = img_batch
-        if img_batch.shape[1] == 3:
-            gray_brightness = 0.2989 * img_batch[:, 0:1, :, :] + \
-                0.5870 * img_batch[:, 1:2, :, :] + \
-                0.1140 * img_batch[:, 2:3, :, :]
-
-        # Compute brightness threshold for each image in the batch based on masking quantile (illuminate regions only)
-        gray_flat = gray_brightness.view(B, 1, -1)  # [B,1,H*W]
-        
-        # Determine validity threshold for quantile based on scale
-        validity_thr = 0.0
-        if torch.abs(gray_flat).max() > 1.0:
-            validity_thr = 1.0  # [B,1,H*W]
-
-        # Apply thresholding
-        valid_flat = gray_flat >= validity_thr  # [B,1,H*W]
-
-        flat_valid = torch.where(valid_flat.view(B, 1, -1),
-                                 gray_flat,
-                                 torch.nan)
-
-        brightness_thr = torch.nanquantile(flat_valid,
-                                           self.masking_quantile,
-                                           dim=2,
-                                           keepdim=True).view(B, 1, 1, 1)
-        
-        high_quantile_per_sample = torch.nanquantile(flat_valid,
-                                           0.999,
-                                           dim=2,
-                                           keepdim=True).view(B, 1, 1, 1)
-
-        # Get binarized image
-        img_batch_mask = (gray_brightness >
-                          brightness_thr).float().to(device, dtype)        
-
-        # Check if blending is to be applied (if blending factors are not 0)
+        # Apply the same monochrome result to every channel of the source frame.
         if self.blending_factor_minmax is not None:
-            # Sample random blending factors for each image in the batch
-            blending_factors = (torch.ones(size=(B, 1, 1, 1),
-                                           device=device,
-                                           dtype=dtype)).uniform_(self.blending_factor_minmax[0], self.blending_factor_minmax[1])
-
-            # Blend original gray brightness with binarized mask (keep zero regions as zero)
-            return img_batch_mask * (blending_factors * high_quantile_per_sample * img_batch_mask + (1.0 - blending_factors) * gray_brightness)
-        
-        else:
-            return img_batch_mask * high_quantile_per_sample
+            count_ = 1 if self.same_on_batch else input.shape[0]
+            blend_ = gray_.new_empty((count_, 1, 1, 1)).uniform_(*self.blending_factor_minmax)
+            bright_ = torch.lerp(gray_, bright_, blend_)
+        # Give each output channel its own storage for later in-place transforms.
+        binary_ = torch.where(gray_ > threshold_, bright_, 0.0)
+        return binary_ if input.shape[1] == 1 else binary_.repeat(1, input.shape[1], 1, 1)
 
 
 class RandomConvertTextureToShadingLaw(IntensityAugmentationBase2D):

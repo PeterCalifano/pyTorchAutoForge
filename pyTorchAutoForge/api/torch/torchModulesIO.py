@@ -1,244 +1,401 @@
-"""
-    Module containing a set of basic functions to load and save objects inheriting nn.Module (models and datasets).
-"""
+"""Read and write PyTorch state dictionaries, exported programs and datasets."""
 
+from __future__ import annotations
+
+import copy
 import os
-import pathlib
-import sys
+from collections.abc import Mapping
+from dataclasses import replace
 from enum import Enum
-from zipfile import BadZipFile
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
-from torch.utils.data import Dataset
+from torch import Tensor, nn
+from torch.nn.parameter import is_lazy
+from torch.utils.data import Dataset, TensorDataset
 
-from pyTorchAutoForge.utils.utils import AddZerosPadding
+if TYPE_CHECKING:
+    from pyTorchAutoForge.optimization.training.model_metadata import ModelMetadata
 
 
 class AutoForgeModuleSaveMode(Enum):
-    """   
-    Enumeration for AutoForge Module Save Modes.
-
-    This enum defines the various methods available for saving modules,
-    including approaches that use tracing and state dictionary management.
+    """Choose the format of a model file explicitly on both save and load.
 
     Attributes:
-        traced_dynamo (str): Save the module using the traced dynamo approach.
-        scripted_torchscript (str): Save the module using the traced TorchScript method.
-        model_state_dict (str): Save the module's state dictionary.
-        model_arch_state (str): Save the model's architecture state.
+        STATE_DICT_WITH_METADATA: State dictionary with a SHA-256 and metadata in JSON.
+        MODEL_STATE_DICT: Plain PyTorch state dictionary without a sidecar.
+        TORCHSCRIPT: TorchScript graph produced by `torch.jit.trace`.
+        EXPORTED_PROGRAM: Graph produced by `torch.export.export`.
     """
-    TRACED_DINAMO = "traced_dynamo"
-    SCRIPTED_TORCHSCRIPT = "scripted_torchscript"
+
+    STATE_DICT_WITH_METADATA = "state_dict_with_metadata"
     MODEL_STATE_DICT = "model_state_dict"
-    MODEL_ARCH_STATE = "model_arch_state"
+    TORCHSCRIPT = "torchscript"
+    EXPORTED_PROGRAM = "exported_program"
 
 
-def SaveModel(model: torch.nn.Module,
-              model_filename: str | pathlib.Path,
-              save_mode: AutoForgeModuleSaveMode | str = AutoForgeModuleSaveMode.MODEL_ARCH_STATE,
-              example_input: torch.Tensor | None = None, 
-              target_device: str | torch.device = 'cpu',
-              model_base_name: str | None = None) -> None:
-    """Save a whole model, its weights, or a traced model.
-
-    Args:
-        model: Model to save.
-        model_filename: Output path. Its suffix is replaced according to the save mode.
-        save_mode: Save-mode enum member or its string value.
-        example_input: Sample tensor with the shape expected by the model. Required for tracing.
-        target_device: Device on which to trace the model.
-        model_base_name: Optional base name retained for compatibility.
-
-    Raises:
-        ValueError: If the mode is unknown or a trace mode has no example input.
-    """
-    # Validate the mode and its required input before creating files.
-    mode_ = AutoForgeModuleSaveMode(save_mode)
-    traced_ = mode_ in (
-        AutoForgeModuleSaveMode.TRACED_DINAMO, AutoForgeModuleSaveMode.SCRIPTED_TORCHSCRIPT,
-    )
-    if traced_ and example_input is None:
-        raise ValueError(f"{mode_.value} requires example_input.")
-
-    # Apply the format and device suffixes to the filename in the requested directory.
-    model_path_ = pathlib.Path(model_filename)
-    stem_ = model_path_.stem
-    device_ = torch.device(target_device)
-    if traced_:
-        device_suffix_ = "_" + str(device_).replace(":", "")
-        filename_ = stem_.replace(device_suffix_, "") + device_suffix_ + ".pt"
-    elif mode_ == AutoForgeModuleSaveMode.MODEL_STATE_DICT:
-        filename_ = stem_ + "_statedict.pth"
-    else:
-        filename_ = stem_ + ".pth"
-    model_path_ = model_path_.with_name(filename_)
-
-    # A bare filename already has the current directory available.
-    if model_path_.parent != pathlib.Path("."):
-        model_path_.parent.mkdir(parents=True, exist_ok=True)
-
-    # Save the selected format with the model in evaluation mode.
-    model.eval()
-    if traced_ and example_input is not None:
-        sample_ = example_input.detach().to(device_)
-        if mode_ == AutoForgeModuleSaveMode.TRACED_DINAMO:
-            exported_program_ = torch.export.export(model.to(device_), (sample_,))
-            torch.export.save(exported_program_, model_path_)
-        else:
-            traced_model_ = torch.jit.trace(model.to(device_), sample_)
-            torch.jit.save(traced_model_, model_path_)
-        print(f"Saving {mode_.value} torch model as file:", model_path_)
-    elif mode_ == AutoForgeModuleSaveMode.MODEL_STATE_DICT:
-        print("Saving state dict of torch model as file:", model_path_)
-        torch.save(model.state_dict(), model_path_)
-    else:
-        print("Saving torch model as file:", model_path_)
-        torch.save(model, model_path_)
+_STATE_DICT_MODES = (
+    AutoForgeModuleSaveMode.STATE_DICT_WITH_METADATA,
+    AutoForgeModuleSaveMode.MODEL_STATE_DICT,
+)
 
 
-# %% Function to load model state into empty model- 04-05-2024, updated 11-06-2024
-def LoadModel(model: torch.nn.Module | None, 
-              model_filename: str | os.PathLike[str],
-              load_as_traced: bool = False, 
-              load_strict : bool = False) -> torch.nn.Module:
-    """Load a saved model or restore weights into a supplied model.
+def _Check_save_mode(save_mode: AutoForgeModuleSaveMode) -> None:
+    """Require the same format type for writing, loading and comparing files."""
+    if not isinstance(save_mode, AutoForgeModuleSaveMode):
+        raise TypeError("save_mode must be an AutoForgeModuleSaveMode.")
+
+
+def _Set_evaluation_mode(model: nn.Module) -> None:
+    """Use evaluation mode unless torch.export has fixed it in the captured graph."""
+    try:
+        model.eval()
+    except NotImplementedError:
+        # ExportedProgram.module() is a GraphModule with an immutable train/eval choice.
+        # Propagate failures from ordinary modules that need a custom mode change.
+        if not isinstance(model, torch.fx.GraphModule) or not hasattr(model, "range_constraints"):
+            raise
+
+
+def SaveModel(
+    model: nn.Module,
+    model_filename: str | os.PathLike[str],
+    save_mode: AutoForgeModuleSaveMode = AutoForgeModuleSaveMode.STATE_DICT_WITH_METADATA,
+    example_input: Tensor | tuple[Tensor, ...] | None = None,
+    target_device: str | torch.device = "cpu",
+    *,
+    metadata: ModelMetadata | None = None,
+) -> Path:
+    """Save a model without changing its device or training mode.
 
     Args:
-        model: Model that receives the weights, or None to load a complete model.
-        model_filename: Checkpoint path, with an optional .pt or .pth suffix.
-        load_as_traced: Load a TorchScript or torch.export model.
-        load_strict: Require matching keys when restoring weights.
+        model: Model whose current parameters and buffers should be saved.
+        model_filename: Exact path. Use `.pth` for weights with a JSON sidecar.
+        save_mode: File format selected by the caller.
+        example_input: One tensor or positional tensors for a graph export.
+        target_device: Device for tracing or exporting the evaluation copy.
+        metadata: Optional model description for `STATE_DICT_WITH_METADATA`.
 
     Returns:
-        Module ready for inference. Dynamo exports load as inference-only modules.
-        Their ``.train()`` and ``.eval()`` methods raise ``NotImplementedError``.
+        The actual model file path. The sidecar appends `.json` to this path.
 
     Raises:
-        FileNotFoundError: If the checkpoint path does not exist.
-        RuntimeError: If the model or strict weight loading fails.
-        ValueError: If the checkpoint does not contain a recognized model or weights.
+        ValueError: If the mode, filename, weights, metadata or graph inputs are incompatible.
+        TypeError: If the mode is not an enum member or graph inputs are not tensors.
+
+    Example:
+        >>> from tempfile import TemporaryDirectory
+        >>> with TemporaryDirectory() as run:
+        ...     path = SaveModel(nn.Linear(2, 1), Path(run) / "linear.pth")
+        ...     restored = LoadModel(nn.Linear(2, 1), path)
+        ...     print(tuple(restored.weight.shape))
+        (1, 2)
     """
-    # Append the implied suffix to paths without a recognized extension.
-    model_filepath_ = os.fspath(model_filename)
-    _, extension_ = os.path.splitext(model_filepath_)
-    if extension_ not in (".pt", ".pth"):
-        model_filepath_ += ".pt" if load_as_traced else ".pth"
+    from pyTorchAutoForge._file_io import Atomic_write
+    from pyTorchAutoForge.optimization.training._detail.model_state_files import (
+        has_model_sidecar,
+        save_model_state,
+    )
+    from pyTorchAutoForge.optimization.training.model_metadata import ModelMetadata
 
-    if not os.path.isfile(model_filepath_):
-        raise FileNotFoundError('No file found at:', model_filepath_)
+    _Check_save_mode(save_mode)
+    path_ = Path(model_filename)
+    if save_mode is AutoForgeModuleSaveMode.STATE_DICT_WITH_METADATA:
+        if metadata is None:
+            metadata = ModelMetadata()
+    elif metadata is not None:
+        raise ValueError(f"{save_mode.value} cannot store metadata. Use STATE_DICT_WITH_METADATA.")
+    elif has_model_sidecar(path_) or (
+        path_.suffix == ".json" and has_model_sidecar(path_.with_suffix(""))
+    ):
+        # Refuse to overwrite the weights or sidecar of a STATE_DICT_WITH_METADATA file.
+        # Replacing one would leave the other stale.
+        raise ValueError(
+            f"{path_} belongs to a model with a metadata sidecar. Choose another filename."
+        )
 
-    if load_as_traced:
-        print('Loading traced model from filename: ', model_filepath_)
+    # Use the same state writer for live models and earlier epochs selected by the runner.
+    if save_mode in _STATE_DICT_MODES:
+        return save_model_state(path_, model, model.state_dict(), metadata)
 
-        if model is not None:
-            print('\033[38;5;208mload_as_traced is specified as true, but model has been provided. Model will be overwritten by checkpoint load.\033[0m')
+    # Export an evaluation copy so tracing cannot move or freeze the caller's model.
+    if example_input is None or (isinstance(example_input, tuple) and not example_input):
+        raise ValueError(f"{save_mode.value} requires example_input.")
+    inputs_ = example_input if isinstance(example_input, tuple) else (example_input,)
+    if not all(isinstance(item_, Tensor) for item_ in inputs_):
+        raise TypeError("Graph inputs must be a tensor or a tuple of tensors.")
+    device_ = torch.device(target_device)
+    samples_ = tuple(item_.detach().to(device_) for item_ in inputs_)
+    if save_mode is AutoForgeModuleSaveMode.EXPORTED_PROGRAM and isinstance(model, torch.jit.ScriptModule):
+        raise ValueError("torch.export requires an eager model. Load its .pth weights first.")
+    exported_ = copy.deepcopy(model).to(device_)
+    _Set_evaluation_mode(exported_)
 
-        # Try both trace formats because SaveModel gives them the same suffix.
-        try:
-            model = torch.jit.load(model_filepath_)
-        except RuntimeError as trace_error_:
-            try:
-                # Use the inference graph as exported, since it cannot switch to eval mode.
-                exported_model_: torch.nn.Module = torch.export.load(model_filepath_).module()
-            except (BadZipFile, KeyError) as export_error_:
-                raise trace_error_ from export_error_
-            return exported_model_
-
-        if model is None:
-            raise ValueError('Model loaded from file failed: found to be None.')
-        
-        print('Traced model correctly loaded.')
-
-        return model.eval()
-    
-    else:
-        print(f'Loading model, load_strict={load_strict}, from file: {model_filepath_}')
-
-        if model is not None:
-            print("Selected mode: 'state dict only'.")
-            loaded_model_ = torch.load(model_filepath_, map_location="cpu", weights_only=False)
-
-            # Handle different input formats (state dict only, model with state dict)
-            if hasattr(loaded_model_, "state_dict"):
-                loaded_state = loaded_model_.state_dict()
-
-            elif isinstance(loaded_model_, dict):
-                # If dict, check for state_dict or model_state_dict keys
-                if "state_dict" in loaded_model_:
-                    loaded_state = loaded_model_["state_dict"]
-                elif "model_state_dict" in loaded_model_:
-                    loaded_state = loaded_model_["model_state_dict"]
-                else:
-                    # If loaded_model_ is actually a state dict itself
-                    loaded_state = loaded_model_
-            else:
-                raise ValueError("Unrecognized checkpoint format")
-            
-            # Inject state dict into model
-            incompatible_keys = model.load_state_dict(loaded_state, strict=load_strict)
-
-            if incompatible_keys.missing_keys or incompatible_keys.unexpected_keys:
-                if incompatible_keys.missing_keys:
-                    print(f'\033[38;5;208mWarning: Missing keys in state_dict: {incompatible_keys.missing_keys}\033[0m')
-                if incompatible_keys.unexpected_keys:
-                    print(f'\033[38;5;214mWarning: Unexpected keys in state_dict: {incompatible_keys.unexpected_keys}\033[0m')
-
-                # Wait for user input to continue
-                usr_input = input('Do you want to continue anyway? (Y/n): ')
-
-                while usr_input.lower() not in ['y', 'n', 'no', 'yes']:
-                    usr_input = input('Please enter Y or n: ').lower()
-
-                if usr_input == 'n' or usr_input == 'no':
-                    print('Termination input received. Exiting program...')
-                    sys.exit(0)
-                elif usr_input == 'Y' or usr_input == 'yes':
-                    print('Continuation input received. Going on with program execution...')
-                
+    # Publish only a complete graph and leave an earlier file intact on a tracing error.
+    with Atomic_write(path_) as stream_:
+        if save_mode is AutoForgeModuleSaveMode.TORCHSCRIPT:
+            torch.jit.save(torch.jit.trace(exported_, samples_), stream_)
         else:
-            print("Selected mode: 'model with state dict'.")
-            model = torch.load(model_filepath_,
-                               map_location='cpu', 
-                               weights_only=False)
-            
-        if model is None:
-            raise ValueError('Model loaded failed: found to be None.')
-        print('Model correctly loaded.')
-        return model.eval()
-
-# %% Function to save Dataset object - 01-06-2024
-def SaveDataset(datasetObj: Dataset, datasetFilePath: str = '', datasetName: str = 'dataset') -> None:
-
-    try:
-        if not (os.path.isdir(datasetFilePath)):
-            os.makedirs(datasetFilePath)
-        torch.save(datasetObj, os.path.join(
-            datasetFilePath, datasetName + ".pt"))
-    except Exception as exception:
-        print('Failed to save dataset object with error: ', exception)
-
-# %% Function to load Dataset object - 01-06-2024
-def LoadDataset(datasetFilePath: str, datasetName: str = 'dataset') -> Dataset:
-    return torch.load(os.path.join(datasetFilePath, datasetName + ".pt"))
+            torch.export.save(torch.export.export(exported_, samples_), stream_)
+    return path_
 
 
-# %% Auxiliary functions
+def ReadStateDict(
+    model_filename: str | os.PathLike[str],
+    save_mode: AutoForgeModuleSaveMode = AutoForgeModuleSaveMode.STATE_DICT_WITH_METADATA,
+    *,
+    map_location: str | torch.device = "cpu",
+    expected_metadata: ModelMetadata | None = None,
+    expected_sha256: str | None = None,
+) -> Mapping[str, object]:
+    """Read verified model weights without constructing or changing a module.
 
-def ValidateDictLoading(model: torch.nn.Module | torch.nn.ModuleDict | torch.nn.ModuleList,
-                        model_name: str, 
-                        filepath: str):
+    Use this operation to inspect weights or remove a known training-only head
+    before loading. For a model of the same architecture use `LoadModel`.
 
-    # Load the saved state dict (just to compare)
-    checkpoint = torch.load(os.path.join(filepath, model_name +'.pth'))
-    saved_state_dict = checkpoint['state_dict'] if 'state_dict' in checkpoint else checkpoint
+    Args:
+        model_filename: Exact path of the weights file.
+        save_mode: State dictionary with metadata or bare PyTorch state dictionary.
+        map_location: Storage device for the tensors.
+        expected_metadata: Optional model description. Training history may differ.
+        expected_sha256: Optional expected SHA-256 of bare weights.
 
-    # Get the current state dict from the model
-    current_state_dict = model.state_dict()
+    Returns:
+        The original PyTorch state dictionary, including module version information.
 
-    # Check if the model's parameters match the saved parameters
-    for param_name in current_state_dict:
-        if not torch.equal(current_state_dict[param_name], saved_state_dict[param_name]):
-            raise ValueError(f"Mismatch found in parameter: {param_name}")
+    Raises:
+        FileNotFoundError: If the weights or a required sidecar are absent.
+        TypeError: If the mode is not an enum member.
+        ValueError: If the format, metadata, digest or state dictionary is invalid.
+    """
+    from pyTorchAutoForge._file_io import Verify_file
+    from pyTorchAutoForge.optimization.training._detail.model_state_files import (
+        check_weight_entries,
+        read_sidecar,
+    )
 
-    else:
-        print("All model parameters are correctly loaded.")
+    # Check format-specific options before opening a file or deserializing tensors.
+    _Check_save_mode(save_mode)
+    if save_mode not in _STATE_DICT_MODES:
+        raise ValueError("Choose a state dictionary format to read weights.")
+    if save_mode is AutoForgeModuleSaveMode.MODEL_STATE_DICT:
+        if expected_metadata is not None:
+            raise ValueError("A bare state dictionary cannot verify expected model metadata.")
+    elif expected_sha256 is not None:
+        raise ValueError("expected_sha256 requires MODEL_STATE_DICT.")
+
+    # Verify and load through one descriptor so a rename cannot substitute a different file.
+    path_ = Path(model_filename)
+    with path_.open("rb") as stream_:
+        if save_mode is AutoForgeModuleSaveMode.STATE_DICT_WITH_METADATA:
+            metadata_ = read_sidecar(path_, stream_)
+            if expected_metadata is not None and (
+                replace(metadata_, training={}) != replace(expected_metadata, training={})
+            ):
+                raise ValueError(f"Declared model metadata differs in {path_}.")
+            stream_.seek(0)
+        elif expected_sha256 is not None:
+            Verify_file(stream_, expected_sha256)
+        state_ = torch.load(stream_, weights_only=True, map_location=map_location)
+
+    # Reject nested training payloads even when the caller allows missing weights.
+    return check_weight_entries(state_, path_)
+
+
+def CheckStateDict(
+    model: nn.Module,
+    state_dict: Mapping[str, object],
+    path: Path | None = None,
+    *,
+    strict: bool = True,
+) -> None:
+    """Check weight keys, shapes and dtypes without copying or comparing tensor values.
+
+    Args:
+        model: Destination model, unchanged by the checks.
+        state_dict: Candidate weights, possibly extracted from a third-party checkpoint.
+        path: Optional filename to identify in error messages.
+        strict: Require an exact key set.
+
+    Raises:
+        ValueError: If keys, shapes or dtypes are incompatible.
+    """
+    source_ = f" in {path}" if path is not None else ""
+    target_ = model.state_dict()
+    if strict and target_.keys() != state_dict.keys():
+        missing_ = sorted(target_.keys() - state_dict.keys())
+        unexpected_ = sorted(state_dict.keys() - target_.keys())
+        raise ValueError(f"Model state keys differ. Missing: {missing_}. Unexpected: {unexpected_}.")
+
+    # Defer shape checks on lazy parameters until their first forward pass.
+    # Check dtype even then because load_state_dict would silently cast the input.
+    for name_ in target_.keys() & state_dict.keys():
+        expected_, saved_ = target_[name_], state_dict[name_]
+        if not isinstance(expected_, Tensor):
+            continue
+        if not isinstance(saved_, Tensor):
+            raise ValueError(f"Model state {name_!r} must be a tensor{source_}.")
+        if not is_lazy(expected_) and not is_lazy(saved_) and expected_.shape != saved_.shape:
+            raise ValueError(
+                f"Model state {name_!r} has shape {tuple(saved_.shape)}{source_}, "
+                f"but the target has shape {tuple(expected_.shape)}."
+            )
+        if expected_.dtype != saved_.dtype:
+            raise ValueError(
+                f"Model state {name_!r} has dtype {saved_.dtype}{source_}, "
+                f"but the target has dtype {expected_.dtype}."
+            )
+
+
+def LoadModel(
+    model: nn.Module | None,
+    model_filename: str | os.PathLike[str],
+    save_mode: AutoForgeModuleSaveMode = AutoForgeModuleSaveMode.STATE_DICT_WITH_METADATA,
+    *,
+    strict: bool = True,
+    map_location: str | torch.device = "cpu",
+    expected_metadata: ModelMetadata | None = None,
+    expected_sha256: str | None = None,
+) -> nn.Module:
+    """Restore weights into a caller-built model or load a trusted inference graph.
+
+    A weights file never chooses a Python class to import. For files with metadata
+    the loader verifies and deserializes the same open weights file. Graph formats
+    can execute code and must come from a trusted source.
+
+    Args:
+        model: Destination model for weights, or `None` for a graph.
+        model_filename: Exact path used to save the model.
+        save_mode: Format of the file. No format is inferred from its name.
+        strict: Require an exact key set. Shared tensor shapes and dtypes must
+            still match when missing and extra keys are permitted.
+        map_location: Storage device for weights or target device for a graph.
+        expected_metadata: Model description required for a warm start. Its
+            training history can differ from the history in the file.
+        expected_sha256: Expected SHA-256 of bare ``MODEL_STATE_DICT`` weights. Files
+            with metadata already record the required digest in the sidecar.
+
+    Returns:
+        The supplied module, preserving its mode, or an inference module. A
+        `torch.export` module does not support switching training mode.
+
+    Raises:
+        FileNotFoundError: If a file or required metadata sidecar is missing.
+        TypeError: If the mode is not an enum member.
+        ValueError: If the arguments, weights or metadata are incompatible.
+    """
+    _Check_save_mode(save_mode)
+    path_ = Path(model_filename)
+
+    # Use only the requested graph reader. A damaged archive must fail in that reader.
+    if save_mode not in _STATE_DICT_MODES:
+        if expected_sha256 is not None:
+            raise ValueError("expected_sha256 requires MODEL_STATE_DICT.")
+        if model is not None or expected_metadata is not None:
+            raise ValueError("Graph loading requires model=None and no model metadata.")
+        if save_mode is AutoForgeModuleSaveMode.TORCHSCRIPT:
+            graph_: nn.Module = torch.jit.load(str(path_), map_location=map_location)
+            return graph_.eval()
+        return torch.export.load(path_).module().to(map_location)
+
+    # Validate all weights before load_state_dict can update matching parameters.
+    if model is None:
+        raise ValueError("Supply the model architecture before loading a state dictionary.")
+    state_ = ReadStateDict(
+        path_,
+        save_mode,
+        map_location=map_location,
+        expected_metadata=expected_metadata,
+        expected_sha256=expected_sha256,
+    )
+    CheckStateDict(model, state_, path_, strict=strict)
+    model.load_state_dict(state_, strict=strict)
+    return model
+
+
+def CompareStateDict(
+    model: nn.Module,
+    model_filename: str | os.PathLike[str],
+    *,
+    save_mode: AutoForgeModuleSaveMode = AutoForgeModuleSaveMode.STATE_DICT_WITH_METADATA,
+) -> None:
+    """Compare each model parameter and buffer to a saved state dictionary.
+
+    Args:
+        model: Module to check without changing it.
+        model_filename: Exact weights file path.
+        save_mode: Either state dictionary format.
+
+    Raises:
+        TypeError: If the mode is not an enum member.
+        ValueError: If the format, keys, tensor metadata or values differ.
+    """
+    # Compare against the verified bytes without loading them into the live model.
+    path_ = Path(model_filename)
+    state_ = ReadStateDict(path_, save_mode)
+    CheckStateDict(model, state_, path_, strict=True)
+    for name_, current_ in model.state_dict().items():
+        saved_ = state_[name_]
+        if isinstance(current_, Tensor):
+            equal_ = isinstance(saved_, Tensor) and torch.equal(current_.cpu(), saved_)
+        else:
+            # get_extra_state can return containers of tensors. Dictionary
+            # equality would treat a whole tensor as a single boolean.
+            from pyTorchAutoForge.optimization.training._detail.state_digests import (
+                state_digest,
+            )
+
+            equal_ = state_digest(current_) == state_digest(saved_)
+        if not equal_:
+            raise ValueError(f"Mismatch in model state {name_!r}.")
+
+
+def SaveDataset(
+    datasetObj: Dataset, datasetFilePath: str = "", datasetName: str = "dataset"
+) -> None:
+    """Save a PyTorch dataset and preserve the previous file if writing fails.
+
+    Args:
+        datasetObj: Dataset to save. Custom classes must be allowed explicitly on load.
+        datasetFilePath: Destination directory. An empty path uses the current directory.
+        datasetName: Basename without the .pt extension.
+
+    Raises:
+        TypeError: If the supplied value is not a dataset.
+        OSError: If the destination cannot be written.
+    """
+    from pyTorchAutoForge._file_io import Atomic_write
+
+    # Report errors to the caller instead of leaving a truncated dataset behind.
+    if not isinstance(datasetObj, Dataset):
+        raise TypeError("SaveDataset requires a PyTorch Dataset.")
+    with Atomic_write(Path(datasetFilePath) / f"{datasetName}.pt") as stream_:
+        torch.save(datasetObj, stream_)
+
+
+def LoadDataset(datasetFilePath: str, datasetName: str = "dataset") -> Dataset:
+    """Load a trusted TensorDataset or a dataset explicitly allowed by the caller.
+
+    For a custom dataset, review its class and use ``torch.serialization.safe_globals``
+    around the call. Only load trusted files.
+
+    Args:
+        datasetFilePath: Directory containing the saved dataset.
+        datasetName: Basename without the .pt extension.
+
+    Returns:
+        The saved PyTorch dataset.
+
+    Raises:
+        TypeError: If the file contains a different object.
+        FileNotFoundError: If the file does not exist.
+    """
+    # Keep restricted loading enabled and leave existing caller permissions in place.
+    with torch.serialization.safe_globals(
+        [] if TensorDataset in torch.serialization.get_safe_globals() else [TensorDataset]
+    ):
+        dataset_ = torch.load(Path(datasetFilePath) / f"{datasetName}.pt", weights_only=True)
+    if not isinstance(dataset_, Dataset):
+        raise TypeError("LoadDataset expected a PyTorch Dataset.")
+    return dataset_

@@ -10,14 +10,17 @@ Example:
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy
-import onnx
-import torch
 
-from pyTorchAutoForge.api.onnx.OnnxRuntimeApi import OnnxRuntimeApi
-from pyTorchAutoForge.api.tensorrt.TensorrtRuntimeApi import TensorrtRuntimeApi
+from ._inputs import ModelInputs
+
+if TYPE_CHECKING:
+    import onnx
+
+    from pyTorchAutoForge.api.onnx.OnnxRuntimeApi import OnnxRuntimeApi
+    from pyTorchAutoForge.api.tensorrt.TensorrtRuntimeApi import TensorrtRuntimeApi
 
 
 class RuntimeBackend(Enum):
@@ -27,9 +30,6 @@ class RuntimeBackend(Enum):
     TENSORRT = "tensorrt"
 
 # TODO add Protocol for runtime API interface and type check concrete APIs against it? Only if different runtimes can be unified with single signature. Seems unlikely though
-# TODO add typing types to avoid long signatures
-
-
 class ModelRuntimeApi:
     """Unified runtime API that delegates to backend-specific runtime classes.
 
@@ -46,30 +46,22 @@ class ModelRuntimeApi:
     def _get_onnx_api(self) -> OnnxRuntimeApi:
         """Get lazy-initialized ONNX runtime API."""
         if self._onnx_api is None:
+            from pyTorchAutoForge.api.onnx import OnnxRuntimeApi
+
             self._onnx_api = OnnxRuntimeApi()
         return self._onnx_api
 
     def _get_tensorrt_api(self) -> TensorrtRuntimeApi:
         """Get lazy-initialized TensorRT runtime API."""
         if self._tensorrt_api is None:
+            from pyTorchAutoForge.api.tensorrt import TensorrtRuntimeApi
+
             self._tensorrt_api = TensorrtRuntimeApi()
         return self._tensorrt_api
 
     # PUBLIC API METHODS
     def onnx_forward(self,
-                     model_inputs: (torch.Tensor
-                                    | numpy.ndarray
-                                    | tuple[torch.Tensor | numpy.ndarray, ...]
-                                    | list[torch.Tensor | numpy.ndarray]
-                                    | dict[str, torch.Tensor | numpy.ndarray]
-                                    | None
-                                    ) = None,
-                     input_tensor: (torch.Tensor
-                                    | numpy.ndarray
-                                    | tuple[torch.Tensor | numpy.ndarray, ...]
-                                    | list[torch.Tensor | numpy.ndarray]
-                                    | None
-                                    ) = None,
+                     model_inputs: ModelInputs | None = None,
                      providers: list[str] | tuple[str, ...] | None = None,
                      provider_options: dict[str, dict[str, Any]] | None = None,
                      force_new_session: bool = False,
@@ -81,7 +73,6 @@ class ModelRuntimeApi:
 
         onnx_api = self._get_onnx_api()
         return onnx_api.forward(model_inputs=model_inputs,
-                                input_tensor=input_tensor,
                                 providers=providers,
                                 provider_options=provider_options,
                                 force_new_session=force_new_session,
@@ -91,19 +82,7 @@ class ModelRuntimeApi:
                                 )
 
     def tensorrt_forward(self,
-                         model_inputs: (torch.Tensor
-                                        | numpy.ndarray
-                                        | tuple[torch.Tensor | numpy.ndarray, ...]
-                                        | list[torch.Tensor | numpy.ndarray]
-                                        | dict[str, torch.Tensor | numpy.ndarray]
-                                        | None
-                                        ) = None,
-                         input_tensor: (torch.Tensor
-                                        | numpy.ndarray
-                                        | tuple[torch.Tensor | numpy.ndarray, ...]
-                                        | list[torch.Tensor | numpy.ndarray]
-                                        | None
-                                        ) = None,
+                         model_inputs: ModelInputs | None = None,
                          force_new_session: bool = False,
                          engine_bytes: bytes | None = None,
                          engine_filepath: str | None = None,
@@ -115,7 +94,6 @@ class ModelRuntimeApi:
         tensorrt_api = self._get_tensorrt_api()
         return tensorrt_api.forward(
             model_inputs=model_inputs,
-            input_tensor=input_tensor,
             force_new_session=force_new_session,
             engine_bytes=engine_bytes,
             engine_filepath=engine_filepath,
@@ -151,36 +129,23 @@ class ModelRuntimeApi:
         )
 
     def clear_session_cache(self,
-                            backend: Literal["onnx",
-                                             "tensorrt", "all"] = "all",
+                            backend: RuntimeBackend | Literal["onnx", "tensorrt", "all"] = "all",
                             ) -> None:
         """Clear cached sessions in selected backend(s).
 
         Args:
-            backend: Backend cache selector. Supported values are ``onnx``,
-                ``tensorrt``, and ``all``.
+            backend: Backend enum, name or ``all`` to discard both caches.
 
         Raises:
             ValueError: If backend selector is unsupported.
         """
-        backend_value = str(backend).lower()
-        if backend_value == "onnx":
-            if self._onnx_api is not None:
-                self._onnx_api.clear_session_cache()
-            return
-
-        if backend_value == "tensorrt":
-            if self._tensorrt_api is not None:
-                self._tensorrt_api.clear_session_cache()
-            return
-
-        if backend_value == "all":
-            if self._onnx_api is not None:
-                self._onnx_api.clear_session_cache()
-            if self._tensorrt_api is not None:
-                self._tensorrt_api.clear_session_cache()
-            return
-
-        raise ValueError(
-            "Unsupported backend cache selector. Expected one of: 'onnx', 'tensorrt', 'all'."
-        )
+        # Accept the same selector as forward without creating a backend just to clear it.
+        selected_ = backend.value if isinstance(backend, RuntimeBackend) else str(backend).lower()
+        if selected_ not in ("onnx", "tensorrt", "all"):
+            raise ValueError(
+                "Unsupported backend cache selector. Expected one of: 'onnx', 'tensorrt', 'all'."
+            )
+        if selected_ in ("onnx", "all") and self._onnx_api is not None:
+            self._onnx_api.clear_session_cache()
+        if selected_ in ("tensorrt", "all") and self._tensorrt_api is not None:
+            self._tensorrt_api.clear_session_cache()

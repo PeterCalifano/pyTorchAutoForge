@@ -2,7 +2,7 @@
 
 # TODO implement sequenced/video augmentations on the same manager contract.
 
-from typing import Any, TypeAlias
+from typing import Any
 import torch
 from dataclasses import dataclass
 import numpy as np
@@ -17,9 +17,24 @@ from pyTorchAutoForge.datasets.vector_error_models.VectorErrorsBaseClasses impor
     Vector1dAugmentationConfig,
     Vector1dAugmentationHelper,
 )
+from pyTorchAutoForge.utils.conversion_utils import ArrayOrTensor
 
-# %% Type aliases
-ndArrayOrTensor: TypeAlias = np.ndarray | torch.Tensor
+
+def _Select_rows(value: ArrayOrTensor, transforms: GeometricTransformMetadata) -> ArrayOrTensor:
+    """Apply the reference image selection to one batch of labels."""
+    # A shorter index list alone cannot distinguish labels from a camera matrix.
+    if not isinstance(value, (torch.Tensor, np.ndarray)):
+        raise TypeError("Discard requires batched tensor or NumPy labels.")
+    if value.ndim == 0 or value.shape[0] != transforms.input_batch_size:
+        raise ValueError(f"Discard requires one row per image for {transforms.input_batch_size} images.")
+
+    # Keep labels on their original device, even when Kornia runs on a different one.
+    rows_ = transforms.kept_indices
+    if rows_ is None:
+        return value
+    if isinstance(value, torch.Tensor):
+        return value[rows_.to(value.device)]
+    return value.take(rows_.cpu().numpy(), axis=0)
 
 
 @dataclass
@@ -48,7 +63,7 @@ class AugmentationManagerMetadata:
     """
 
     image_transform_metadata: GeometricTransformMetadata | None = None
-    vector_error: ndArrayOrTensor | None = None
+    vector_error: ArrayOrTensor | None = None
     sequence_metadata: Any | None = None
 
 
@@ -86,9 +101,9 @@ class AugmentationsManager(torch.nn.Module):
                 ) -> tuple[Any, ...] | tuple[tuple[Any, ...], AugmentationManagerMetadata]:
         """Augment a batch and return its inputs in the same order.
 
-        The image helper receives the first inputs, one per entry of its ``input_data_keys``.
+        The image helper receives the first inputs, one per entry of its ``data_keys``.
         The vector helper then adds its error to the input at ``target_input_index``. All
-        other inputs are returned unchanged.
+        other inputs keep their values. Discarding an image also drops its label row.
 
         Args:
             *inputs: Batch entries, for example images, keypoints and a range vector.
@@ -111,13 +126,25 @@ class AugmentationsManager(torch.nn.Module):
 
         # Kornia accepts exactly one input per data key, so keep the others out of the call.
         if self.images_augs_helper is not None:
-            num_image_inputs_ = len(self.images_augs_helper.augs_cfg.input_data_keys)
+            config_ = self.images_augs_helper.augs_cfg
+            num_image_inputs_ = len(config_.data_keys)
+            drop_label_rows_ = (
+                len(inputs) > num_image_inputs_
+                and config_.check_bright_pixels
+                and config_.on_invalid_image == "discard"
+            )
             image_outputs_ = self.images_augs_helper(
-                *outputs_[:num_image_inputs_], return_transform_metadata=return_metadata_)
+                *outputs_[:num_image_inputs_], return_transform_metadata=return_metadata_ or drop_label_rows_,
+            )
 
-            if return_metadata_:
-                image_outputs_, metadata_.image_transform_metadata = image_outputs_
-
+            # Drop the same rows from class labels and vectors outside Kornia.
+            if return_metadata_ or drop_label_rows_:
+                image_outputs_, transforms_ = image_outputs_
+                metadata_.image_transform_metadata = transforms_
+                if drop_label_rows_:
+                    outputs_[num_image_inputs_:] = [
+                        _Select_rows(value_, transforms_) for value_ in outputs_[num_image_inputs_:]
+                    ]
             outputs_[:num_image_inputs_] = image_outputs_
 
         # Add the vector error after the image transforms have updated the labels.
@@ -140,9 +167,12 @@ class AugmentationsManager(torch.nn.Module):
 
         return tuple(outputs_)
 
-    def plug_augs_helper(self, image_augs_helper: ImageAugmentationsHelper) -> None:
-        """Backward-compatible alias for plug_image_augs_helper."""
-        self.plug_image_augs_helper(image_augs_helper)
+    @property
+    def target_scale(self) -> torch.Tensor | None:
+        """Expose the image helper's target divisor to supervised training and evaluation."""
+        if self.images_augs_helper is None:
+            return None
+        return self.images_augs_helper.target_scale
 
     def plug_image_augs_helper(self, image_augs_helper: ImageAugmentationsHelper) -> None:
         """Set or replace the image helper and its entry in the manager configuration.

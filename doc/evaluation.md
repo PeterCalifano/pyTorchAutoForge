@@ -46,12 +46,12 @@ with TemporaryDirectory() as tmp_dir_:
         loader_,
         plotter_,
         device="cpu",
-        make_plot_predict_vs_target=True,
+        plot_predictions_vs_targets=True,
     )
-    stats_ = evaluator_.evaluateRegressor()
-    evaluator_.makeOutputPlots()
+    stats_ = evaluator_.evaluate()
+    evaluator_.plot_results()
 
-    print(stats_["mean_prediction_err"].round(3), stats_["num_samples"])
+    print(stats_.statistics["mean_prediction_err"].round(3), stats_.num_samples)
     print(
         sorted(path_.name for path_ in Path(plotter_.output_folder).iterdir())
     )
@@ -70,39 +70,59 @@ Output, after the printed table of statistics:
 function, a data loader that yields `(inputs, targets)`, and a `ResultsPlotterHelper`. Without
 `device`, PTAF selects a device, which can be a GPU.
 
-`evaluateRegressor()` runs the model over the loader once, in order. The prediction error of each
-sample is `prediction - target`, or the result of `custom_eval_fcn(prediction, target)` if given.
-The method returns a dictionary of NumPy arrays with one value per output:
+`evaluate()` runs the model over the loader once, in order. The prediction error of each
+sample is `prediction - target`, or the result of `error_fn(prediction, target)` if given.
+The method returns a `RegressionReport` and stores it in `evaluator_.stats`. This attribute is
+`None` before the first evaluation. Read the signed errors of `N` samples and `K` outputs from
+`report.errors`, a NumPy array of shape `[N, K]`. Read the number of samples from
+`report.num_samples` and the names with units from `report.error_labels`.
 
-- `prediction_err`: the errors, shape `[N, K]` for `N` samples and `K` outputs;
-- `mean_prediction_err`, `median_prediction_err`, `std_prediction_err`: statistics of the signed
-  errors;
-- `average_abs_prediction_err`, `median_abs_prediction_err`, `max_abs_prediction_err`: statistics
-  of the absolute errors;
-- `quant68_abs_prediction_err`, `quant95_abs_prediction_err`, `quant99p7_abs_prediction_err`: the
-  68%, 95% and 99.7% quantiles of the absolute errors.
+Each value in `report.statistics` is one vector of length `K`.
 
-It also holds `num_samples`, `error_labels` (names and units from the plotter config) and `avg_loss`.
-`avg_loss` weights each batch mean by its sample count, then divides by the total sample count.
-Use a mean-reduced loss such as `nn.MSELoss(reduction="mean")`. A dictionary loss can return the
-mean under `"lossValue"` or `"loss_value"`.
+- `mean_prediction_err`, `median_prediction_err` and `std_prediction_err` describe signed errors.
+- `mean_abs_prediction_err`, `median_abs_prediction_err` and `max_abs_prediction_err` describe
+  absolute errors.
+- `quant68_abs_prediction_err`, `quant95_abs_prediction_err`, `quant99_abs_prediction_err` and
+  `quant99p7_abs_prediction_err` give the 68%, 95%, 99% and 99.7% quantiles of absolute errors.
+
+`report.mean_loss` combines batch means using the [same counts as training](training_engine.md#training-loss-terms).
+For example, `nn.MSELoss(reduction="mean")` counts elements. To count only valid targets, wrap
+the loss as `CustomLossFcn(loss, count_fn=...)` or return `lossValue` and `lossCount` from it.
+A batch with a zero count contributes
+no loss. If every count is zero or `loss_fn=None`, `report.mean_loss` is `None`.
+
+The count applies only to the loss. The error table and plots still include every sample.
+A custom loss that ignores a missing label cannot tell the evaluator which output to exclude.
+The evaluator and manager both use `TrainingEngine.evaluate` with `TrainingStep.paired`.
+It keeps the loader's sampler and collate function.
 
 The method prints the statistics as a table and saves them to `eval_stats.json` in the output
-folder of the plotter. PTAF installs `tabulate` to format the table.
+folder of the plotter. The file contains the vectors only. PTAF installs `tabulate` to format the table.
+
+Convert targets to model units once in the loader or in the paired transform. For example, a
+model predicting 2 for a raw label of 4 needs a target divisor of 2. Passing that raw 4 directly
+and multiplying the error by 2 instead gives a displayed error of −4. The display scale leaves
+the loss in model units. NumPy receives bfloat16 samples as float32 and preserves float64.
 
 `output_scale_factors` multiplies the errors of each output, for example to convert normalized
 targets back to physical units. Without it, the evaluator uses `unit_scalings` of the plotter.
+For example, with `entriesNames=["x", "y"]`, the mapping `{"y": 10, "x": 2}` scales the first column
+by two and the second by ten. Use one finite, nonzero factor or one per output. A scale override in
+`plot_results` changes the displayed units and leaves the saved values intact.
 
-`makeOutputPlots()` plots a histogram of the errors of each output. Set
-`make_plot_predict_vs_target=True` to also plot predictions against targets. With
-`indep_variable_boxplot` or `indep_variable_dependenceplot`, an array with one value per sample,
+`plot_results()` plots a histogram of the errors of each output. Set
+`plot_predictions_vs_targets=True` to also plot predictions against targets. With
+`boxplot_variable` or `dependence_variable`, an array with one value per sample,
 the evaluator collects the samples needed to plot the errors against that variable.
+A length mismatch raises `ValueError` before any plots are drawn.
+If the independent variable is constant, each output has a single box at that value.
 
 ## Plot saved errors
 
 {class}`~pyTorchAutoForge.evaluation.ResultsPlotter.ResultsPlotterHelper` plots histograms from any
-dictionary with a `prediction_err` array of shape `[N, K]`. It draws a line at the mean error if
-`mean_prediction_err` is present.
+mapping, including a read-only mapping, with a `prediction_err` array of shape `[N, K]`. It draws a line at the mean error if
+`mean_prediction_err` is present. A missing `prediction_err` raises `ValueError`.
+For an evaluator report, use `evaluator_.plot_results()` so the display scale is applied once.
 {class}`~pyTorchAutoForge.evaluation.ResultsPlotter.ResultsPlotterConfig` sets:
 
 - `entriesNames` and `units`: one name and one unit per output;
@@ -114,7 +134,7 @@ dictionary with a `prediction_err` array of shape `[N, K]`. It draws a line at t
   `plotter.output_folder`.
 
 Call `plotter.histPredictionErrors(stats)`, or pass `stats` to the constructor and call it without
-arguments. With `backend_module_=backend_module.MATPLOTLIB` and no custom palette, the plotter
+arguments. With `backend_module_=PlotBackend.MATPLOTLIB` and no custom palette, the plotter
 samples one color per output from the Viridis colormap.
 
 ## Profile inference

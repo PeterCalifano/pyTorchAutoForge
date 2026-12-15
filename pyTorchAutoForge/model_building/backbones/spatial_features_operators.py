@@ -1,148 +1,129 @@
+"""Compute the expected position of each feature channel on a pixel or endpoint grid."""
+
+import math
+
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
-from torch import Tensor, is_tensor
-import numpy as np
+from torch import Tensor, nn
 
-def spatial_softargmax(feature_map):
-    # feature_map shape: (N, C, H, W)
-    N, C, H, W = feature_map.shape
-    # Apply softmax over HxW per channel
-    prob = F.softmax(feature_map.view(N, C, -1), dim=-1).view(N, C, H, W)
-
-    # Create coordinate grids normalized to [-1, 1]
-    x_coords = torch.linspace(-1, 1, W, device=feature_map.device)
-    y_coords = torch.linspace(-1, 1, H, device=feature_map.device)
-
-    # Compute expected coordinates
-    # sum over rows (y) and cols (x) weighted by probabilities
-    # prob.sum(dim=2) collapses y dimension -> shape (N,C,W) for x
-    x_expectation = (prob.sum(dim=2) * x_coords).sum(dim=2)  # (N, C)
-    y_expectation = (prob.sum(dim=3) * y_coords).sum(dim=2)  # (N, C)
-    # coordinates in normalized [-1,1] space
-    return x_expectation, y_expectation
+from pyTorchAutoForge.model_building._validation import (
+    _Require_positive_int,
+    _Require_positive_int_pair,
+)
 
 
-class SpatialKptFeatureSoftmaxLocator(nn.Module):
-    """
-    A module that computes the spatial soft-argmax of a feature map.
-    It takes a feature map of shape (B, C, H, W) and returns the expected x and y coordinates
-    for each channel, normalized to [-1, 1]. The output shape is (B, C) for both x and y coordinates.
-    The resolution of the grid is given by the input size.
+def _Spatial_expectation(feature_map: Tensor, x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
+    """Normalize each channel over all pixels and average the corresponding coordinates."""
+    # Flatten the same two dimensions for both grids, including after a permute.
+    probability_ = feature_map.flatten(2).softmax(dim=-1)
+    return (probability_ * x).sum(dim=-1), (probability_ * y).sum(dim=-1)
+
+
+def spatial_softargmax(feature_map: Tensor) -> tuple[Tensor, Tensor]:
+    """Compute expected coordinates on a grid with endpoints at −1 and 1.
+
     Args:
-        height (int): The height of the input feature map.
-        width (int): The width of the input feature map.
-    """     
+        feature_map: Logits with shape (batch, channels, height, width).
 
-    def __init__(self, 
-                 input_resolution: tuple[int, int], 
-                 num_input_channels : int = 1,
-                 downsampling_res_factor: int | float | tuple[float, float] | tuple[int, int] = (1.0, 1.0),
-                 expectation_normalization_factor: int | float | tuple[float, float] | tuple[int, int] = (1.0, 1.0)) -> None:
+    Returns:
+        The x and y coordinates as separate (batch, channels) tensors.
+    """
+    # Keep the normalized endpoint convention distinct from integer pixel centres.
+    _, _, height_, width_ = feature_map.shape
+    x_ = torch.linspace(-1, 1, width_, device=feature_map.device).repeat(height_)
+    y_ = torch.linspace(-1, 1, height_, device=feature_map.device).repeat_interleave(width_)
+    return _Spatial_expectation(feature_map, x_, y_)
+
+
+def _Coordinate_factors(name: str, values: float | tuple[float, float]) -> Tensor:
+    """Check both axes before storing coordinate scales or divisors as buffers."""
+    axes_ = values if isinstance(values, tuple) else (values, values)
+    if len(axes_) != 2 or any(
+        isinstance(value_, bool) or not isinstance(value_, (int, float))
+        or not math.isfinite(value_) or value_ <= 0 for value_ in axes_
+    ):
+        raise ValueError(f"{name} must be a positive finite number or an (x, y) pair.")
+    return torch.tensor(axes_, dtype=torch.float32)
+
+
+class SpatialSoftArgmax2d(nn.Module):
+    """Compute one expected pixel position per channel, with the top-left pixel at (0, 0).
+
+    Args:
+        input_resolution: Height and width of the feature maps.
+        num_input_channels: Number of maps per image.
+        downsampling_res_factor: Multiplier from map indices to image pixels.
+        expectation_normalization_factor: Divisor applied to the image coordinates.
+            Both factors accept a scalar or an (x, y) pair.
+    """
+
+    x_coords: Tensor
+    y_coords: Tensor
+    downsampling_res_factor: Tensor
+    expectation_normalization_factor: Tensor
+
+    def __init__(
+        self,
+        input_resolution: tuple[int, int],
+        num_input_channels: int = 1,
+        downsampling_res_factor: float | tuple[float, float] = (1.0, 1.0),
+        expectation_normalization_factor: float | tuple[float, float] = (1.0, 1.0),
+    ) -> None:
+        """Store the fixed grid and scaling factors on the module's device."""
         super().__init__()
-        
-        self.height, self.width = input_resolution
+        self.height, self.width = _Require_positive_int_pair("input_resolution", input_resolution)
+        _Require_positive_int("num_input_channels", num_input_channels)
         self.num_input_channels = num_input_channels
 
-        # Create coordinate buffers normalized to [-1, 1]
-        #x_coords = torch.linspace(-1.0, 1.0, self.width)
-        #y_coords = torch.linspace(-1.0, 1.0, self.height)
-
-        # Pixel‐based coordinate buffers, shape (HW,)
-        #xs = torch.arange(0, self.width, dtype=torch.float32)        
-        #ys = torch.arange(0, self.height, dtype=torch.float32)
-
-        #xs_flat = xs.repeat(self.height)            # [0,1,..,W-1, 0,1,..,W-1, …]
-        #ys_flat = ys.repeat_interleave(self.width)  # [0..0,1..1,..H-1..H-1]
-
-        xs_flat = torch.tensor(np.tile(np.arange(self.width), self.height),
-                               dtype=torch.float32).unsqueeze(0)
-        ys_flat = torch.tensor(np.repeat(np.arange(self.height), self.width),
-                               dtype=torch.float32).unsqueeze(0)
-
-        # If int or float, convert to tuple
-        if isinstance(downsampling_res_factor, (int, float)):
-            downsampling_res_factor = (float(downsampling_res_factor), float(downsampling_res_factor))
-
-        elif isinstance(downsampling_res_factor, tuple) and len(downsampling_res_factor)== 2:
-            downsampling_res_factor = (float(downsampling_res_factor[0]), float(downsampling_res_factor[1]))
-
-        else:
-            raise ValueError("downsampling_res_factor must be an int, float or a tuple of two floats.")
-
-        if isinstance(expectation_normalization_factor, (int, float)):
-            expectation_normalization_factor = (float(expectation_normalization_factor), float(expectation_normalization_factor))
-        
-        elif isinstance(expectation_normalization_factor, tuple) and len(expectation_normalization_factor) == 2:
-            expectation_normalization_factor = (float(expectation_normalization_factor[0]), float(expectation_normalization_factor[1]))
-
-        else:
-            raise ValueError("expectation_normalization_factor must be an int, float or a tuple of two floats.")
-
-
-        # Register data buffers
-        self.register_buffer("x_coords", xs_flat.view(1,1,-1))  # shape (W,)
-        self.register_buffer("y_coords", ys_flat.view(1,1,-1))  # shape (H,)
-        self.register_buffer('downsampling_res_factor',
-                             torch.tensor(downsampling_res_factor, dtype=torch.float32))
-        self.register_buffer('expectation_normalization_factor',
-                             torch.tensor(expectation_normalization_factor, dtype=torch.float32))
-
+        # Retain the names and flat row-major layout of saved coordinate grids.
+        x_ = torch.arange(self.width, dtype=torch.float32).repeat(self.height)
+        y_ = torch.arange(self.height, dtype=torch.float32).repeat_interleave(self.width)
+        self.register_buffer("x_coords", x_.view(1, 1, -1))
+        self.register_buffer("y_coords", y_.view(1, 1, -1))
+        self.register_buffer(
+            "downsampling_res_factor",
+            _Coordinate_factors("downsampling_res_factor", downsampling_res_factor),
+        )
+        self.register_buffer(
+            "expectation_normalization_factor",
+            _Coordinate_factors("expectation_normalization_factor", expectation_normalization_factor),
+        )
 
     def forward(self, feature_map: Tensor) -> Tensor:
-        B, C, H, W = feature_map.shape
+        """Return interleaved x, y coordinates of shape (batch, 2 * channels)."""
+        # A wrong grid can have the same number of pixels with swapped height and width.
+        expected_ = (self.num_input_channels, self.height, self.width)
+        if not torch.jit.is_tracing() and feature_map.shape[1:] != expected_:
+            raise ValueError(
+                f"Expected channel, height and width {expected_}, got {tuple(feature_map.shape[1:])}."
+            )
 
-        assert H == self.height and W == self.width, (f"Input feature_map size ({H}, {W}) must match module initialization ({self.height}, {self.width})")
-
-        # Apply softmax over spatial dimensions per channel
-        probability_mask_flat = F.softmax(feature_map.view(B, C, -1), dim=2) # shape (B, C, HW)
-
-        # Expected x coordinates: sum over y dimension then weighted by x_coords
-        x_expectation = (probability_mask_flat * self.x_coords).sum(dim=2)  # shape (B, C)
-
-        # Expected y coordinates: sum over x dimension then weighted by y_coords
-        y_expectation = (probability_mask_flat * self.y_coords).sum(dim=2)  # shape (B, C)
-
-        # Scale coordinates by downsampling factor to the original input resolution
-        pred_x = x_expectation * self.downsampling_res_factor[0]
-        pred_y = y_expectation * self.downsampling_res_factor[1]
-
-        # Normalize coordinates by expectation normalization factor
-        pred_x = pred_x / self.expectation_normalization_factor[0]
-        pred_y = pred_y / self.expectation_normalization_factor[1]
-
-        # Stack coordinates into (B, C, 2) shape
-        xy_pred_coordinates = torch.stack((pred_x, pred_y), dim=2)
-
-        # Flatten to (B, -1) stacking keypoints (x,y) for each channel
-        return xy_pred_coordinates.view(B, C * 2)
-
+        x_, y_ = _Spatial_expectation(feature_map, self.x_coords, self.y_coords)
+        xy_ = torch.stack((x_, y_), dim=-1) * self.downsampling_res_factor
+        return (xy_ / self.expectation_normalization_factor).flatten(1)
 
 
 # Runnable example
 if __name__ == "__main__":
-    # Create a random feature map of shape (batch=2, channels=4, height=5, width=7)
-    feature_map = torch.randn(2, 4, 5, 7)
-    module = SpatialKptFeatureSoftmaxLocator(5, 7)
-    xy_out = module(feature_map)
+    import tempfile
+    from pathlib import Path
 
-    print("Output shapes:")
-    print("xy:", xy_out.shape)  # expected (2, 4, 2)
-    print("\nSample outputs:")
-    print("xy:", xy_out)
+    from pyTorchAutoForge.api.onnx import OnnxModelHandler
 
-    # Test ONNX export compatibility
-    dummy_input = torch.randn(1, 3, 5, 7)
+    # Use a uniform map so each detected point lies at the grid centre (3, 2).
+    sample_ = torch.zeros(1, 2, 5, 7)
+    model_ = SpatialSoftArgmax2d((5, 7), num_input_channels=2).eval()
+    print(model_(sample_))  # tensor([[3., 2., 3., 2.]])
 
-    try:
-        torch.onnx.export(
-            module,
-            dummy_input,
-            "spatial_softargmax.onnx",
+    # Verify both the requested opset and the result through ONNX Runtime. Write the
+    # model to a temporary folder so the example leaves no file in the working directory.
+    with tempfile.TemporaryDirectory() as folder_:
+        handler_ = OnnxModelHandler(
+            model_, sample_, onnx_export_path=str(Path(folder_) / "spatial_softargmax.onnx"),
             opset_version=11,
-            input_names=["input"],
-            output_names=["xy_out"]
         )
-        print("\nONNX export succeeded: 'spatial_softargmax.onnx'")
-    except Exception as e:
-        print(f"\nONNX export failed: {e}")
+        handler_.export_onnx(
+            backend="torchscript", IO_names={"input": ["input"], "output": ["xy_out"]},
+            dynamic_axes={"input": {0: "batch"}, "xy_out": {0: "batch"}},
+        )
+        outputs_ = handler_.onnx_forward(model_inputs=sample_, providers=["CPUExecutionProvider"])
+        print(outputs_["xy_out"])

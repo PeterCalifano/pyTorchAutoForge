@@ -1,56 +1,37 @@
-import numpy as np
-from pyTorchAutoForge.evaluation import ModelProfilerHelper
+"""Profile an existing model after loading its weights into a new instance.
+
+Run `python -m examples.example_ModelProfiler` with PyTorch installed.
+The CPU profiler prints a table and the linear map produces [[6.0], [-2.0]].
+"""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import torch
-import os 
-from pyTorchAutoForge.api.torch import SaveModel
+from torch import nn
 
-saveTraced = True
-def main():
+from pyTorchAutoForge.api.torch import LoadModel, SaveModel
+from pyTorchAutoForge.evaluation import ModelProfilerHelper
 
-    raise NotImplementedError("This example is not working yet, need to fix the model loading and saving")
 
-    # Load model from state dictionary
-    home_dir = os.path.expanduser("~")
-    checkpoints_path = f"{home_dir}/devDir/nav-frontend/.experimental/checkpoints/"
-    state_name = "classy-skink-613_epoch_3888_cpu"
-    #state_name = "funny-donkey-284_epoch_4959_cpu"
+def main() -> None:
+    """Save, reload and profile a two-feature regression model on the CPU."""
+    # Use known weights so the example also verifies the loaded model's predictions.
+    model_ = nn.Linear(2, 1)
+    with torch.no_grad():
+        model_.weight.copy_(torch.tensor([[2.0, -1.0]]))
+        model_.bias.fill_(3.0)
+    with TemporaryDirectory() as run_:
+        path_ = SaveModel(model_, Path(run_) / "linear.pth")
+        restored_ = LoadModel(nn.Linear(2, 1), path_).eval()
 
-    nn_model_state = checkpoints_path + state_name + ".pth"
+    # Supply the exact batch to the profiler and to the prediction call.
+    sample_ = torch.tensor([[4.0, 5.0], [-2.0, 1.0]])
+    profiler_ = ModelProfilerHelper(restored_, sample_, device="cpu")
+    profiler_.run_prof()
+    with torch.no_grad():
+        print(restored_(sample_).tolist())
 
-    output_prof_folder = f"{home_dir}/devDir/nav-frontend/.experimental/profiling_results/"
-    os.makedirs(output_prof_folder, exist_ok=True)
-
-    output_prof_filename = os.path.join(
-        output_prof_folder, f"{state_name}_profiling_results.json")
-    fc_layer_sizes = [128, 64, 8, 32, 16]
-    disable_bn = True
-
-    # Load model
-    # The loader of this checkpoint no longer exists, so load the whole saved model instead
-    model = torch.load(nn_model_state, weights_only=False).to('cpu')
-
-    ############ DEVTMP ############
-    # Attempt to load model from dict --> need to save the model directly calling model.save()
-    #model = torch.load(nn_model_state)
-    ################################
-
-    # Define profiler object
-    profiler = ModelProfilerHelper(model, input_shape_or_sample=(1, 14), device='cpu', record_shapes=True, with_stack=True, output_prof_filename=output_prof_filename)
-
-    # Print model summary
-    model_stats = profiler.make_summary()
-
-    # Run profiler
-    output_prof = profiler.run_prof()
-
-    # Save traced and make netron diagram
-    if saveTraced:
-        # Save model as traced
-        SaveModel(model, checkpoints_path + state_name,
-                    save_as_traced=True, example_input = torch.rand(1, 14), target_device='cpu') 
-        
-        profiler.make_netron_diagram(checkpoints_path + state_name + ".pt")
-    
 
 if __name__ == "__main__":
     main()

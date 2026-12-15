@@ -1,7 +1,8 @@
+"""Convert NumPy arrays, PyTorch tensors and dataset metadata between formats."""
+
 import yaml, sys, os, json
 from torch import Tensor, from_numpy
 import numpy as np
-from numpy import ndarray
 from numpy.typing import NDArray
 import torch
 from typing import Any, Literal, TypeAlias
@@ -9,32 +10,92 @@ from pathlib import Path
 import numbers
 
 # %% Types
+ArrayOrTensor: TypeAlias = np.ndarray | Tensor
 dtype_: TypeAlias = np.dtype | torch.dtype | Literal["source"]
 numpy_types : TypeAlias = np.floating | np.integer | np.bool_
 
 # %% Interfaces between numpy and torch tensors
 
-def torch_to_numpy(tensor: Tensor | NDArray[numpy_types], dtype: dtype_ = "source") -> NDArray[numpy_types]:
+def Rgb_to_grayscale(x: torch.Tensor) -> torch.Tensor:
+    """Return one grayscale channel per image as a BCHW tensor.
 
+    Args:
+        x: A grayscale image, CHW image or BCHW batch. RGB uses the Rec. 601
+            weights. Other multiple-channel inputs use a channel mean.
+
+    Returns:
+        The grayscale image with an explicit batch and channel axis.
+    """
+    # Add only the missing axes. Quantiles and gradients require floating-point values.
+    if x.ndim not in (2, 3, 4):
+        raise ValueError(f"Expected HW, CHW or BCHW, got {tuple(x.shape)}.")
+    images_ = x if x.is_floating_point() else x.float()
+    if x.ndim == 2:
+        return images_[None, None]
+    if x.ndim == 3:
+        images_ = images_[None]
+    if images_.shape[1] == 1:
+        return images_
+    if images_.shape[1] == 3:
+        return 0.299 * images_[:, :1] + 0.587 * images_[:, 1:2] + 0.114 * images_[:, 2:3]
+    return images_.mean(dim=1, keepdim=True)
+
+
+def Divide_targets_by_scale(targets: Tensor, scale: Tensor) -> Tensor:
+    """Divide targets by the same scale in training and evaluation.
+
+    Args:
+        targets: Labels in the source units.
+        scale: Scalar or per-output divisors broadcastable to the target shape.
+
+    Returns:
+        Labels in model units. Floating labels retain their precision. Integer
+        labels become floating-point values under true division.
+
+    Raises:
+        ValueError: Broadcasting the divisors would add targets.
+    """
+    # NumPy supplies float64 vectors even for float32 labels. Preserve the dtype
+    # expected by the loss while computing the quotient at the higher precision.
+    scaled_ = targets / scale.to(targets.device)
+    if scaled_.shape != targets.shape:
+        raise ValueError("target_scale must preserve the target shape.")
+    return scaled_.to(targets.dtype) if targets.is_floating_point() else scaled_
+
+
+def torch_to_numpy(
+    tensor: Tensor | NDArray[numpy_types], dtype: dtype_ = "source"
+) -> NDArray[numpy_types]:
+    """Convert a tensor or array to a NumPy array on the CPU.
+
+    Args:
+        tensor: Tensor to detach or NumPy array to reuse.
+        dtype: NumPy output dtype, or "source" to keep the input precision.
+
+    Returns:
+        An array that may share CPU storage with the input. NumPy has no native
+        bfloat16 dtype, so bfloat16 values are represented exactly as float32.
+
+    Raises:
+        ValueError: The input is neither a tensor nor a NumPy array.
+        TypeError: A Torch dtype was supplied instead of a NumPy dtype.
+    """
+    # Convert only the unsupported dtype before crossing the NumPy boundary.
     if isinstance(tensor, Tensor):
-
-        # Convert to torch tensor to numpy array
-        array : ndarray = tensor.detach().cpu().numpy() if tensor.requires_grad else tensor.cpu().numpy()
-        
-        if dtype == "source":
-            # Return the numpy array with the same dtype as the source tensor
-            return array
-        
-        return array.astype(dtype)
-
-    elif isinstance(tensor, ndarray):
-
-        if dtype == "source":
-            # Return the numpy array with the same dtype as the source tensor
-            return tensor
-        return tensor.astype(dtype)
+        cpu_ = tensor.detach().cpu()
+        array_ = (cpu_.float() if cpu_.dtype == torch.bfloat16 else cpu_).numpy()
+    elif isinstance(tensor, np.ndarray):
+        array_ = tensor
     else:
         raise ValueError("Input must be a torch.Tensor or np.ndarray")
+
+    # Preserve the input precision unless a NumPy conversion was requested.
+    if dtype == "source":
+        return array_
+    if isinstance(dtype, torch.dtype):
+        raise TypeError("Pass a NumPy dtype to torch_to_numpy.")
+    return array_.astype(dtype)
+
 
 def numpy_to_torch(array: Tensor | NDArray[numpy_types], dtype: dtype_ = "source") -> Tensor:
 

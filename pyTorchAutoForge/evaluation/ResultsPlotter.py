@@ -1,60 +1,112 @@
-import matplotlib.pyplot as plt
-import seaborn as sns
-from enum import Enum
-import numpy as np
-from dataclasses import dataclass, field 
+"""Plot regression residuals using the same output units as the evaluator."""
+
+from __future__ import annotations
+
 import os
-from matplotlib.gridspec import GridSpec
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import TypeAlias
 
-# TODO (PC, important!) review tests and compare with those in tests/. Move or delete these here!
+import matplotlib.pyplot as plt
+import numpy as np
+import seaborn as sns
+from matplotlib.axes import Axes
+from matplotlib.figure import Figure
+from numpy.typing import NDArray
 
-class backend_module(Enum):
-    MATPLOTLIB = "Use matplotlib for plotting",
-    SEABORN = "Use seaborn for plotting"
+UnitScalings: TypeAlias = dict[str, float] | Sequence[float] | NDArray[np.generic] | float
+
+
+def _Unit_scale_factors(
+    values: UnitScalings, names: Sequence[str] | None,
+) -> NDArray[np.float64]:
+    """Resolve named scale factors in the same order as the model outputs."""
+    # Match the configured output names even when the dictionary was built in another order.
+    if isinstance(values, dict):
+        try:
+            values = [values[name_] for name_ in (names if names is not None else values)]
+        except KeyError as error_:
+            raise ValueError(f"Missing unit scaling for {error_.args[0]!r}.") from error_
+
+    # Allow one common factor or one per output. A plot can override the units later.
+    factors_ = np.asarray(values, dtype=np.float64)
+    if factors_.ndim > 1 or (names is not None and factors_.size not in (1, len(names))):
+        raise ValueError("Provide one unit scaling or one per output.")
+    if not factors_.size or not np.isfinite(factors_).all() or (factors_ == 0).any():
+        raise ValueError("Unit scalings must be finite and nonzero.")
+    return factors_
+
+
+def _Output_names(
+    count: int, names: Sequence[str] | None, units: Sequence[str] | None,
+) -> Sequence[str]:
+    """Use one label per output in reports and plots."""
+    if count < 1:
+        raise ValueError("Provide at least one output.")
+    if names is None:
+        names = [f"Output {index_}" for index_ in range(count)]
+    if len(names) != count or (units is not None and len(units) != count):
+        raise ValueError("Supply one name and unit per output.")
+    return names
+
+
+def _Output_grid(count: int, size: int) -> tuple[Figure, list[Axes]]:
+    """Lay out one panel per output, without empty panels on the last row."""
+    columns_ = int(np.ceil(np.sqrt(count)))
+    rows_ = int(np.ceil(count / columns_))
+    fig_, axes_ = plt.subplots(
+        rows_, columns_, figsize=(columns_ * size, rows_ * size), squeeze=False
+    )
+    for extra_ in axes_.flat[count:]:
+        fig_.delaxes(extra_)
+    return fig_, list(axes_.flat[:count])
+
+
+class PlotBackend(Enum):
+    """Library that draws the error histograms."""
+
+    MATPLOTLIB = "matplotlib"
+    SEABORN = "seaborn"
 
 @dataclass
-class ResultsPlotterConfig():
+class ResultsPlotterConfig:
+    """Set output labels, units and histogram formatting."""
+
     save_figs: bool = False
-    unit_scalings: dict | None = None
+    unit_scalings: UnitScalings | None = None
     num_of_bins: int = 100
-    colours: list = field(default_factory=list)
+    colours: list[str] = field(default_factory=list)
     units: tuple[str, ...] | list[str] | None = None
     entriesNames: tuple[str, ...] | list[str] | None = None
     output_folder: str = "eval_results"
 
-class ResultsPlotterHelper():
-    """
-    ResultsPlotter is a class for plotting the results of prediction errors using different backends like Matplotlib or Seaborn.
-    Attributes:
-        loaded_stats (dict): Dictionary containing the loaded statistics.
-        backend_module (backend_module): The backend module to use for plotting (e.g., Matplotlib or Seaborn).
-        stats (dict): Dictionary containing the statistics to be plotted.
-        units (list): List of units for each entry.
-        colours (list): List of colours for each entry.
-        entriesNames (list | None): List of names for each entry.
-        unit_scalings (dict): Dictionary containing scaling factors for each entry.
-        save_figs (bool | None): Flag to indicate whether to save the figures.
-    Methods:
-        __init__(stats: dict = None, backend_module_: backend_module = backend_module.SEABORN, config: ResultsPlotterConfig = None) -> None:
-            Initializes the ResultsPlotter with the given statistics, backend module, and configuration.
-        histPredictionErrors(stats: dict = None, entriesNames: list | None = None, units: list | None = None, unit_scalings: dict | list | np.ndarray | float | int = None, colours: list | None = None, num_of_bins: int = 100) -> None:
-            Plots a histogram of prediction errors per component without absolute value. Requires EvaluateRegressor() to be called first and matplotlib to work in Interactive Mode.
-    """
-    def __init__(self, stats: dict | None = None, 
-                 backend_module_: backend_module = backend_module.SEABORN, 
-                 config: ResultsPlotterConfig | None = None) -> None:
+class ResultsPlotterHelper:
+    """Plot one signed error histogram per output, with an optional mean line.
 
+    Args:
+        stats: Saved errors to plot when a call does not supply statistics.
+        backend_module_: Matplotlib or Seaborn histogram implementation.
+        config: Output labels, scale factors, colours and output directory.
+    """
+
+    def __init__(
+        self, stats: Mapping[str, object] | None = None,
+        backend_module_: PlotBackend = PlotBackend.SEABORN,
+        config: ResultsPlotterConfig | None = None,
+    ) -> None:
+        # Keep the caller's settings unchanged when choosing an unused output folder.
+        config_ = config or ResultsPlotterConfig()
         self.loaded_stats = stats
         self.backend_module = backend_module_
-        self.stats = None
-
-        # Assign all config attributes dynamically TODO change by keeping config attribute!
-        if config is None:
-            # Define default values
-            config = ResultsPlotterConfig()
-
-        for key, value in vars(config).items():
-            setattr(self, key, value)
+        self.stats: Mapping[str, object] | None = None
+        self.entriesNames = config_.entriesNames
+        self.units = config_.units
+        self.unit_scalings = config_.unit_scalings
+        self.save_figs = config_.save_figs
+        self.colours = config_.colours
+        self.num_of_bins = config_.num_of_bins
+        self.output_folder = config_.output_folder
 
         # Determine output folder. Reuse requested folder when possible; append numeric suffix only if needed.
         base_output_folder = self.output_folder
@@ -75,275 +127,95 @@ class ResultsPlotterHelper():
         print(f"Output results will be saved to folder {tmp_output_folder}")
         os.makedirs(self.output_folder, exist_ok=True) if self.output_folder is not None else None
 
-    def histPredictionErrors(self, 
-                             stats: dict = None, 
-                             entriesNames: list = None, 
-                             units: list = None,
-                             unit_scalings: dict | list | np.ndarray | float | int = None, 
-                             colours: list = None, 
-                             num_of_bins: int = 100) -> int:
+    def histPredictionErrors(
+        self,
+        stats: Mapping[str, object] | None = None,
+        entriesNames: Sequence[str] | None = None,
+        units: Sequence[str] | None = None,
+        unit_scalings: UnitScalings | None = None,
+        colours: list[str] | None = None,
+        num_of_bins: int | None = None,
+    ) -> None:
+        """Show or save the error distributions in the requested units.
+
+        Args:
+            stats: Mapping with signed errors under `prediction_err` and optionally
+                their means under `mean_prediction_err`.
+            entriesNames: One label per output.
+            units: One unit per output, when supplied.
+            unit_scalings: One factor, a sequence or a mapping by label.
+            colours: Histogram colours in output order.
+            num_of_bins: Override the configured histogram bin count.
+
+        Raises:
+            TypeError: The statistics are not a mapping.
+            ValueError: Errors are missing or their shape, means, labels or units disagree.
         """
-        Method to plot histogram of prediction errors per component without absolute value. EvaluateRegressor() must be called first.
-        Requires matplotlib to work in Interactive Mode.
-        """
+        # Validate read-only mappings before creating a figure.
+        stats_ = self.loaded_stats if stats is None else stats
+        if stats_ is not None and not isinstance(stats_, Mapping):
+            raise TypeError("Expected a mapping of evaluation statistics.")
+        if stats_ is None or "prediction_err" not in stats_:
+            raise ValueError("Provide prediction_err to plot the errors.")
+        errors_ = np.asarray(stats_["prediction_err"])
+        if errors_.ndim != 2 or not errors_.shape[0]:
+            raise ValueError("Provide prediction_err with shape (samples, outputs).")
+        count_ = errors_.shape[1]
+        means_ = np.asarray(stats_["mean_prediction_err"]) if "mean_prediction_err" in stats_ else None
+        if means_ is not None and means_.shape != (count_,):
+            raise ValueError("Provide one mean_prediction_err value per output.")
 
-        if units == None and self.units != None:
-            units = self.units
+        # Resolve the units once for both the histogram and the mean line.
+        units = self.units if units is None else units
+        names_ = _Output_names(count_, self.entriesNames if entriesNames is None else entriesNames, units)
+        scalings_ = self.unit_scalings if unit_scalings is None else unit_scalings
+        scales_ = _Unit_scale_factors(1.0 if scalings_ is None else scalings_, names_)
+        factors_ = np.broadcast_to(scales_, (count_,))
+        if num_of_bins is None:
+            num_of_bins = self.num_of_bins
+        self.stats = stats_
 
-        assert (units is not None if entriesNames is not None else True)
-        assert (len(entriesNames) == len(units) if entriesNames is not None else True)
-
-        # DATA: Check if stats dictionary is empty
-        if stats == None:
-            self.stats = self.loaded_stats
+        # Use a palette matching the number of outputs if no complete list was supplied.
+        colours_ = self.colours if colours is None else colours
+        palette_: Sequence[str | tuple[float, float, float] | tuple[float, float, float, float]]
+        if len(colours_) >= count_:
+            palette_ = colours_
+        elif self.backend_module == PlotBackend.MATPLOTLIB:
+            colormap_ = plt.get_cmap("viridis", count_)
+            palette_ = list(colormap_(np.arange(count_)))
+        elif self.backend_module == PlotBackend.SEABORN:
+            palette_ = sns.color_palette("husl", count_)
         else:
-            self.stats = stats
+            raise ValueError("Invalid backend module selected.")
 
-        if self.stats == None:
-            print('Return: empty stats dictionary')
-            return -1
-        elif not(isinstance(self.stats, dict)):
-            raise TypeError("Invalid stats input provided: must be a dictionary.")
-        
-        
-        if 'prediction_err' in self.stats:
-            prediction_errors = self.stats['prediction_err']
-        else:
-            print('Return: "prediction_err" key not found in stats dictionary')
-            return -1
-        
-        if 'mean_prediction_err' in self.stats:
-            mean_errors = self.stats['mean_prediction_err']
-        else:
-            mean_errors = None
-
-        # Use the output dimension even when a batch has fewer samples than outputs.
-        num_of_entries = prediction_errors.shape[1]
-        grid_cols = int(np.ceil(np.sqrt(num_of_entries)))
-        grid_rows = int(np.ceil(num_of_entries / grid_cols))
-
-        # Keep an array of axes for single-output plots.
-        fig, axes = plt.subplots(grid_rows, 
-                                 grid_cols, 
-                                 figsize=(grid_cols * 10, grid_rows * 10),
-                                 squeeze=False)
-        axes = axes.flatten()
-
-        # COLOURS: Check that number of colours is equal to number of entries
-        if colours is not None:
-            override_condition = len(colours) < num_of_entries if colours is not None else False and len(self.colours) < num_of_entries
-
-            if override_condition:
-                Warning( "Overriding colours: number of colours specified not matching number of entries.")
-                colours = None
-        else:
-            override_condition = False
-
-        if colours == None and self.colours != [] and not(override_condition):
-            colours = self.colours
-
-        elif (colours == None and self.colours == []) or override_condition:
-            if self.backend_module == backend_module.MATPLOTLIB:
-                # Sample the colormap once per output to build an indexable palette.
-                colormap_ = plt.get_cmap("viridis", num_of_entries)
-                colours = list(colormap_(np.arange(num_of_entries)))
-
-            elif self.backend_module == backend_module.SEABORN:
-                # Get colour palette from seaborn
-                colours = sns.color_palette("husl", num_of_entries)
+        # Use the same grid for single and multiple outputs.
+        fig_, axes_ = _Output_grid(count_, size=10)
+        for index_, (name_, axis_) in enumerate(zip(names_, axes_, strict=True)):
+            data_ = errors_[:, index_] * factors_[index_]
+            colour_ = palette_[index_]
+            if self.backend_module == PlotBackend.MATPLOTLIB:
+                axis_.hist(
+                    data_, bins=num_of_bins, color=colour_, alpha=0.8, edgecolor="black", label=name_
+                )
             else:
-                raise ValueError("Invalid backend module selected.")
+                sns.histplot(data_, bins=num_of_bins, color=colour_, kde=True, ax=axis_)
 
-        if unit_scalings is not None:
-            unit_scalers_ = unit_scalings
-        elif self.unit_scalings is not None:
-            unit_scalers_ = self.unit_scalings
-        else:
-            unit_scalers_ = None
+            # A caller may supply residuals without a summary statistic.
+            if means_ is not None:
+                mean_ = means_[index_] * factors_[index_]
+                axis_.axvline(
+                    mean_, color=colour_, linestyle="--", linewidth=1, label=f"Mean: {mean_:.2f}"
+                )
+            unit_ = units[index_] if units is not None else "N/D"
+            axis_.set(title=name_, xlabel=f"Error [{unit_}]", ylabel="# Samples")
+            axis_.grid(True)
+            if axis_.get_legend_handles_labels()[1]:
+                axis_.legend()
 
-        # PLOT: Plotting loop per component
-        for idEntry in np.arange(num_of_entries):
-
-            # ENTRY NAME: Check if entry name is provided
-            if entriesNames != None:
-                entryName = entriesNames[idEntry]
-            elif self.entriesNames != None:
-                entryName = self.entriesNames[idEntry]
-            else:
-                entryName = "Component " + str(idEntry)
-
-            # SCALING: Check if scaling required
-            if isinstance(unit_scalers_, dict):
-                if entryName in unit_scalers_:
-                    unit_scaler = unit_scalers_[entryName]
-                else:
-                    raise ValueError("Entry name not found in unit_scalings dict.")
-
-            elif isinstance(unit_scalers_, (int, float)):
-                unit_scaler = unit_scalers_
-
-            elif isinstance(unit_scalers_, (list, np.ndarray)):
-                unit_scaler = unit_scalers_[idEntry]
-
-            elif unit_scalers_ is None or unit_scalers_ == {}:
-                # Set to one if None or empty
-                unit_scaler = 1.0
-            else:
-                raise ValueError(f"Expected unit_scalings to be a dictionary, a list, a np.ndarray or a scalar, but found {type(unit_scalers_)}. Check input first. If the issue persists, please report it.")
-
-            # Select axis and data
-            ax = axes[idEntry]
-            data = prediction_errors[:, idEntry] * unit_scaler
-
-            if self.backend_module == backend_module.MATPLOTLIB:
-                ax.hist(data,
-                         bins=num_of_bins, 
-                         color=colours[idEntry], alpha=0.8, 
-                         edgecolor='black', 
-                         label=entryName)
-        
-            elif self.backend_module == backend_module.SEABORN:
-                sns.histplot(data,
-                            bins=num_of_bins, 
-                            color=colours[idEntry], 
-                            kde=True, 
-                            ax=ax)
-
-            # Add average error if available
-            if mean_errors is not None:
-                mean_val = mean_errors[idEntry] * unit_scaler
-                ax.axvline(mean_val,
-                            color=colours[idEntry], 
-                            linestyle='--', 
-                            linewidth=1, 
-                            label=f'Mean: {mean_errors[idEntry]:.2f}')
-
-            # Labels and title
-            ax.set_title(entryName)
-            unit_label = units[idEntry] if (entriesNames is not None or self.entriesNames is not None) else 'N/D'
-            ax.set_xlabel(f"Error [{unit_label}]")
-            ax.set_ylabel("# Samples")
-            ax.grid(True)
-            
-            # Plot legend if labels are added to data
-            handles, labels = ax.get_legend_handles_labels()
-            if labels:
-                ax.legend()
-
-        # Remove unused subplots if any
-        for idx in range(num_of_entries, len(axes)):
-            fig.delaxes(axes[idx])
-
-        plt.tight_layout()
-
-        # Save or show combined figure
+        # Save this figure even when another plot was already open.
+        fig_.tight_layout()
         if self.save_figs:
-            output_dir = self.output_folder # Set output folder
-
-            os.makedirs(output_dir, exist_ok=True)
-            save_path = os.path.join(output_dir, 'prediction_errors_all_components.png')
-            fig.savefig(save_path, bbox_inches='tight')
+            path_ = os.path.join(self.output_folder, "prediction_errors_all_components.png")
+            fig_.savefig(path_, bbox_inches="tight")
         else:
             plt.show()
-
-# %% TEST CASE
-def setup_plotter():
-    stats = {
-        'prediction_err': np.random.randn(100, 3),
-        'mean_prediction_err': np.random.randn(3)
-    }
-    config = ResultsPlotterConfig(
-        save_figs=False,
-        unit_scalings={'Component 0': 1.0,
-                       'Component 1': 2.0, 'Component 2': 3.0},
-        num_of_bins=50,
-        colours=['red', 'green', 'blue'],
-        units=['unit1', 'unit2', 'unit3'],
-        entriesNames=['Component 0', 'Component 1', 'Component 2'],
-        output_folder='test_output'
-    )
-    plotter = ResultsPlotterHelper(
-        stats=stats, backend_module_=backend_module.SEABORN, config=config)
-    if os.path.isdir('test_output'):
-        for file in os.listdir('test_output'):
-            os.remove(os.path.join('test_output', file))
-        os.rmdir('test_output')
-    return plotter, stats, config
-
-def test_initialization(setup_plotter):
-    plotter, stats, config = setup_plotter
-    assert plotter.loaded_stats == stats
-    assert plotter.backend_module == backend_module.SEABORN
-    assert plotter.save_figs == config.save_figs
-    assert plotter.unit_scalings == config.unit_scalings
-    assert plotter.num_of_bins == config.num_of_bins
-    assert plotter.colours == config.colours
-    assert plotter.units == config.units
-    assert plotter.entriesNames == config.entriesNames
-    assert plotter.output_folder == config.output_folder
-
-def test_histPredictionErrors(setup_plotter):
-    plotter, _, _ = setup_plotter
-    plotter.histPredictionErrors()
-
-def test_histPredictionErrors_with_custom_stats(setup_plotter):
-    plotter, _, _ = setup_plotter
-    custom_stats = {
-        'prediction_err': np.random.randn(100, 3),
-        'mean_prediction_err': np.random.randn(3)
-    }
-    plotter.histPredictionErrors(stats=custom_stats)
-
-def test_histPredictionErrors_with_invalid_stats(setup_plotter):
-    plotter, _, _ = setup_plotter
-
-def test_histPredictionErrors_with_missing_prediction_err(setup_plotter):
-    plotter, _, _ = setup_plotter
-    incomplete_stats = {'mean_prediction_err': np.random.randn(3)}
-    try:
-        plotter.histPredictionErrors(stats=incomplete_stats)
-    except Exception as e:
-        assert e == "prediction_err key not found in stats dictionary"
-
-def test_histPredictionErrors_with_missing_mean_prediction_err(setup_plotter):
-    plotter, _, _ = setup_plotter
-    incomplete_stats = {'prediction_err': np.random.randn(100, 3)}
-    plotter.histPredictionErrors(stats=incomplete_stats)
-
-
-def test_save_figs(setup_plotter):
-    plotter, _, config = setup_plotter
-    plotter.save_figs = True
-    plotter.output_folder = 'test_output'
-    flag = plotter.histPredictionErrors()
-
-    if flag != -1:
-        for entry in config.entriesNames:
-            assert os.path.isfile(os.path.join(
-                'test_output', f"prediction_errors_{entry}.png"))
-    else:
-        print('No image saved since input is empty.')
-
-
-def test_debug_resultsPlotter():
-
-    plotter, stats, config = setup_plotter()
-    assert plotter.loaded_stats == stats
-    assert plotter.backend_module == backend_module.SEABORN
-    assert plotter.save_figs == config.save_figs
-    assert plotter.unit_scalings == config.unit_scalings
-    assert plotter.num_of_bins == config.num_of_bins
-    assert plotter.colours == config.colours
-    assert plotter.units == config.units
-    assert plotter.entriesNames == config.entriesNames
-    assert plotter.output_folder == config.output_folder
-
-    test_histPredictionErrors(setup_plotter())
-    test_histPredictionErrors_with_custom_stats(setup_plotter())
-    test_histPredictionErrors_with_invalid_stats(setup_plotter())
-    test_histPredictionErrors_with_missing_prediction_err(setup_plotter())
-    test_histPredictionErrors_with_missing_mean_prediction_err(setup_plotter())
-    test_save_figs(setup_plotter())
-
-if __name__ == '__main__':
-    test_debug_resultsPlotter()

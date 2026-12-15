@@ -15,7 +15,7 @@ unless `CONDA_ENV` or `-e` names another one. The system Python has no PyTorch.
 ./run_tests.sh -e autoforge -- -q                                     # whole suite
 ./run_tests.sh -e autoforge -- tests/datasets/test_VectorErrorsBaseClasses.py
 ./run_tests.sh -e autoforge -- --run-slow --run-gpu --run-visual      # include marker-gated tests
-conda run -n autoforge flake8 . --extend-exclude=.deprecated,.experimental.py --select=E9,F63,F7,F82
+conda run -n autoforge ruff check .                                   # rules in pyproject.toml
 conda run -n autoforge mypy                                           # settings in pyproject.toml
 bash doc/makedoc.sh -a                                                # build and serve the docs
 bash doc/makedoc.sh -s                                                # strict build, as in the CI

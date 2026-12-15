@@ -1,599 +1,570 @@
+"""Convolution, activation, normalization, pooling and feature fusion blocks."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
+from typing import ClassVar, Literal, TypeAlias
+
 import torch
-from torch import nn
-from typing import Literal
-import torch.nn.functional as F
-import numpy as np
+from torch import Tensor, nn
+from torch.nn.functional import interpolate
 
-# TODO implement an optional "residual connection" feature
+from pyTorchAutoForge.model_building._validation import _Ntuple, _Require_int, _Require_positive_int
+from pyTorchAutoForge.model_building.factories.block_factories import (
+    ActivationType,
+    NormalizationLayerType,
+    _Activation_factory,
+    _Initialize_weights,
+    _Pooling_factory,
+    _Regularizer_factory,
+    activ_types,
+    init_methods,
+    pooling_types,
+    regularizer_types,
+)
 
-from pyTorchAutoForge.model_building.factories.block_factories import _activation_factory, _initialize_convblock_weights, _pooling_factory, _regularizer_factory, activ_types, pooling_types, regularizer_types, init_methods, pooling_types_1d, pooling_types_2d, pooling_types_3d
+_Size: TypeAlias = int | Sequence[int]
+_Convolution: TypeAlias = nn.Conv1d | nn.Conv2d | nn.Conv3d
 
-class ConvolutionalBlock1d(nn.Module):
-    """
-    ConvolutionalBlock1d is a configurable 1D convolutional block for PyTorch.
 
-    This block includes a convolutional layer, optional activation, pooling, and regularization.
-    All components are configurable via constructor arguments.
+class _ConvolutionalBlock(nn.Module):
+    """Build the common layers once, keeping the original state dictionary names."""
 
-    Args:
-        in_channels (int): Number of input channels.
-        out_channels (int): Number of output channels.
-        kernel_size (int): Size of the convolving kernel.
-        pool_kernel_size (int, optional): Kernel size for pooling. Defaults to 2.
-        pool_type (Literal): Pooling type ("MaxPool1d", "AvgPool1d", "Adapt_MaxPool1d", "Adapt_AvgPool1d", "none").
-        activ_type (Literal): Activation type ("prelu", "sigmoid", "relu", "tanh", "none").
-        regularizer_type (Literal): Regularizer type ("dropout", "batchnorm", "groupnorm", "none").
-        regularizer_param (float | int, optional): Parameter for regularizer (dropout probability or group count).
-        conv_stride (int, optional): Stride for convolution. Defaults to 1.
-        conv_padding (int, optional): Padding for convolution. Defaults to 0.
-        conv_dilation (int, optional): Dilation for convolution. Defaults to 0.
-        prelu_params (Literal, optional): "all" for per-channel PReLU, "unique" for shared. Defaults to "unique".
-        **kwargs: Additional arguments (e.g., target_res for adaptive pooling).
-
-    Raises:
-        ValueError: If an unsupported activation, pooling, or regularizer type is provided.
-    """
+    _num_spatial_dims: ClassVar[int]
+    _conv_type: ClassVar[Callable[..., _Convolution]]
+    _max_pool: ClassVar[pooling_types]
 
     def __init__(
         self,
         in_channels: int,
         out_channels: int,
-        kernel_size: int,
-        pool_kernel_size: int = 2,
-        pool_type: pooling_types_1d = "MaxPool1d",
+        kernel_size: _Size,
+        pool_kernel_size: _Size = 2,
+        pool_type: pooling_types | None = None,
         activ_type: activ_types = "prelu",
         regularizer_type: regularizer_types = "none",
-        regularizer_param: float | int = 0.0,
-        conv_stride: int = 1,
-        conv_padding: int = 0,
-        conv_dilation: int = 1,
+        regularizer_param: float | int | None = None,
+        conv_stride: _Size = 1,
+        conv_padding: _Size | Literal["same", "valid"] = 0,
+        conv_dilation: _Size = 1,
         prelu_params: Literal["all", "unique"] = "unique",
-        init_method_type: init_methods = "xavier_uniform",
-        **kwargs
-    ):
+        init_method: init_methods | None = "xavier_uniform",
+        *,
+        output_size: int | Sequence[int | None] | None = None,
+        groups: int = 1,
+        bias: bool | None = None,
+        norm_before_activation: bool = False,
+        inplace: bool = True,
+    ) -> None:
+        """Configure one convolution and its output layers.
 
+        Args:
+            in_channels: Number of input channels.
+            out_channels: Number of convolution filters.
+            kernel_size: Scalar or kernel size per spatial axis.
+            pool_kernel_size: Kernel and stride for ordinary pooling.
+            pool_type: Max pooling of the matching dimension if omitted. Use
+                ``"none"`` for no pooling or ``"AdaptiveAvgPool2d"`` for adaptive 2D averaging.
+            activ_type: Activation name or ``ActivationType``.
+            regularizer_type: Normalization, dropout or ``"none"``.
+            regularizer_param: GroupNorm group count or dropout probability.
+            conv_stride: Convolution stride per spatial axis.
+            conv_padding: Padding per side, ``"valid"`` for none or ``"same"`` to center
+                an odd kernel.
+            conv_dilation: Spacing between kernel elements.
+            prelu_params: ``"unique"`` for a shared slope or ``"all"`` for one per channel.
+            init_method: Weight initialization, or ``None`` to keep PyTorch's
+                initialization of both weight and bias.
+            output_size: Output size for adaptive pooling. A ``None`` axis in a 2D
+                or 3D target preserves that spatial dimension.
+            groups: Divisor of the input and output channel counts.
+            bias: Explicit bias setting. When omitted, disable the bias for
+                BatchNorm applied directly before activation.
+            norm_before_activation: Apply the regularizer before the activation.
+            inplace: Allow activations to overwrite the preceding layer's output.
+
+        Raises:
+            TypeError: If a size or group count is not an integer or a switch is invalid.
+            ValueError: If a dimension, group count, padding or layer choice is invalid.
+        """
         super().__init__()
-        self.conv = nn.Conv1d(
+
+        # Check the groups before PyTorch can treat a Boolean as one channel.
+        _Require_positive_int("in_channels", in_channels)
+        _Require_positive_int("out_channels", out_channels)
+        _Require_positive_int("groups", groups)
+        if in_channels % groups or out_channels % groups:
+            raise ValueError(
+                f"groups={groups} must divide in_channels={in_channels} "
+                f"and out_channels={out_channels}."
+            )
+        if bias is not None and not isinstance(bias, bool):
+            raise TypeError("bias must be a bool or None.")
+        if not isinstance(norm_before_activation, bool):
+            raise TypeError("norm_before_activation must be a bool.")
+
+        # Use symmetric padding even for strided convolutions. Each output
+        # extent before pooling is the input extent divided by stride, rounded up.
+        kernel_ = _Ntuple("kernel_size", kernel_size, self._num_spatial_dims)
+        stride_ = _Ntuple("conv_stride", conv_stride, self._num_spatial_dims)
+        dilation_ = _Ntuple("conv_dilation", conv_dilation, self._num_spatial_dims)
+        if conv_padding == "same":
+            if any(width_ % 2 == 0 for width_ in kernel_):
+                raise ValueError("Same padding requires odd kernel sizes.")
+            padding_ = tuple(
+                step_ * (width_ - 1) // 2 for step_, width_ in zip(dilation_, kernel_, strict=True)
+            )
+        elif conv_padding == "valid":
+            padding_ = (0,) * self._num_spatial_dims
+        else:
+            padding_ = _Ntuple(
+                "conv_padding", conv_padding, self._num_spatial_dims, allow_zero=True
+            )
+
+        # BatchNorm cancels a preceding bias. An intervening activation changes
+        # the calculation, so the original order retains its bias and checkpoint key.
+        regularizer_ = _Regularizer_factory(
+            self._num_spatial_dims, regularizer_type, out_channels, regularizer_param
+        )
+        self.norm_before_activation = norm_before_activation
+        if bias is None:
+            bias = not (
+                norm_before_activation
+                and isinstance(regularizer_, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d))
+            )
+        self.conv = self._conv_type(
             in_channels,
             out_channels,
-            kernel_size,
-            stride=conv_stride,
-            padding=conv_padding,
-            dilation=conv_dilation,
+            kernel_,
+            stride=stride_,
+            padding=padding_,
+            dilation=dilation_,
+            groups=groups,
+            bias=bias,
+        )
+        self.activ = _Activation_factory(activ_type, out_channels, prelu_params, inplace=inplace)
+        self.regularizer = regularizer_
+
+        # A pool must operate on the same spatial axes as the convolution.
+        pool_ = self._max_pool if pool_type is None else pool_type
+        if pool_.lower() != "none" and not pool_.lower().endswith(f"{self._num_spatial_dims}d"):
+            raise ValueError(f"Expected a {self._num_spatial_dims}D pool, got {pool_!r}.")
+        kernel_pool_ = _Ntuple("pool_kernel_size", pool_kernel_size, self._num_spatial_dims)
+        output_size_ = (
+            _Ntuple(
+                "output_size", output_size, self._num_spatial_dims,
+                allow_none=self._num_spatial_dims > 1,
+            )
+            if output_size is not None else None
+        )
+        self.pool = _Pooling_factory(pool_, kernel_pool_, output_size_)
+        _Initialize_weights(self.conv, init_method)
+
+    def forward(self, x: Tensor) -> Tensor:
+        """Apply the requested ordering and pool the resulting features."""
+        features_ = self.conv(x)
+        if self.norm_before_activation:
+            features_ = self.activ(self.regularizer(features_))
+        else:
+            features_ = self.regularizer(self.activ(features_))
+        output_: Tensor = self.pool(features_)
+        return output_
+
+
+class ConvolutionalBlock1d(_ConvolutionalBlock):
+    """Filter sequences of shape (batch, channels, length) using ``nn.Conv1d``."""
+
+    _num_spatial_dims = 1
+    _conv_type = nn.Conv1d
+    _max_pool: ClassVar[pooling_types] = "MaxPool1d"
+
+
+class ConvolutionalBlock2d(_ConvolutionalBlock):
+    """Filter images of shape (batch, channels, height, width) using ``nn.Conv2d``.
+
+    Keep the convolution, activation, regularizer and pool in this order for old
+    checkpoints. Use ``norm_before_activation=True`` for the order used in MobileNetV2.
+
+    Example:
+        >>> stem = ConvolutionalBlock2d(
+        ...     3, 8, 3, conv_padding="same", conv_stride=2, pool_type="none",
+        ...     activ_type=ActivationType.RELU6, regularizer_type=NormalizationLayerType.BATCH,
+        ...     norm_before_activation=True, inplace=False,
+        ... ).eval()
+        >>> tuple(stem(torch.zeros(1, 3, 7, 10)).shape)
+        (1, 8, 4, 5)
+    """
+
+    _num_spatial_dims = 2
+    _conv_type = nn.Conv2d
+    _max_pool: ClassVar[pooling_types] = "MaxPool2d"
+
+
+class ConvolutionalBlock3d(_ConvolutionalBlock):
+    """Filter volumes of shape (batch, channels, depth, height, width) using ``nn.Conv3d``."""
+
+    _num_spatial_dims = 3
+    _conv_type = nn.Conv3d
+    _max_pool: ClassVar[pooling_types] = "MaxPool3d"
+
+
+def _Expanded_channels(in_channels: int, expand_ratio: float) -> int:
+    """Return the inverted-residual hidden width ``floor(in_channels * ratio + 0.5)``.
+
+    The product is evaluated in double precision and rounded half up.
+
+    Args:
+        in_channels: Input channel count (positive).
+        expand_ratio: Finite expansion ratio ``>= 1.0``.
+
+    Returns:
+        The hidden channel count, never smaller than ``in_channels``.
+
+    Raises:
+        TypeError: If ``in_channels`` is not an ``int`` or ``expand_ratio`` is not a real
+            number (``bool`` is rejected).
+        ValueError: If ``in_channels`` is not positive or ``expand_ratio`` is not finite
+            or is below 1.0.
+
+    Example:
+        >>> _Expanded_channels(24, 4.0), _Expanded_channels(10, 2.5), _Expanded_channels(3, 1.5)
+        (96, 25, 5)
+        >>> _Expanded_channels(8, 0.5)
+        Traceback (most recent call last):
+            ...
+        ValueError: expand_ratio must be finite and >= 1.0, got 0.5.
+    """
+    _Require_positive_int("in_channels", in_channels)
+    if isinstance(expand_ratio, bool) or not isinstance(expand_ratio, (int, float)):
+        raise TypeError(
+            f"expand_ratio must be a real number, got {type(expand_ratio).__name__}."
+        )
+    if not math.isfinite(expand_ratio) or expand_ratio < 1.0:
+        raise ValueError(f"expand_ratio must be finite and >= 1.0, got {expand_ratio}.")
+
+    # Round half up so a half-channel tie goes to the larger width.
+    return math.floor(in_channels * expand_ratio + 0.5)
+
+
+class InvertedResidual2d(nn.Module):
+    """Expand channels, apply a depthwise filter and project to a linear output.
+
+    Each layer is a ``ConvolutionalBlock2d`` without pooling. The expansion
+    is an identity when the rounded width equals the input width. The
+    projection omits the activation so negative features can pass through.
+    An identity skip requires matching widths and unit stride.
+
+    Example:
+        >>> block = InvertedResidual2d(8, 16, stride=2, expand_ratio=2.5).eval()
+        >>> block.hidden_channels, block.use_residual
+        (20, False)
+        >>> tuple(block(torch.zeros(1, 8, 9, 14)).shape)
+        (1, 16, 5, 7)
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        *,
+        stride: int = 1,
+        expand_ratio: float = 4.0,
+        kernel_size: int = 3,
+        normalization: NormalizationLayerType = NormalizationLayerType.BATCH,
+        activation: ActivationType = ActivationType.RELU6,
+        num_groups: int | None = None,
+        use_residual: bool | None = None,
+    ) -> None:
+        """Validate the configuration and build ``expand``/``depthwise``/``project``.
+
+        Args:
+            in_channels: Input channel count.
+            out_channels: Output channel count.
+            stride: Depthwise stride, 1 or 2.
+            expand_ratio: Finite hidden-width ratio ``>= 1.0``.
+            kernel_size: Odd depthwise kernel size.
+            normalization: Normalization selector for all three stages.
+            activation: Activation for the expansion and depthwise stages.
+            num_groups: GroupNorm group count, required for and only valid with ``GROUP``.
+            use_residual: Set to ``None`` to use a skip whenever the shapes match.
+
+        Raises:
+            TypeError: If a count is not an ``int``, ``expand_ratio`` is not a real number,
+                ``use_residual`` is not ``bool | None`` or a selector has the wrong enum type.
+            ValueError: If a count is not positive, ``stride`` is not 1 or 2, the kernel is
+                even, ``expand_ratio`` is invalid, ``num_groups`` is invalid or a residual
+                is requested with different input and output shapes.
+        """
+        super().__init__()
+        # Reject ambiguous configuration before registering any child modules.
+        _Require_int("stride", stride)
+        if stride not in (1, 2):
+            raise ValueError(f"InvertedResidual2d stride must be 1 or 2, got {stride}.")
+        _Require_positive_int("kernel_size", kernel_size)
+        if not isinstance(activation, ActivationType):
+            raise TypeError("activation must be an ActivationType.")
+        if not isinstance(normalization, NormalizationLayerType):
+            raise TypeError("normalization must be a NormalizationLayerType.")
+        if num_groups is not None and normalization is not NormalizationLayerType.GROUP:
+            raise ValueError("num_groups only applies to GroupNorm.")
+        hidden_channels_ = _Expanded_channels(in_channels, expand_ratio)
+
+        # Resolve the skip only after checking that its tensor shapes can match.
+        if use_residual is not None and not isinstance(use_residual, bool):
+            raise TypeError(
+                f"use_residual must be a bool or None, got {type(use_residual).__name__}."
+            )
+        _Require_positive_int("out_channels", out_channels)
+        same_shape_ = stride == 1 and in_channels == out_channels
+        if use_residual and not same_shape_:
+            raise ValueError(
+                "use_residual=True requires stride == 1 and in_channels == out_channels, got "
+                f"stride={stride}, in_channels={in_channels}, out_channels={out_channels}."
+            )
+
+        self.use_residual = same_shape_ if use_residual is None else use_residual
+        self.in_channels = in_channels
+        self.hidden_channels = hidden_channels_
+        self.out_channels = out_channels
+        self.stride = stride
+
+        # Use the same padding, normalization and bias rules in all three
+        # convolutions. Keep the input intact for the optional residual path.
+        block_ = partial(
+            ConvolutionalBlock2d,
+            pool_type="none",
+            conv_padding="same",
+            regularizer_type=normalization,
+            regularizer_param=num_groups,
+            norm_before_activation=True,
+            bias=normalization is NormalizationLayerType.NONE,
+            inplace=False,
+            prelu_params="all",
+            init_method=None,
+        )
+        self.expand: nn.Module = (
+            block_(in_channels, hidden_channels_, 1, activ_type=activation)
+            if hidden_channels_ != in_channels
+            else nn.Identity()
         )
 
-        # Activation selection
-        self.activ: nn.Module | nn.Identity = nn.Identity()
-        self.activ = _activation_factory(
-            activ_type, out_channels, prelu_params)
+        # One group per hidden channel makes the spatial filter depthwise.
+        self.depthwise = block_(
+            hidden_channels_,
+            hidden_channels_,
+            kernel_size,
+            conv_stride=stride,
+            groups=hidden_channels_,
+            activ_type=activation,
+        )
+        self.project = block_(hidden_channels_, out_channels, 1, activ_type=ActivationType.IDENTITY)
 
-        # Pooling selection
-        self.pool: nn.Module | nn.Identity = nn.Identity()
-        self.pool = _pooling_factory(pool_type,
-                                     pool_kernel_size,
-                                     target_res=kwargs.get("target_res", None))
+    def forward(self, x: Tensor) -> Tensor:
+        """Apply the inverted residual block.
 
-        # Regularizer selection
-        self.regularizer: nn.Module | nn.Identity = nn.Identity()
-        self.regularizer = _regularizer_factory(ndims=1,
-                                                regularizer_type=regularizer_type,
-                                                out_channels=out_channels,
-                                                regularizer_param=regularizer_param)
+        Args:
+            x: Input tensor of shape ``(N, in_channels, H, W)``.
 
-        # Initialize weights using specified method
-        self.__initialize_weights__(init_method_type)
-
-    def __initialize_weights__(self,
-                               init_method_type: init_methods = "xavier_uniform"):
+        Returns:
+            Projected NCHW features, with the input added when the residual is enabled.
         """
-        Initialize weights using specified method.
-        """
-        self = _initialize_convblock_weights(self, init_method_type)
+        features_: Tensor = self.project(self.depthwise(self.expand(x)))
 
-    # Simple forward method
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.conv(x)
-        x = self.activ(x)
-        x = self.regularizer(x)
-        x = self.pool(x)
-        return x
+        # Add the identity skip without overwriting its input.
+        if self.use_residual:
+            return x + features_
+        return features_
 
 
-class ConvolutionalBlock2d(nn.Module):
-    """
-    ConvolutionalBlock2d is a configurable 2D convolutional block for PyTorch.
+fuser_type = Literal["feature_add", "channel_concat", "multihead_attention", "identity"]
 
-    This block includes a convolutional layer, optional activation, pooling, and regularization.
-    All components are configurable via constructor arguments.
-
-    Args:
-        in_channels (int): Number of input channels.
-        out_channels (int): Number of output channels.
-        kernel_size (int): Size of the convolving kernel.
-        pool_kernel_size (int, optional): Kernel size for pooling. Defaults to 2.
-        pool_type (Literal): Pooling type ("MaxPool2d", "AvgPool2d", "Adapt_MaxPool2d", "Adapt_AvgPool2d", "none").
-        activ_type (Literal): Activation type ("prelu", "sigmoid", "relu", "tanh", "none").
-        regularizer_type (Literal): Regularizer type ("dropout", "batchnorm", "groupnorm", "none").
-        regularizer_param (float | int, optional): Parameter for regularizer (dropout probability or group count).
-        conv_stride (int, optional): Stride for convolution. Defaults to 1.
-        conv_padding (int, optional): Padding for convolution. Defaults to 0.
-        conv_dilation (int, optional): Dilation for convolution. Defaults to 0.
-        prelu_params (Literal, optional): "all" for per-channel PReLU, "unique" for shared. Defaults to "unique".
-        **kwargs: Additional arguments (e.g., target_res for adaptive pooling).
-
-    Raises:
-        ValueError: If an unsupported activation, pooling, or regularizer type is provided.
-    """
-
-    def __init__(
-        self,
-        in_channels: int,
-        out_channels: int,
-        kernel_size: int,
-        pool_kernel_size: int = 2,
-        pool_type: pooling_types_2d = "MaxPool2d",
-        activ_type: activ_types = "prelu",
-        regularizer_type: regularizer_types = "none",
-        regularizer_param: float | int = 0.0,
-        conv_stride: int = 1,
-        conv_padding: int = 0,
-        conv_dilation: int = 1,
-        prelu_params: Literal["all", "unique"] = "unique",
-        init_method_type: init_methods = "xavier_uniform",
-        **kwargs
-    ):
-
-        super().__init__()
-        # Build conv layer
-        self.conv: nn.Module = nn.Conv2d(in_channels=in_channels,
-                                         out_channels=out_channels,
-                                         kernel_size=kernel_size,
-                                         stride=conv_stride,
-                                         padding=conv_padding,
-                                         dilation=conv_dilation)
-
-        # Activation selection
-        self.activ: nn.Module | nn.Identity = nn.Identity()
-        self.activ = _activation_factory(
-            activ_type, out_channels, prelu_params)
-
-        # Pooling selection
-        self.pool: nn.Module | nn.Identity = nn.Identity()
-        self.pool = _pooling_factory(pool_type,
-                                     pool_kernel_size,
-                                     target_res=kwargs.get("target_res", None))
-
-        # Regularizer selection
-        self.regularizer: nn.Module | nn.Identity = nn.Identity()
-        self.regularizer = _regularizer_factory(ndims=2,
-                                                regularizer_type=regularizer_type,
-                                                out_channels=out_channels,
-                                                regularizer_param=regularizer_param)
-
-        # Initialize weights using specified method
-        self.__initialize_weights__(init_method_type)
-
-    def __initialize_weights__(self,
-                               init_method_type: init_methods = "xavier_uniform"):
-        """
-        Initialize weights using specified method.
-        """
-        self = _initialize_convblock_weights(self, init_method_type)
-
-    # Simple forward method
-    def forward(self, x):
-
-        x = self.conv(x)
-        x = self.activ(x)
-        x = self.regularizer(x)
-        x = self.pool(x)
-
-        return x
-
-
-class ConvolutionalBlock3d(nn.Module):
-    """
-    ConvolutionalBlock3d is a configurable 3D convolutional block for PyTorch.
-
-    This block includes a convolutional layer, optional activation, pooling, and regularization.
-    All components are configurable via constructor arguments.
-
-    Args:
-        in_channels (int): Number of input channels.
-        out_channels (int): Number of output channels.
-        kernel_size (int or tuple): Size of the convolving kernel.
-        pool_kernel_size (int or tuple, optional): Kernel size for pooling. Defaults to 2.
-        pool_type (Literal): Pooling type ("MaxPool3d", "AvgPool3d", "Adapt_MaxPool3d", "Adapt_AvgPool3d", "none").
-        activ_type (Literal): Activation type ("prelu", "sigmoid", "relu", "tanh", "none").
-        regularizer_type (Literal): Regularizer type ("dropout", "batchnorm", "groupnorm", "none").
-        regularizer_param (float | int, optional): Parameter for regularizer (dropout probability or group count).
-        conv_stride (int or tuple, optional): Stride for convolution. Defaults to 1.
-        conv_padding (int or tuple, optional): Padding for convolution. Defaults to 0.
-        conv_dilation (int or tuple, optional): Dilation for convolution. Defaults to 0.
-        prelu_params (Literal, optional): "all" for per-channel PReLU, "unique" for shared. Defaults to "unique".
-        **kwargs: Additional arguments (e.g., target_res for adaptive pooling).
-
-    Raises:
-        ValueError: If an unsupported activation, pooling, or regularizer type is provided.
-    """
-
-    def __init__(
-        self,
-        in_channels: int,
-        out_channels: int,
-        kernel_size: int | tuple[int, int, int],
-        pool_kernel_size: int | tuple[int, int, int] = 2,
-        pool_type: pooling_types_3d = "MaxPool3d",
-        activ_type: activ_types = "prelu",
-        regularizer_type: regularizer_types = "none",
-        regularizer_param: float | int = 0.0,
-        conv_stride: int | tuple[int, int, int] = 1,
-        conv_padding: int | tuple[int, int, int] = 0,
-        conv_dilation: int | tuple[int, int, int] = 1,
-        prelu_params: Literal["all", "unique"] = "unique",
-        init_method_type: init_methods = "xavier_uniform",
-        **kwargs
-    ):
-
-        super().__init__()
-
-        # Build conv layer
-        self.conv: nn.Module = nn.Conv3d(in_channels=in_channels,
-                                         out_channels=out_channels,
-                                         kernel_size=kernel_size,
-                                         stride=conv_stride,
-                                         padding=conv_padding,
-                                         dilation=conv_dilation)
-
-        # Activation selection
-        self.activ: nn.Module | nn.Identity = nn.Identity()
-        self.activ = _activation_factory(
-            activ_type, out_channels, prelu_params)
-
-        # Pooling selection
-        self.pool: nn.Module | nn.Identity = nn.Identity()
-        self.pool = _pooling_factory(pool_type,
-                                     pool_kernel_size,
-                                     target_res=kwargs.get("target_res", None))
-
-        # Regularizer selection
-        self.regularizer: nn.Module | nn.Identity = nn.Identity()
-        self.regularizer = _regularizer_factory(ndims=3,
-                                                regularizer_type=regularizer_type,
-                                                out_channels=out_channels,
-                                                regularizer_param=regularizer_param)
-
-        # Initialize weights of all blocks
-        self.__initialize_weights__(init_method_type)
-
-    def __initialize_weights__(self,
-                               init_method_type: init_methods = "xavier_uniform"):
-        """
-        Initialize weights using specified method.
-        """
-        self = _initialize_convblock_weights(self, init_method_type)
-
-    # Simple forward method
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.conv(x)
-        x = self.activ(x)
-        x = self.regularizer(x)
-        x = self.pool(x)
-        return x
-
-
-# TODO
-class ConvolutionalBlockNd(nn.Module):
-    def __init__(self):
-        raise NotImplementedError(
-            'Torch does not have NDim convolutions by default. Implementation needs to rely on custom code or existing modules. TODO')
-
-
-# %% Feature map fusion blocks
-# EXPERIMENTAL
-from collections.abc import Callable
-from functools import partial
-fuser_type = Literal["feature_add", "channel_concat",
-                     "multihead_attention", "identity"]
 
 @dataclass
-class FeatureMapFuserConfig():
-    """
-    Configuration for a feature-map fusion operation.
+class FeatureMapFuserConfig:
+    """Describe the two inputs and how to merge a skip connection.
 
     Attributes:
-        fuser_module_type: 'feature_add', 'channel_concat', or 'multihead_attention'
-        in_channels: number of channels in x
-        num_skip_channels: channels in skip tensor (required for 'concat')
-        num_attention_heads: number of heads for attention (only for 'attn')
+        in_channels: Width of the main feature map.
+        skip_channels: Width of the skip feature map.
+        tensor_ndim: Tensor rank, including the batch dimension.
+        fuser_module_type: Operation applied to the two inputs.
+        num_heads: Number of attention heads, if used.
+        resample_before_attention: Resize the keys and values to the query grid.
+        mode: PyTorch interpolation mode for the skip map. Use linear, bicubic or
+            trilinear by rank when omitted.
     """
+
     in_channels: int
-    num_skip_channels: int
-    num_dims : int = 4
+    skip_channels: int
+    tensor_ndim: int = 4
     fuser_module_type: fuser_type = "channel_concat"
-    num_attention_heads: int | None = None
-    resample_before_attention : bool = False
+    num_heads: int | None = None
+    resample_before_attention: bool = False
+    mode: str | None = None
+
+    def build(self) -> FeatureMapFuser:
+        """Build the configured module."""
+        return FeatureMapFuser(
+            self.tensor_ndim,
+            self.fuser_module_type,
+            self.in_channels,
+            self.skip_channels,
+            self.num_heads,
+            self.resample_before_attention,
+            mode=self.mode,
+        )
 
 
 class FeatureMapFuser(nn.Module):
-    """
-    FeatureMapFuser summary.
+    """Add, concatenate or attend to skip features at the main input resolution."""
 
-    This section provides a detailed description of the FeatureMapFuser class. It
-    explains the purpose of the class and outlines how it fuses feature maps using
-    different strategies such as feature addition, channel concatenation, or multi-head
-    attention.
-
-    Note: x_feat2 is assumed to be larger than x_feat1 and is interpolated to match x_feat1
-    sizes according to its shape and number of dimensions.
-
-    Args:
-        nn (nn.Module): A PyTorch module that serves as a base for building the fuser.
-    """
-
-    def __init__(self,
-                 num_dims: int,  # Number of dims of the input tensor
-                 fuser_type: fuser_type,
-                 in_channels: int,
-                 num_skip_channels: int | None = None,
-                 num_attention_heads: int | None = None,
-                 resample_before_attention : bool = False,
-                 **kwargs):
-
-        super().__init__()
-        self.fuser_type = fuser_type
-
-        if fuser_type == "identity":
-            self.fuser : Callable = self._identity_fuser 
-            return
-
-        # TODO does conv/attention requires upsampling of one of the two entries?
-
-        # Define interpolation operation
-        if num_dims == 2:  # 1D inputs: [B, N]
-            mode = kwargs.get("mode", "linear")
-            # DEVNOTE not sure partial is supported by ONNx export operation. If not, just assign mode to a self attribute and change the methods from static to instance methods
-
-            self._feature_resampler: Callable = partial(FeatureMapFuser._resample_xfeat2_1d, 
-                                                        interp_mode=mode)
-
-        elif num_dims == 4:  # 2D inputs: [B,C,H,W]
-            mode = kwargs.get("mode", "bicubic")
-            
-            self._feature_resampler: Callable = partial(FeatureMapFuser._resample_xfeat2_2d, 
-                                                        interp_mode=mode)
-
-        elif num_dims == 5:  # 3D inputs: [B,C,D,H,W]
-            mode = kwargs.get("mode", "trilinear")
-
-            self._feature_resampler: Callable = partial(FeatureMapFuser._resample_xfeat2_3d, 
-                                                        interp_mode=mode)
-
-        else:
-            raise ValueError(
-                "Invalid input dimensions. Expected a 4D tensor (for 2D inputs) or a 5D tensor (for 3D inputs). Corresponding num_dims = 2, 4, or 5.")
-
-
-        # DEVNOTE: Preselect the appropriate fusion function at initialization so that the returned function contains no conditionals during forward
-
-        # Build the actual operator and assign it to self.fuse
-        if fuser_type == 'feature_add':
-            self.fuser = self._feature_add_fuser
-
-        elif fuser_type == 'channel_concat':
-            assert num_skip_channels is not None, "num_skip_channels arg is required for concat"
-
-            if num_dims == 4:
-                self.proj: nn.Conv2d | nn.Conv3d = nn.Conv2d(in_channels=in_channels + num_skip_channels,
-                                                             out_channels=in_channels,
-                                                             kernel_size=1)
-            elif num_dims == 5:
-                self.proj = nn.Conv3d(in_channels=in_channels + num_skip_channels,
-                                      out_channels=in_channels,
-                                      kernel_size=1)
-            else:
-                raise ValueError(
-                    f"Invalid num_dims for channel_concat fuser. Expected 4 (2D) or 5 (3D), found {num_dims}.")
-            
-            self.fuser = self._channel_concat_fuser
-
-        elif fuser_type == 'multihead_attention':
-            assert num_attention_heads is not None, "num_attention_heads arg is required for attention fuser"
-
-            # TODO (PC, UM) add check on number of attention heads, must be multiple of embed_dim? If so, override user input and also print warning in orange.
-
-            # Check in_channels >= num_attention_heads
-            if num_attention_heads > in_channels or in_channels % num_attention_heads != 0:
-                raise ValueError(f"num_attention_heads ({num_attention_heads}) must be less than or equal to in_channels ({in_channels}) and evenly divide in_channels")
-
-            # Retrieve additional arguments for multi-head attention from kwargs
-            dropout = kwargs.get("dropout", 0.0)
-            bias = kwargs.get("bias", True)
-            add_bias_kv = kwargs.get("add_bias_kv", False)
-            add_zero_attn = kwargs.get("add_zero_attn", False)
-            kdim = kwargs.get("kdim", in_channels)
-            vdim = kwargs.get("vdim", in_channels)
-
-            # Define multi-head attention
-            self._attention_fusion_multihead = nn.MultiheadAttention(embed_dim=in_channels,
-                                                          num_heads=num_attention_heads,
-                                                          dropout=dropout,
-                                                          bias=bias,
-                                                          add_bias_kv=add_bias_kv,
-                                                          add_zero_attn=add_zero_attn,
-                                                          kdim=kdim,
-                                                          vdim=vdim,
-                                                          batch_first=False)
-        
-            if resample_before_attention:
-                # Assign function pointer to attention fuser with pre-resampling
-                self.fuser = self._attention_fuser_resampled
-            else:
-                # Assign function pointer to attention fuser with no pre-resampling                
-                self.fuser = self._attention_fuser
-
-        else:
-            raise ValueError(f"Unknown fuse mode: {fuser_type}")
-        
-    def forward(self, x: torch.Tensor, skip_features: torch.Tensor) -> torch.Tensor:
-        # Call fuser module
-        fused_x: torch.Tensor = self.fuser(x, skip_features)
-        return fused_x
-
-    # Internal methods (to support tracing/graph capture)
-    def _identity_fuser(self, x_feat1: torch.Tensor, x_feat2: torch.Tensor):
-        """
-        Identity fuser that returns the first feature map unchanged.
-        """
-        return x_feat1
-
-    @staticmethod
-    def _resample_xfeat2_1d(x_feat1: torch.Tensor, 
-                            x_feat2: torch.Tensor,
-                            interp_mode : str = "linear") -> torch.Tensor:
-        """
-        Resample x_feat2 to match the shape of x_feat1 for 1D vectors of shape [B,N].
-        """
-
-        # Unsqueeze to [B, 1, N] to use torch.nn.functional.interpolate, which supports only >3D tensors
-        x_feat1_unsqueezed = x_feat1.unsqueeze(1)
-        x_feat2_unsqueezed = x_feat2.unsqueeze(1)
-
-        x_feat2_resampled = F.interpolate(input=x_feat2_unsqueezed, 
-                                       size=x_feat1_unsqueezed.shape[2:], 
-                                       mode=interp_mode, 
-                                       align_corners=True, 
-                                       antialias=False)    
-        
-        return x_feat2_resampled.squeeze(1)
-
-    @staticmethod
-    def _resample_xfeat2_2d(x_feat1: torch.Tensor, 
-    x_feat2: torch.Tensor,
-    interp_mode : str = "bicubic") -> torch.Tensor:
-        """
-        Resample x_feat2 to match the shape of x_feat1 for 2D inputs of shape [B, C, H, W]. Resampling is performed along [H,W] dims.
-        """
-        return F.interpolate(input=x_feat2,
-                              size=x_feat1.shape[2:], 
-                              mode=interp_mode, 
-                              align_corners=True, 
-                              antialias=False)
-    
-    @staticmethod
-    def _resample_xfeat2_3d(x_feat1: torch.Tensor, 
-    x_feat2: torch.Tensor,
-    interp_mode : str = "trilinear") -> torch.Tensor:
-        """
-        Resample x_feat2 to match the shape of x_feat1 for 3D inputs of shape [B, C, D, H, W]. Resampling is performed along [D,H,W] dims.
-        """
-        # DOUBT (PC): not sure which dimensions for resampling. To review, perhaps should be user defined.
-
-        return F.interpolate(x_feat2, 
-                             size=x_feat1.shape[2:], 
-                             mode=interp_mode, 
-                             align_corners=True, 
-                             antialias=False)
-
-    def _feature_add_fuser(self, x_feat1: torch.Tensor, x_feat2: torch.Tensor):
-        out: torch.Tensor = x_feat1 + self._feature_resampler(x_feat1, x_feat2)
-        return out
-
-    def _channel_concat_fuser(self, 
-                              x_feat1: torch.Tensor, 
-                              x_feat2: torch.Tensor) -> torch.Tensor:
-        """
-        Concatenate the input tensor and skip tensor along the channel dimension,
-        then project the result to the original number of channels.
-        """
-        # Resample x_feat2 to match shape of x_feat1
-        x_feat2_resampled = self._feature_resampler(x_feat1, x_feat2)
-
-        # Concatenate along channel dimension
-        concatenated: torch.Tensor = torch.cat([x_feat1, x_feat2_resampled], dim=1)
-
-        # Project back to original number of channels
-        out: torch.Tensor = self.proj(concatenated)
-        return out
-
-    def _attention_fuser(self, 
-                         x_feat1: torch.Tensor, 
-                         x_feat2: torch.Tensor) -> torch.Tensor:
-        """
-        Applies multi-head attention fuser.
+    def __init__(
+        self,
+        tensor_ndim: int,
+        fuser_type: fuser_type,
+        in_channels: int,
+        skip_channels: int | None = None,
+        num_heads: int | None = None,
+        resample_before_attention: bool = False,
+        *,
+        mode: str | None = None,
+        dropout: float = 0.0,
+        bias: bool = True,
+        add_bias_kv: bool = False,
+        add_zero_attn: bool = False,
+        kdim: int | None = None,
+        vdim: int | None = None,
+    ) -> None:
+        """Select the merge operation and construct its learned layers once.
 
         Args:
-            x_feat1 (torch.Tensor): The primary feature map.
-            x_feat2 (torch.Tensor): The secondary (skip) feature map to be fused.
+            tensor_ndim: Use 2 for vectors, 4 for images or 5 for volumes.
+            fuser_type: Use ``feature_add``, ``channel_concat``, ``multihead_attention``
+                or ``identity``.
+            in_channels: Number of main input and output channels.
+            skip_channels: Skip width for projection or attention.
+            num_heads: Number of heads dividing the main channel count.
+            resample_before_attention: Resize the skip map before attention.
+            mode: PyTorch interpolation mode. Use linear, bicubic or trilinear by rank
+                when omitted.
+            dropout: Dropout probability on attention weights.
+            bias: Include biases in attention projections.
+            add_bias_kv: Append learned bias vectors to the keys and values.
+            add_zero_attn: Append a zero key and value.
+            kdim: Key width. Must match the skip channels when specified.
+            vdim: Value width. Keys and values use the same skip tensor.
 
-        Returns:
-            torch.Tensor: The fused feature map after applying multi-head attention.
+        Raises:
+            ValueError: The operation, ranks or channel counts are incompatible.
         """
-        b, c, h, w = x_feat1.shape
+        super().__init__()
+        self.fuser_type = fuser_type
+        self.fuser: Callable[[Tensor, Tensor], Tensor]
+        if fuser_type == "identity":
+            self.fuser = self._identity_fuser
+            return
 
-        # Flatten to [sequence_len, batch, embed]
-        x_flat1 = x_feat1.flatten(2).permute(2, 0, 1)
-        x_flat2 = x_feat2.flatten(2).permute(2, 0, 1)
+        # Give each spatial rank its original interpolation mode.
+        modes_ = {2: "linear", 4: "bicubic", 5: "trilinear"}
+        if tensor_ndim not in modes_:
+            raise ValueError(
+                "Expected tensor_ndim of 2 for vectors, 4 for images or 5 for volumes."
+            )
+        self._tensor_ndim = tensor_ndim
+        self._mode = modes_[tensor_ndim] if mode is None else mode
+        if skip_channels is not None:
+            _Require_positive_int("skip_channels", skip_channels)
+        if fuser_type == "feature_add":
+            # Resizing a map changes its spatial dimensions only. Prevent a
+            # one-channel map from silently contributing to every channel.
+            if tensor_ndim != 2 and skip_channels not in (None, in_channels):
+                raise ValueError("For feature_add, skip_channels must equal in_channels.")
+            self.fuser = self._feature_add_fuser
+            return
 
-        fused_flat, _ = self._attention_fusion_multihead(x_flat1, x_flat2, x_flat2)
+        # Keep the projection name so existing concatenation checkpoints still load.
+        if tensor_ndim == 2:
+            raise ValueError(f"{fuser_type} requires a 4D or 5D feature map.")
+        if fuser_type == "channel_concat":
+            if skip_channels is None:
+                raise ValueError("channel_concat requires skip_channels.")
+            projection_ = nn.Conv2d if tensor_ndim == 4 else nn.Conv3d
+            self.proj = projection_(in_channels + skip_channels, in_channels, kernel_size=1)
+            self.fuser = self._channel_concat_fuser
+            return
 
-        # Reshape back to [batch, channel, h, w]
-        fused_flat: torch.Tensor = fused_flat.permute(
-            1, 2, 0).reshape(b, c, h, w)
+        # Derive both attention widths from the single skip tensor.
+        if fuser_type != "multihead_attention":
+            raise ValueError(f"Unknown fuser_type {fuser_type!r}.")
+        if num_heads is None:
+            raise ValueError("multihead_attention requires num_heads.")
+        _Require_positive_int("num_heads", num_heads)
+        if in_channels % num_heads != 0:
+            raise ValueError("num_heads must divide in_channels.")
+        widths_ = {width_ for width_ in (skip_channels, kdim, vdim) if width_ is not None}
+        if len(widths_) > 1:
+            raise ValueError("kdim and vdim must match skip_channels.")
+        skip_width_ = next(iter(widths_), in_channels)
+        self._attention_fusion_multihead = nn.MultiheadAttention(
+            in_channels,
+            num_heads,
+            dropout=dropout,
+            bias=bias,
+            add_bias_kv=add_bias_kv,
+            add_zero_attn=add_zero_attn,
+            kdim=skip_width_,
+            vdim=skip_width_,
+        )
+        self._resample_before_attention = resample_before_attention
+        self.fuser = self._attention_fuser
 
-        return fused_flat
-    
-    def _attention_fuser_resampled(self, x_feat1: torch.Tensor, x_feat2: torch.Tensor) -> torch.Tensor:
-        """
-        Resample x_feat2 to match shape of x_feat1, then apply multi-head attention.
-        """
-        # Resample x_feat2 to match shape of x_feat1
-        x_feat2_resampled = self._feature_resampler(x_feat1, x_feat2)
+    def forward(self, x: Tensor, skip_features: Tensor) -> Tensor:
+        """Merge the skip input into a tensor with the shape of ``x``."""
+        return self.fuser(x, skip_features)
 
-        # Apply attention
-        return self._attention_fuser(x_feat1, x_feat2_resampled)
+    def _identity_fuser(self, x: Tensor, skip: Tensor) -> Tensor:
+        """Bypass the skip input entirely."""
+        return x
 
-# FeatureMapFuser factory
-def _feature_map_fuser_factory(config: FeatureMapFuserConfig,
-                               **kwargs
-                               ) -> FeatureMapFuser:
-    """
-    Factory function to create a FeatureMapFuser instance based on the provided configuration.
+    def _resample_skip(self, x: Tensor, skip: Tensor) -> Tensor:
+        """Resize spatial axes while preserving the original vector or map rank."""
+        # Supply a singleton channel for vectors and omit align_corners for nearest and area.
+        vector_ = self._tensor_ndim == 2
+        resized_: Tensor = interpolate(
+            skip.unsqueeze(1) if vector_ else skip,
+            size=x.shape[1:] if vector_ else x.shape[2:],
+            mode=self._mode,
+            align_corners=None if self._mode in ("nearest", "nearest-exact", "area") else True,
+        )
+        return resized_.squeeze(1) if vector_ else resized_
 
-    This factory reads from a FeatureMapFuserConfig instance and instantiates a
-    FeatureMapFuser that fuses skip connections with the main input by using one of three methods:
-    feature addition, channel concatenation, or multi-head attention. The choice of fuser is determined by
-    config.fuser_type and the provided num_dims parameter. This abstraction allows customization of
-    the fusion operation while supporting additional mode arguments and multi-head attention parameters.
+    def _feature_add_fuser(self, x: Tensor, skip: Tensor) -> Tensor:
+        """Add each resized skip feature to the matching main feature."""
+        # A skip pairs observations one to one. Vectors may differ in length.
+        if x.ndim != self._tensor_ndim or skip.ndim != self._tensor_ndim:
+            raise ValueError(f"Both inputs to feature_add must have rank {self._tensor_ndim}.")
+        if not torch.jit.is_tracing():
+            if x.shape[0] != skip.shape[0]:
+                raise ValueError("Both inputs to feature_add must have the same batch size.")
+            if self._tensor_ndim != 2 and x.shape[1] != skip.shape[1]:
+                raise ValueError("Both maps for feature_add must have the same channel count.")
+        return x + self._resample_skip(x, skip)
 
-    Args:
-        config (FeatureMapFuserConfig): 
-            Configuration for the feature map fuser. Must contain the following attributes:
-                - in_channels: Number of input channels.
-                - num_skip_channels: Number of channels in the skip tensor (required for channel concatenation).
-                - fuser_type: The type of fusion operation ("feature_add", "channel_concat", or "multihead_attention").
-                - num_attention_heads: Number of attention heads (only required for multi-head attention).
-                - resample_before_attention: Whether to resample the skip features before applying attention (only for multi-head attention).
-        num_dims (int): 
-            The dimensionality of the input tensor. Expected values:
-                - 2 for 1D inputs,
-                - 4 for 2D inputs (e.g., images),
-                - 5 for 3D inputs (e.g., volumetric data).
-            Default is 4.
-        **kwargs: 
-            Additional keyword arguments for the fuser. For example:
-                - mode: Upsampling mode for 'feature_add' (e.g., "linear", "bicubic", or "trilinear").
-                - dropout, bias, add_bias_kv, add_zero_attn, kdim, vdim: Advanced settings for multi-head attention.
+    def _channel_concat_fuser(self, x: Tensor, skip: Tensor) -> Tensor:
+        """Project the concatenated channels back to the main input width."""
+        output_: Tensor = self.proj(torch.cat((x, self._resample_skip(x, skip)), dim=1))
+        return output_
 
-    Returns:
-        FeatureMapFuser: A configured feature map fuser instance that fuses an input tensor with skip features
-        according to the specified fusion method.
-    """
-    return FeatureMapFuser(num_dims=config.num_dims,
-                           fuser_type=config.fuser_module_type,
-                           in_channels=config.in_channels,
-                           num_skip_channels=config.num_skip_channels,
-                           num_attention_heads=config.num_attention_heads,
-                           resample_before_attention=config.resample_before_attention,
-                           **kwargs)
+    def _attention_fuser(self, x: Tensor, skip: Tensor) -> Tensor:
+        """Attend to skip features with one query per spatial position."""
+        # Flatten only the grid so that images and volumes use the same sequence layout.
+        if self._resample_before_attention:
+            skip = self._resample_skip(x, skip)
+        queries_ = x.flatten(2).permute(2, 0, 1)
+        keys_ = skip.flatten(2).permute(2, 0, 1)
+        features_: Tensor
+        features_, _ = self._attention_fusion_multihead(queries_, keys_, keys_)
+        return features_.permute(1, 2, 0).reshape_as(x)

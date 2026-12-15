@@ -50,13 +50,13 @@ def _constant_error_config(key: PTAF_Datakey,
 
 def _horizontal_flip_config() -> AugmentationConfig:
     return AugmentationConfig(
-        input_data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
+        data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
         is_torch_layout=True,
         is_normalized=True,
         input_normalization_factor=1.0,
         hflip_prob=1.0,
         rotation_aug_prob=0.0,
-        shift_aug_prob=0.0,
+        translate_prob=0.0,
     )
 
 
@@ -83,7 +83,7 @@ def test_manager_image_and_vector_metadata() -> None:
     manager = AugmentationsManager(
         AugsManagerConfig(
             images_helper_config=AugmentationConfig(
-                input_data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
+                data_keys=[DataKey.IMAGE, DataKey.KEYPOINTS],
                 is_torch_layout=True,
                 is_normalized=True,
                 input_normalization_factor=1.0,
@@ -191,3 +191,39 @@ def test_manager_plug_vector_helper_replaces_config() -> None:
 
     assert manager.vector_augs_helper is vector_helper
     assert manager.config.vector_helper_config is vector_helper.config
+
+
+def test_image_only_transform_leaves_the_class_index_and_gradient_path_intact() -> None:
+    """Keep class indices outside Kornia and backpropagate through a flip."""
+    config_ = AugmentationConfig(
+        data_keys=[DataKey.IMAGE], hflip_prob=1.0, is_torch_layout=True,
+        is_normalized=True, input_normalization_factor=1.0,
+    )
+    manager_ = AugmentationsManager(AugsManagerConfig(images_helper_config=config_))
+    images_ = torch.tensor([[[[0.125, 0.25, 0.5]]]], requires_grad=True)
+    labels_ = torch.tensor([7])
+    flipped_, targets_ = manager_(images_, labels_, return_metadata=False)
+
+    # The first output reads the last input pixel, even for an image three pixels wide.
+    torch.testing.assert_close(flipped_, torch.tensor([[[[0.5, 0.25, 0.125]]]]))
+    assert targets_ is labels_
+    flipped_[0, 0, 0, 0].backward()
+    torch.testing.assert_close(images_.grad, torch.tensor([[[[0.0, 0.0, 1.0]]]]))
+
+
+def test_discard_drops_the_corresponding_class_label_before_vector_errors() -> None:
+    """Select the second sample's image and class even without returning metadata."""
+    manager_ = AugmentationsManager(AugsManagerConfig(images_helper_config=AugmentationConfig(
+        data_keys=[DataKey.IMAGE], hflip_prob=1.0, is_torch_layout=True,
+        is_normalized=True, input_normalization_factor=255.0,
+        check_bright_pixels=True, min_num_bright_pixels=1,
+        on_invalid_image="discard",
+    )))
+    images_ = torch.tensor([[[[0.0, 0.0]]], [[[0.5, 0.0]]]])
+    inputs_, labels_ = manager_(images_, torch.tensor([5, 2]), return_metadata=False)
+    torch.testing.assert_close(inputs_, torch.tensor([[[[0.0, 0.5]]]]))
+    torch.testing.assert_close(labels_, torch.tensor([2]))
+
+    # Extra tensor inputs are batch labels. Reject a calibration matrix with three rows.
+    with pytest.raises(ValueError, match="one row per image"):
+        manager_(images_, torch.eye(3), return_metadata=False)
