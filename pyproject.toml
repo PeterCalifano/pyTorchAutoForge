@@ -99,6 +99,12 @@ docs = [
     "sphinx-design",
 ]
 
+[tool.hatch.build]
+exclude = [
+    # Keep lint settings in the source archive, outside the installed package.
+    "/pyTorchAutoForge/optimization/training/ruff.toml",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["pyTorchAutoForge"]
 
@@ -192,3 +198,6 @@ version-file = "_version.py"
 
 [tool.hatch.build.targets.sdist]
 only-include = ["pyTorchAutoForge", "conda_install.sh", "environment.yml", "examples/example_*", "README.md", "LICENSE", "pyproject.toml", "_version.py"]
+
+[tool.hatch.build.targets.sdist.force-include]
+"pyTorchAutoForge/optimization/training/ruff.toml" = "pyTorchAutoForge/optimization/training/ruff.toml"
