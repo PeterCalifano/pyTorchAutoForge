@@ -9,15 +9,13 @@ Example:
 
 from __future__ import annotations
 
-import hashlib
 import os
-import warnings
 from typing import Any
 
 import numpy
 import torch
 
-from pyTorchAutoForge.utils import torch_to_numpy
+from pyTorchAutoForge.api.runtime._inputs import _Bind_model_inputs, ModelInputs, _Source_cache_key
 
 _UNSET_SOURCE = object()
 # TODO typing for TensorRT module and engine objects when available
@@ -107,14 +105,7 @@ class TensorrtRuntimeApi:
                                  device: str,
                                  ) -> tuple[Any, ...]:
         """Build deterministic cache key for TensorRT session reuse."""
-        if source_kind == "bytes":
-            source_hash = hashlib.sha256(source_payload).hexdigest()
-            source_identity = ("bytes", source_hash, len(source_payload))
-        else:
-            stat = os.stat(source_payload)
-            source_identity = ("file", source_payload,
-                               stat.st_mtime_ns, stat.st_size)
-        return (source_identity, device)
+        return _Source_cache_key(source_kind, source_payload), device
 
     def _load_engine_blob(self, source_kind: str, source_payload: bytes | str) -> bytes:
         """Load serialized engine bytes from source payload."""
@@ -182,85 +173,6 @@ class TensorrtRuntimeApi:
             **metadata,
         }
 
-    def _to_numpy_input(self, value: torch.Tensor | numpy.ndarray) -> numpy.ndarray:
-        """Convert supported runtime input value to numpy array."""
-        if isinstance(value, (torch.Tensor, numpy.ndarray)):
-            return torch_to_numpy(value)
-        raise TypeError(f"Unsupported input type: {type(value)}")
-
-    def _build_input_map(self,
-                         input_names: list[str],
-                         model_inputs: (torch.Tensor
-                                        | numpy.ndarray
-                                        | tuple[torch.Tensor | numpy.ndarray, ...]
-                                        | list[torch.Tensor | numpy.ndarray]
-                                        | dict[str, torch.Tensor | numpy.ndarray]
-                                        | None
-                                        ),
-                         input_tensor: (torch.Tensor
-                                        | numpy.ndarray
-                                        | tuple[torch.Tensor | numpy.ndarray, ...]
-                                        | list[torch.Tensor | numpy.ndarray]
-                                        | None
-                                        ),
-                         ) -> dict[str, numpy.ndarray]:
-        """Normalize user input values to tensor-name input map.
-
-        Args:
-            input_names: TensorRT engine input tensor names.
-            model_inputs: Input values in dict, tuple/list, or single-input form.
-            input_tensor: Deprecated alias for ``model_inputs``.
-
-        Returns:
-            Input map keyed by TensorRT engine input names.
-
-        Raises:
-            ValueError: If values are missing, conflicting, or mismatched.
-            TypeError: If unsupported input value type is provided.
-        """
-        if model_inputs is not None and input_tensor is not None:
-            raise ValueError(
-                "Please provide only one of: model_inputs or input_tensor.")
-
-        if model_inputs is None and input_tensor is not None:
-            warnings.warn(
-                "input_tensor is deprecated. Use model_inputs instead.",
-                FutureWarning,
-                stacklevel=2,
-            )
-            model_inputs = input_tensor
-
-        if model_inputs is None:
-            raise ValueError(
-                "model_inputs is required for TensorRT runtime forward.")
-
-        if isinstance(model_inputs, dict):
-            provided_keys = set(model_inputs.keys())
-            expected_keys = set(input_names)
-            missing_keys = sorted(expected_keys - provided_keys)
-            extra_keys = sorted(provided_keys - expected_keys)
-
-            if missing_keys or extra_keys:
-                raise ValueError(
-                    f"Invalid input dict keys. missing={missing_keys}, extra={extra_keys}, expected={input_names}"
-                )
-            return {name: self._to_numpy_input(model_inputs[name]) for name in input_names}
-
-        if isinstance(model_inputs, (tuple, list)):
-            if len(model_inputs) != len(input_names):
-                raise ValueError(
-                    f"Expected {len(input_names)} inputs, got {len(model_inputs)}.")
-            return {
-                input_names[idx]: self._to_numpy_input(value)
-                for idx, value in enumerate(model_inputs)
-            }
-
-        if len(input_names) != 1:
-            raise ValueError(
-                f"Single input value provided but model expects {len(input_names)} inputs."
-            )
-        return {input_names[0]: self._to_numpy_input(model_inputs)}
-
     def _trt_dtype_to_torch_dtype(self, trt, trt_dtype: Any) -> torch.dtype:
         """Map TensorRT tensor dtype to torch dtype."""
 
@@ -268,20 +180,17 @@ class TensorrtRuntimeApi:
             np_dtype = numpy.dtype(trt.nptype(trt_dtype))
             return torch.from_numpy(numpy.empty((), dtype=np_dtype)).dtype
 
-        dtype_name = str(trt_dtype).lower()
-
-        if "float16" in dtype_name or "half" in dtype_name:
-            return torch.float16
-        if "float32" in dtype_name or "float" in dtype_name:
-            return torch.float32
-        if "int8" in dtype_name:
-            return torch.int8
-        if "int32" in dtype_name:
-            return torch.int32
-        if "bool" in dtype_name:
-            return torch.bool
-
-        raise TypeError(f"Unsupported TensorRT dtype: {trt_dtype}")
+        # Match complete TensorRT enum names. Substrings confuse UINT8 with INT8.
+        name_ = str(trt_dtype).rsplit(".", 1)[-1].lower()
+        types_ = {
+            "half": torch.float16, "float16": torch.float16,
+            "float": torch.float32, "float32": torch.float32,
+            "int8": torch.int8, "uint8": torch.uint8, "int32": torch.int32,
+            "int64": torch.int64, "bool": torch.bool,
+        }
+        if name_ not in types_:
+            raise TypeError(f"Unsupported TensorRT dtype: {trt_dtype}")
+        return types_[name_]
 
     def _run_engine(self,
                     trt,
@@ -291,12 +200,6 @@ class TensorrtRuntimeApi:
                     ) -> dict[str, numpy.ndarray]:
         """Execute TensorRT inference for one forward call (internal implementation)."""
         device_obj = torch.device(device)
-        if device_obj.type != "cuda":
-            raise ValueError("TensorRT runtime requires a CUDA device.")
-        if not torch.cuda.is_available():
-            raise RuntimeError(
-                "CUDA is not available. TensorRT runtime requires CUDA.")
-
         context = session_entry["context"]
         input_names = session_entry["input_names"]
         output_names = session_entry["output_names"]
@@ -394,19 +297,7 @@ class TensorrtRuntimeApi:
         self._session_meta.clear()
 
     def forward(self,
-                model_inputs: (torch.Tensor
-                               | numpy.ndarray
-                               | tuple[torch.Tensor | numpy.ndarray, ...]
-                               | list[torch.Tensor | numpy.ndarray]
-                               | dict[str, torch.Tensor | numpy.ndarray]
-                               | None
-                               ) = None,
-                input_tensor: (torch.Tensor
-                               | numpy.ndarray
-                               | tuple[torch.Tensor | numpy.ndarray, ...]
-                               | list[torch.Tensor | numpy.ndarray]
-                               | None
-                               ) = None,
+                model_inputs: ModelInputs | None = None,
                 force_new_session: bool = False,
                 engine_bytes: bytes | None = None,
                 engine_filepath: str | None = None,
@@ -416,11 +307,11 @@ class TensorrtRuntimeApi:
 
         Args:
             model_inputs: Runtime model inputs in tensor, tuple/list, or dict form.
-            input_tensor: Deprecated alias for ``model_inputs``.
             force_new_session: Whether to bypass and refresh session cache.
             engine_bytes: Optional serialized engine override source.
             engine_filepath: Optional serialized engine filepath override source.
-            device: Optional device override. Uses class default when omitted.
+            device: CUDA device for deserialization and execution. An unindexed
+                ``cuda`` follows the current device on each call.
 
         Returns:
             Output dictionary keyed by TensorRT output names.
@@ -433,40 +324,37 @@ class TensorrtRuntimeApi:
         """
 
         trt = self._import_tensorrt()
-        target_device = device if device is not None else self.device
         source_kind, source_payload = self._resolve_engine_source(
             engine_bytes=engine_bytes,
             engine_filepath=engine_filepath,
         )
-        cache_key = self._build_session_cache_key(
-            source_kind=source_kind,
-            source_payload=source_payload,
-            device=target_device,
-        )
+        # Bind the engine to a specific GPU before deserializing. The current device
+        # can change between calls even when the caller always passes "cuda".
+        device_ = torch.device(self.device if device is None else device)
+        if device_.type != "cuda":
+            raise ValueError("TensorRT runtime requires a CUDA device.")
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA is not available. TensorRT runtime requires CUDA.")
+        if device_ == torch.device("cuda"):
+            device_ = torch.device("cuda", torch.cuda.current_device())
+        target_ = str(device_)
+        key_ = self._build_session_cache_key(source_kind, source_payload, target_)
 
-        if (not force_new_session) and (cache_key in self._session_cache):
-            session_entry = self._session_cache[cache_key]
-        else:
-            # Initialize tensorrt engine and execution context
-            session_entry = self._create_session_entry(trt=trt,
-                                                       source_kind=source_kind,
-                                                       source_payload=source_payload,
-                                                       )
-            self._session_cache[cache_key] = session_entry
-            self._session_meta[cache_key] = {
-                "source_kind": source_kind,
-                "device": target_device,
-                "input_names": tuple(session_entry["input_names"]),
-                "output_names": tuple(session_entry["output_names"]),
-            }
+        # TensorRT creates its execution context on the active CUDA device.
+        with torch.cuda.device(device_):
+            if force_new_session or key_ not in self._session_cache:
+                entry_ = self._create_session_entry(
+                    trt=trt, source_kind=source_kind, source_payload=source_payload,
+                )
+                self._session_cache[key_] = entry_
+                self._session_meta[key_] = {
+                    "source_kind": source_kind,
+                    "device": target_,
+                    "input_names": tuple(entry_["input_names"]),
+                    "output_names": tuple(entry_["output_names"]),
+                }
 
-        input_map = self._build_input_map(input_names=session_entry["input_names"],
-                                          model_inputs=model_inputs,
-                                          input_tensor=input_tensor,
-                                          )
-
-        return self._run_engine(trt=trt,
-                                session_entry=session_entry,
-                                input_map=input_map,
-                                device=target_device,
-                                )
+            # Bind names before allocating device buffers or setting input shapes.
+            entry_ = self._session_cache[key_]
+            inputs_ = _Bind_model_inputs(entry_["input_names"], model_inputs)
+            return self._run_engine(trt=trt, session_entry=entry_, input_map=inputs_, device=target_)

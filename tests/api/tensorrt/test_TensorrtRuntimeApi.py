@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
+from pathlib import Path
+
 import numpy
 import pytest
 import torch
@@ -7,36 +10,30 @@ import torch
 from pyTorchAutoForge.api.tensorrt import TensorrtRuntimeApi
 
 
-def _make_runtime_api_with_fake_session(monkeypatch: pytest.MonkeyPatch) -> tuple[TensorrtRuntimeApi, dict[str, int], dict[str, dict[str, numpy.ndarray]]]:
-    runtime_api = TensorrtRuntimeApi(engine_bytes=b"serialized_engine")
-    counters = {"create_session_calls": 0}
-    captured = {"input_maps": []}
+def _Runtime_with_fake_engine(
+    monkeypatch: pytest.MonkeyPatch, names: tuple[str, ...] = ("input",),
+) -> tuple[TensorrtRuntimeApi, list[bytes | str]]:
+    """Stub engine discovery and execution while exercising the public forward method."""
+    runtime_ = TensorrtRuntimeApi(engine_bytes=b"stored_bytes")
+    sources_: list[bytes | str] = []
 
-    monkeypatch.setattr(runtime_api, "_import_tensorrt", lambda: object())
+    # Record session construction separately to exercise cache reuse and source order.
+    def _Create_session(trt: object, source_kind: str, source_payload: bytes | str) -> dict[str, object]:
+        sources_.append(source_payload)
+        return {"input_names": names, "output_names": names}
 
-    def fake_create_session_entry(trt, source_kind, source_payload):
-        _ = trt
-        _ = source_kind
-        _ = source_payload
-        counters["create_session_calls"] += 1
-        return {
-            "context": object(),
-            "input_names": ["input"],
-            "output_names": ["output"],
-            "input_dtypes": {"input": "float32"},
-            "output_dtypes": {"output": "float32"},
-        }
+    # Return the values passed to the TensorRT boundary without allocating a CUDA buffer.
+    def _Run_engine(
+        trt: object, session_entry: object, input_map: dict[str, numpy.ndarray], device: str,
+    ) -> dict[str, numpy.ndarray]:
+        return input_map
 
-    def fake_run_engine(trt, session_entry, input_map, device):
-        _ = trt
-        _ = session_entry
-        _ = device
-        captured["input_maps"].append(input_map)
-        return {"output": numpy.ones((1, 3), dtype=numpy.float32)}
-
-    monkeypatch.setattr(runtime_api, "_create_session_entry", fake_create_session_entry)
-    monkeypatch.setattr(runtime_api, "_run_engine", fake_run_engine)
-    return runtime_api, counters, captured
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", nullcontext)
+    monkeypatch.setattr(runtime_, "_import_tensorrt", lambda: object())
+    monkeypatch.setattr(runtime_, "_create_session_entry", _Create_session)
+    monkeypatch.setattr(runtime_, "_run_engine", _Run_engine)
+    return runtime_, sources_
 
 
 def test_tensorrt_forward_raises_import_error_when_tensorrt_missing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -59,108 +56,93 @@ def test_tensorrt_forward_raises_when_source_missing(monkeypatch: pytest.MonkeyP
         runtime_api.forward(model_inputs=torch.randn(1, 3))
 
 
-def test_tensorrt_source_resolution_priority(tmp_path) -> None:
-    stored_engine_path = tmp_path / "stored.engine"
-    explicit_engine_path = tmp_path / "explicit.engine"
-    stored_engine_path.write_bytes(b"stored")
-    explicit_engine_path.write_bytes(b"explicit")
+def test_tensorrt_source_priority_and_session_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prefer serialized engines and rebuild only when the source or cache changes."""
+    runtime_, sources_ = _Runtime_with_fake_engine(monkeypatch)
+    stored_, override_ = tmp_path / "stored.engine", tmp_path / "override.engine"
+    stored_.write_bytes(b"old engine")
+    override_.write_bytes(b"new engine")
+    sample_ = numpy.array([2.0, -0.5], dtype=numpy.float32)
 
-    runtime_api = TensorrtRuntimeApi(
-        engine_bytes=b"stored_bytes",
-        engine_filepath=str(stored_engine_path),
-    )
+    # Exercise explicit bytes, stored bytes, and then a file override.
+    runtime_.forward(sample_, engine_bytes=b"explicit", engine_filepath=str(override_))
+    runtime_.forward(sample_, engine_filepath=str(override_))
+    runtime_.set_engine_source(engine_bytes=None, engine_filepath=str(stored_))
+    runtime_.forward(sample_, engine_filepath=str(override_))
+    result_ = runtime_.forward(sample_, engine_filepath=str(override_))
+    assert sources_ == [b"explicit", b"stored_bytes", str(override_)]
+    assert result_["input"].tolist() == [2.0, -0.5]
 
-    source_kind_1, source_payload_1 = runtime_api._resolve_engine_source(
-        engine_bytes=b"explicit_bytes",
-        engine_filepath=str(explicit_engine_path),
-    )
-    assert source_kind_1 == "bytes"
-    assert source_payload_1 == b"explicit_bytes"
-
-    source_kind_2, source_payload_2 = runtime_api._resolve_engine_source(
-        engine_filepath=str(explicit_engine_path),
-    )
-    assert source_kind_2 == "bytes"
-    assert source_payload_2 == b"stored_bytes"
-
-    runtime_api.set_engine_source(engine_bytes=None, engine_filepath=str(stored_engine_path))
-    source_kind_3, source_payload_3 = runtime_api._resolve_engine_source(
-        engine_filepath=str(explicit_engine_path),
-    )
-    assert source_kind_3 == "file"
-    assert source_payload_3 == str(explicit_engine_path.resolve())
+    # Rebuild a previously cached session when requested and after cache clearing.
+    runtime_.forward(sample_, engine_filepath=str(override_), force_new_session=True)
+    runtime_.clear_session_cache()
+    runtime_.forward(sample_, engine_filepath=str(override_))
+    assert sources_[3:] == [str(override_), str(override_)]
 
 
-def test_tensorrt_cache_reuse_force_refresh_and_clear(monkeypatch: pytest.MonkeyPatch) -> None:
-    runtime_api, counters, _ = _make_runtime_api_with_fake_session(monkeypatch)
+def test_tensorrt_forward_binds_inputs_in_engine_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify names, arity, conversion and dtype before TensorRT device transfer."""
+    runtime_, _ = _Runtime_with_fake_engine(monkeypatch, ("a", "b"))
+    a_ = torch.tensor([2.5, 1.0], requires_grad=True)
+    b_ = numpy.array([3, -1], dtype=numpy.int32)
 
-    runtime_api.forward(model_inputs=torch.randn(1, 3))
-    runtime_api.forward(model_inputs=torch.randn(1, 3))
-    assert counters["create_session_calls"] == 1
+    # A reversed mapping and positional tensors must yield the same ordered inputs.
+    named_: dict[str, torch.Tensor | numpy.ndarray] = {"b": b_, "a": a_}
+    for inputs_ in (named_, (a_, b_)):
+        result_ = runtime_.forward(model_inputs=inputs_)
+        assert list(result_) == ["a", "b"]
+        assert result_["a"].tolist() == [2.5, 1.0]
+        assert result_["a"].dtype == numpy.float32
+        assert result_["b"].tolist() == [3, -1]
+        assert result_["b"].dtype == numpy.int32
 
-    runtime_api.forward(model_inputs=torch.randn(1, 3), force_new_session=True)
-    assert counters["create_session_calls"] == 2
-
-    runtime_api.clear_session_cache()
-    runtime_api.forward(model_inputs=torch.randn(1, 3))
-    assert counters["create_session_calls"] == 3
-
-
-def test_tensorrt_input_normalization_and_output_map(monkeypatch: pytest.MonkeyPatch) -> None:
-    runtime_api = TensorrtRuntimeApi(engine_bytes=b"serialized_engine")
-    monkeypatch.setattr(runtime_api, "_import_tensorrt", lambda: object())
-
-    def fake_create_session_entry(trt, source_kind, source_payload):
-        _ = trt
-        _ = source_kind
-        _ = source_payload
-        return {
-            "context": object(),
-            "input_names": ["a", "b"],
-            "output_names": ["y"],
-            "input_dtypes": {"a": "float32", "b": "float32"},
-            "output_dtypes": {"y": "float32"},
-        }
-
-    captured = {"input_map": None}
-
-    def fake_run_engine(trt, session_entry, input_map, device):
-        _ = trt
-        _ = session_entry
-        _ = device
-        captured["input_map"] = input_map
-        return {"y": numpy.zeros((1,), dtype=numpy.float32)}
-
-    monkeypatch.setattr(runtime_api, "_create_session_entry", fake_create_session_entry)
-    monkeypatch.setattr(runtime_api, "_run_engine", fake_run_engine)
-
-    output_map = runtime_api.forward(
-        model_inputs={"a": torch.randn(1, 2), "b": torch.randn(1, 2)}
-    )
-    assert list(output_map.keys()) == ["y"]
-    assert set(captured["input_map"].keys()) == {"a", "b"}
-
+    with pytest.raises(ValueError, match="required"):
+        runtime_.forward()
+    with pytest.raises(ValueError, match="missing=.*a.*extra=.*c"):
+        runtime_.forward(model_inputs={"c": a_, "b": b_})
     with pytest.raises(ValueError, match="Expected 2 inputs"):
-        runtime_api.forward(model_inputs=(torch.randn(1, 2),))
+        runtime_.forward(model_inputs=(a_,))
+    with pytest.raises(TypeError, match="tensor|array"):
+        runtime_.forward(model_inputs="ab")  # type: ignore[arg-type]
 
-    with pytest.raises(ValueError, match="model expects 2 inputs"):
-        runtime_api.forward(model_inputs=torch.randn(1, 2))
+
+def test_tensorrt_sessions_follow_the_selected_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Create one session per GPU and reuse an explicit selection on the same GPU."""
+    runtime_, sources_ = _Runtime_with_fake_engine(monkeypatch)
+    sample_ = torch.tensor([3.0])
+    devices_: list[str] = []
+
+    # Record the context without requiring a driver or loading TensorRT.
+    def _Select_device(device: torch.device) -> nullcontext[None]:
+        devices_.append(str(device))
+        return nullcontext()
+
+    monkeypatch.setattr(torch.cuda, "device", _Select_device)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    runtime_.forward(sample_, device="cuda")
+    runtime_.forward(sample_, device="cuda:1")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    runtime_.forward(sample_, device="cuda")
+    assert devices_ == ["cuda:1", "cuda:1", "cuda:0"]
+    assert sources_ == [b"stored_bytes", b"stored_bytes"]
+
+    # A CPU request must fail before loading a third session.
+    with pytest.raises(ValueError, match="CUDA"):
+        runtime_.forward(sample_, device="cpu")
+    assert len(sources_) == 2
 
 
-def test_tensorrt_run_engine_raises_when_cuda_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
-    runtime_api = TensorrtRuntimeApi(engine_bytes=b"serialized_engine")
+def test_tensorrt_forward_requires_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reject execution before allocating buffers on a host without CUDA."""
+    runtime_ = TensorrtRuntimeApi(engine_bytes=b"serialized_engine")
+    monkeypatch.setattr(runtime_, "_import_tensorrt", lambda: object())
+    monkeypatch.setattr(
+        runtime_, "_create_session_entry",
+        lambda **kwargs: {"input_names": ["input"], "output_names": ["output"]},
+    )
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
     with pytest.raises(RuntimeError, match="CUDA is not available"):
-        runtime_api._run_engine(
-            trt=object(),
-            session_entry={
-                "context": object(),
-                "input_names": ["input"],
-                "output_names": ["output"],
-                "input_dtypes": {"input": "float32"},
-                "output_dtypes": {"output": "float32"},
-            },
-            input_map={"input": numpy.zeros((1, 3), dtype=numpy.float32)},
-            device="cuda:0",
-        )
+        runtime_.forward(torch.ones(1, 3), device="cuda:0")
