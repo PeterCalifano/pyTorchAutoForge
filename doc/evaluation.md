@@ -87,7 +87,7 @@ Each value in `report.statistics` is one vector of length `K`.
 
 `report.mean_loss` combines batch means using the [same counts as training](training_engine.md#training-loss-terms).
 For example, `nn.MSELoss(reduction="mean")` counts elements. To count only valid targets, wrap
-the loss as `CustomLossFcn(loss, count_fn=...)` or return `lossValue` and `lossCount` from it.
+the loss as `CustomLossFcn(loss, count_fn=...)` or return `loss` and `lossCount` from it.
 A batch with a zero count contributes
 no loss. If every count is zero or `loss_fn=None`, `report.mean_loss` is `None`.
 

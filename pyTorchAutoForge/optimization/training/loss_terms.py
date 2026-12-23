@@ -230,17 +230,17 @@ def _read_loss(
     count: Tensor | float | None = None
     if isinstance(result, Mapping):
         metrics = dict(result)
-        if "lossValue" not in metrics:
-            raise ValueError("A mean loss mapping must contain 'lossValue'.")
+        if "loss" not in metrics:
+            raise ValueError("A mean loss mapping must contain 'loss'.")
 
-        loss = metrics.pop("lossValue")
+        loss = metrics.pop("loss")
         count = metrics.pop("lossCount", None)
     else:
         loss = result
 
     # Require the scalar before the engine forms a differentiable sum.
     if not isinstance(loss, Tensor) or loss.ndim != 0:
-        raise ValueError("A mean loss must return a scalar tensor or a 'lossValue' mapping.")
+        raise ValueError("A mean loss must return a scalar tensor or a mapping with 'loss'.")
 
     return loss, metrics, count
 
@@ -262,7 +262,7 @@ class MeanLoss:
     Arguments to the selectors are the original model output and the batch on the
     engine device. A target can come from an annotation, an input or another view.
     Use ``CustomLossFcn(count_fn=...)`` to specify a mask known before forward.
-    A mapping with ``lossValue`` and ``lossCount`` can instead report it afterwards.
+    A mapping with ``loss`` and ``lossCount`` can instead report it afterwards.
 
     Args:
         name: Unique name within the step.

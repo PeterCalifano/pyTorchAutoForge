@@ -335,7 +335,7 @@ def _Masked_mse(predictions, targets):
 
 def _Masked_mse_with_count(predictions, targets):
     loss = _Masked_mse(predictions, targets)
-    return {"lossValue": loss, "lossCount": torch.isfinite(targets).sum()}
+    return {"loss": loss, "lossCount": torch.isfinite(targets).sum()}
 
 
 # NaN marks a missing target. The first batch has one valid error of 1 in two examples,

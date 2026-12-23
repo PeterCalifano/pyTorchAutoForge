@@ -27,7 +27,7 @@ class DictMeanLoss(torch.nn.Module):
         return {self.loss_key: self.dropout(predicted - target).square().mean()}
 
 
-@pytest.mark.parametrize("loss_key", [None, "lossValue"])
+@pytest.mark.parametrize("loss_key", [None, "loss"])
 def test_evaluate_uses_sample_mean(tmp_path: Path, loss_key: str | None) -> None:
     # Give the two batches different means and different sizes.
     samples_ = torch.tensor([[1.0, 1.0], [1.0, 1.0], [4.0, 4.0]])

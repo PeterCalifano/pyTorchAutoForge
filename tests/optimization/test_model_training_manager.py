@@ -122,7 +122,7 @@ def test_yaml_stages_share_one_optimizer_and_apply_the_requested_transforms(tmp_
         outputs: Tensor, targets: Tensor, params: Mapping[str, float]
     ) -> dict[str, Tensor]:
         error_ = outputs - targets
-        return {"lossValue": error_.square().mean() * params["weight"], "bias": error_.mean()}
+        return {"loss": error_.square().mean() * params["weight"], "bias": error_.mean()}
 
     def Batches(progress: StageProgress) -> DataLoader:
         return DataLoader(
@@ -380,7 +380,7 @@ class _MaskedMean(CustomLossFcn):
         valid_ = targets >= 0
         errors_ = self.loss_fn(predictions[valid_], targets[valid_])
         assert isinstance(errors_, Tensor)
-        return {"lossValue": errors_.mean(), "lossCount": valid_.sum()}
+        return {"loss": errors_.mean(), "lossCount": valid_.sum()}
 
 
 def _Masked_mse(predictions: Tensor, targets: Tensor) -> Tensor:

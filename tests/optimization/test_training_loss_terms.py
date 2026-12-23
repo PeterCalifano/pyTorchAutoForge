@@ -256,7 +256,7 @@ def test_step_rejects_duplicate_loss_and_metric_names() -> None:
 
     # A metric returned by a criterion cannot overwrite a separate measurement.
     step_ = TrainingStep.paired(
-        lambda output, target: {"lossValue": output.mean(), "score": 2.0},
+        lambda output, target: {"loss": output.mean(), "score": 2.0},
         metrics=lambda output, batch: {"score": 3.0},
     )
     with pytest.raises(ValueError, match="Duplicate step metric name 'score'"):

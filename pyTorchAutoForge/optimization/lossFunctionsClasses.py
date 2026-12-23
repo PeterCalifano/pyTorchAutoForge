@@ -14,7 +14,7 @@ class CustomLossFcn(nn.Module):
 
     Args:
         loss_fn: Function of predictions and targets. Return a scalar tensor or
-            a mapping with the scalar under ``lossValue`` and extra scalar metrics.
+            a mapping with the scalar under ``loss`` and extra scalar metrics.
             A mean over a varying number of elements can give that number under
             ``lossCount``, so that accumulated batches are weighted by it. This
             count is known only after the forward pass, so accumulation must keep

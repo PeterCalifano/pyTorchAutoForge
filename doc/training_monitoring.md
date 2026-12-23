@@ -117,7 +117,7 @@ a training-only run. If the training loader has no length, as with an
 For paired data, `TrainingStep.paired` moves both tensors to the model's device, applies
 the requested transforms and divides the targets by their scale once. The loss
 receives predictions and targets. Return a scalar mean or a mapping with the
-scalar under `lossValue` and extra scalar metrics under their own names. A mean
+scalar under `loss` and extra scalar metrics under their own names. A mean
 over a varying number of elements, such as the valid pixels of a mask, needs that
 number to weight accumulated batches and the reported loss. Give it with
 `CustomLossFcn(function, count_fn=...)`, a function of the targets, or under
