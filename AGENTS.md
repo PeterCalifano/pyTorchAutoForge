@@ -348,8 +348,8 @@ doc/makedoc.sh -s   # strict build, as in the CI
 ### Commit-message Style
 
 - Do not use Conventional Commits prefixes such as `feat:`, `fix:`, or `docs:`.
-- Write an imperative, sentence-case subject with no trailing period, normally about
-  50-70 characters. Add a short parenthetical scope only when useful.
+- Write an imperative, sentence-case subject with no trailing period, normally
+  40-60 characters, at most 72. Add a short parenthetical scope only when useful.
 - Use `[MAJOR]` only for a significant capability or broad contract change,
   `[BUGFIX]` for a correctness defect or regression, and `[HOTFIX]` for an urgent
   narrow correction. Use no tag for routine work.
@@ -362,7 +362,8 @@ doc/makedoc.sh -s   # strict build, as in the CI
 
 1. Never create or amend a commit unless the user explicitly instructs the agent to
    commit. Treat commit, tag, push, pull-request, and release authorization separately.
-   `next`, implement, finish, or stage does not grant commit permission.
+   implement, finish, or stage does not grant commit permission. Approving a
+   staged batch does, for that batch.
 2. Inspect the complete worktree and index before preparing a batch. Preserve and
    report unrelated user-owned staged and unstaged work.
 3. Partition completed work into coherent functional batches with directly dependent
@@ -376,11 +377,11 @@ doc/makedoc.sh -s   # strict build, as in the CI
 6. Report staged paths, functional purpose, evidence, caveats, exclusions, and the
    exact proposed commit subject and body. Stop for user review without preparing
    another batch.
-7. Advance only after the exact keyword `next`. Before advancing, confirm the previous
-   batch is no longer staged. If it remains staged, stop for an explicit commit or
+7. When the user approves a batch, commit it with the reviewed message, verify
+   that the index is clear, then prepare and stage the following batch without
+   waiting for another instruction. Before advancing,
+   confirm the previous batch is no longer staged. If it remains staged, stop for an explicit commit or
    index-clear instruction.
-8. When explicitly asked to `commit and next`, commit the approved batch with the
-   reviewed message, verify the index is clear, and only then prepare the next batch.
 
 ### Staged-code Quality Gate
 
