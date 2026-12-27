@@ -4,9 +4,9 @@ pyTorchAutoForge (PTAF) is a Python library to build, train, evaluate and deploy
 logs runs to MLflow or TensorBoard, searches hyperparameters with Optuna, and exports models to ONNX and TensorRT.
 PTAF aims to run on the Jetson Orin Nano with JetPack 6.1.
 
-```{warning}
-The public API still changes between releases. Pin the version for production work.
-```
+Version numbers follow [semantic versioning](https://semver.org/). The
+[feature status](user_guide.md#feature-status) lists the stable and experimental features and the supported
+platforms.
 
 ```bash
 python -m pip install pyTorchAutoForge

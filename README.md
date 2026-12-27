@@ -7,8 +7,9 @@ most projects rewrite: configurable network blocks, dataset and label readers, a
 explanation tools, and export to ONNX and TensorRT. PTAF aims to run on the Jetson Orin Nano with
 JetPack 6.1, so deployment paths stay compatible with ONNX and embedded targets.
 
-> **Work in progress.** The public API of PTAF still changes between releases. Pin the version for
-> production work, and open an issue for problems or ideas.
+Version numbers follow [semantic versioning](https://semver.org/). The
+[feature status](https://petercalifano.github.io/pyTorchAutoForge/dev/user_guide.html#feature-status)
+lists the stable and experimental features and the supported platforms.
 
 ## Overview
 

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — 1.0.0
+## 1.0.0
 
 ### Training and evaluation in 1.0.0 (breaking)
 
@@ -257,6 +257,8 @@ create or evict sessions.
 - Pillow expands palette entries to RGB or RGBA, maps bilevel images to 0 and 255
   and preserves grayscale precision. Read palette indices directly from Pillow if
   the pixel values are class IDs. Binarized channels can be edited independently.
+- PTAF now requires Pillow 10.3 or newer. Older versions open 16-bit grayscale
+  PNG files as int32.
 - Splits now use decimal fractions for whole-sample counts. Reuse an explicit
   split for exact reproduction if floating-point rounding changed the old partitions.
 - Use `pyTorchAutoForge.datasets.Fit_scaler` to fit training statistics and

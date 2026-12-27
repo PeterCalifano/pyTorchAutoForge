@@ -18,6 +18,7 @@ dependencies = [
     "dacite",
     "scipy",
     "numpy",
+    "pillow>=10.3", # Older versions open 16-bit grayscale PNG files as int32
     "onnx",
     "onnxscript",
     "onnxruntime",

@@ -119,7 +119,7 @@ These items are marked as TODO or not implemented in the code, or were found in 
   timeout and accepts an unauthenticated shutdown message. Define a framed protocol with size limits first.
 - Support an explicit choice of argument unpacking in `OnnxModelHandler`. It currently treats a tuple
   as one argument. Use `ModelExportBundle` for separate positional arguments.
-- Pin or test the compatible versions of torch and onnxscript.
+- Pin or test the compatible versions of torch, onnx and onnxscript.
 - `TensorrtRuntimeApi` shares one execution context between calls without a lock, and sets the CUDA device after
   it creates the engine and the context.
 - `TRTengineExporter` enables INT8 without calibration data or a Q/DQ model.
@@ -127,16 +127,14 @@ These items are marked as TODO or not implemented in the code, or were found in 
 
 ### Packaging and documentation
 
-- The wheel contains the `.deprecated` folders, `datasets/.experimental.py`, the `TODO` files of the package and
-  `utils/test_fixtures`. Exclude them and check the wheel contents against a list.
+- The wheel contains the `TODO` files of the package and `utils/test_fixtures`. Exclude them and check the wheel
+  contents against a list.
 - Move the remaining test functions in `api/tcp/tcpServerPy.py` to `tests/`.
 - Declare h5py, OpenCV, psutil and onnx2pytorch as dependencies or extras. Move pytest and mypy from the core
   dependencies to the `test` extra.
-- `environment.yml` pins an older torch than `pyproject.toml` and has an absolute `prefix`. Align it.
+- `environment.yml` pins an older torch and Pillow than `pyproject.toml` allows and has an absolute `prefix`. Align it.
   `requirements.txt` is a full environment freeze. Replace it with constraints derived from `pyproject.toml`, or
   remove it.
-- Mark each documented feature as stable or experimental, and list the CPU, CUDA, Jetson, ONNX and TensorRT
-  support.
 - Reduce the mypy errors module by module, starting with the trainer, the TCP server, the augmentation and dataset
   classes and the results plotter. Keep the count from growing in CI.
 - Complete the docstrings of the older modules.
