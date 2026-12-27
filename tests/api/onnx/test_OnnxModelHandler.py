@@ -392,7 +392,7 @@ def test_export_accepts_export_params_and_constant_folding_options(tmp_path: Pat
 
 
 @pytest.mark.export
-def test_profile_program_exports_the_requested_opset(tmp_path):
+def test_profile_program_exports_the_requested_opset(tmp_path, monkeypatch):
     from pyTorchAutoForge.api.onnx import OnnxOpsetMismatchError as PublicError
 
     program = importlib.import_module("pyTorchAutoForge.programs.profile_and_export_model")
@@ -406,14 +406,17 @@ def test_profile_program_exports_the_requested_opset(tmp_path):
         model, sample, str(tmp_path / "torchscript"), args_.onnx_opset, args_.onnx_backend
     )
     assert _default_opsets(saved) == [11]
-    # Torch 2.7.1's dynamo exporter serializes opset 18: an explicit request below it must raise
-    # rather than silently upgrading or falling back to another backend.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        with pytest.raises(PublicError, match="Requested ONNX opset 11"):
-            program.Export_onnx_with_opset(
-                model, sample, str(tmp_path / "dynamo"), 11, "dynamo"
-            )
+
+    # Write opset 18 under the opset-11 request, as the dynamo exporter of Torch 2.7 does.
+    # From onnx 1.24 a real export converts this graph to opset 11, so it cannot show the error.
+    def write_opset_18(model, args, f, **kwargs):
+        _write_minimal_onnx(f, opset=18)
+
+    monkeypatch.setattr(torch.onnx, "export", write_opset_18)
+
+    # Raise instead of publishing the other opset or falling back to TorchScript.
+    with pytest.raises(PublicError, match="Requested ONNX opset 11"):
+        program.Export_onnx_with_opset(model, sample, str(tmp_path / "dynamo"), 11, "dynamo")
 
 
 @pytest.mark.export
