@@ -6,4 +6,4 @@
 - The **backbone** may have an input adapter specified if one wants to add extra layers before the backbone (which for default cases is a pre-existing model from torchvision or anywhere else, but must be implemented manually).
 - Each of these pieces shall have a configuration object that inherits from a base configuration (all shall be linked to `BaseConfigClass`) so that it can be loaded from yml file through dacite if needed, and shall be a dataclass.
 - The backbone is composed of the adapter and a class that inherits from `FeatureExtractor`. This essentially enables the construction of a factory function `FeatureExtractorFactory` that works by building it through singledispatch.
-  - The same holds for the adapters, `BaseInputAdapter` and `InputAdapterFactory`.
+  - The same holds for the adapters, `BaseAdapter` and `InputAdapterFactory`.

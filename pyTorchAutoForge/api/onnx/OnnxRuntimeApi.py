@@ -8,18 +8,46 @@ Example:
     >>> # runtime_api.forward(model_inputs=torch.randn(1, 3))  # Requires valid ONNX graph.
 """
 
-import hashlib
 import os
 import warnings
+from dataclasses import dataclass
 from typing import Any
 
 import numpy
 import onnx
-import torch
 
-from pyTorchAutoForge.utils import torch_to_numpy
+from pyTorchAutoForge.api.runtime._inputs import _Bind_model_inputs, ModelInputs, _Source_cache_key
 
 _UNSET_SOURCE = object()
+
+
+@dataclass(frozen=True)
+class SessionProviderInfo:
+    """Read-only provider record of one cached ONNX Runtime session.
+
+    Attributes:
+        source_kind: ``"proto"`` (in-memory model) or ``"file"``.
+        source: SHA-256 of the serialized proto, or the ONNX file path.
+        requested_providers: Requested providers that were available, in the order
+            passed to ONNX Runtime.
+        providers: ``session.get_providers()`` of the created session.
+
+    ``providers`` lists the providers ONNX Runtime registered for the session;
+    it does not prove that every graph node runs on the first one (unsupported nodes
+    may be placed on a later provider such as ``CPUExecutionProvider``).
+
+    Example:
+        >>> from dataclasses import asdict
+        >>> info = SessionProviderInfo("file", "m.onnx", ("CPUExecutionProvider",),
+        ...     ("CPUExecutionProvider",))
+        >>> asdict(info)["providers"]
+        ('CPUExecutionProvider',)
+    """
+
+    source_kind: str
+    source: str
+    requested_providers: tuple[str, ...]
+    providers: tuple[str, ...]
 
 # TODO use typing types instead of very long lists in signatures
 
@@ -191,23 +219,14 @@ class OnnxRuntimeApi:
                                  source_payload: bytes | str,
                                  active_providers: list[str],
                                  aligned_provider_options: list[dict[str, Any]] | None,
-                                 session_options: Any | None,
                                  ) -> tuple[Any, ...]:
         """Build deterministic cache key for runtime session reuse."""
-        if source_kind == "proto":
-            source_digest = hashlib.sha256(source_payload).hexdigest()
-            source_identity = ("proto", source_digest)
-        else:
-            stat = os.stat(source_payload)
-            source_identity = ("file", source_payload,
-                               stat.st_mtime_ns, stat.st_size)
-
+        source_identity = _Source_cache_key(source_kind, source_payload)
         provider_signature = tuple(active_providers)
         options_signature = self._provider_options_signature(
             active_providers, aligned_provider_options
         )
-        session_signature = repr(session_options)
-        return (source_identity, provider_signature, options_signature, session_signature)
+        return source_identity, provider_signature, options_signature
 
     def _create_session(self,
                         source_payload: bytes | str,
@@ -227,90 +246,6 @@ class OnnxRuntimeApi:
             session_kwargs["sess_options"] = session_options
 
         return ort.InferenceSession(source_payload, **session_kwargs)
-
-    def _to_numpy_input(self, value: torch.Tensor | numpy.ndarray) -> numpy.ndarray:
-        """Convert supported runtime input value to numpy array."""
-        if isinstance(value, (torch.Tensor, numpy.ndarray)):
-            return torch_to_numpy(value)
-        raise TypeError(f"Unsupported input type: {type(value)}")
-
-    def _build_input_feed(self,
-                          session,
-                          model_inputs: (torch.Tensor
-                                         | numpy.ndarray
-                                         | tuple[torch.Tensor | numpy.ndarray, ...]
-                                         | list[torch.Tensor | numpy.ndarray]
-                                         | dict[str, torch.Tensor | numpy.ndarray]
-                                         | None
-                                         ),
-                          input_tensor: (torch.Tensor
-                                         | numpy.ndarray
-                                         | tuple[torch.Tensor | numpy.ndarray, ...]
-                                         | list[torch.Tensor | numpy.ndarray]
-                                         | None
-                                         ),
-                          ) -> dict[str, numpy.ndarray]:
-        """Normalize user inputs to ONNX Runtime input-feed format.
-
-        Args:
-            session: ONNX Runtime inference session.
-            model_inputs: Runtime inputs in dict, tuple/list, or single tensor
-                format.
-            input_tensor: Deprecated alias for ``model_inputs``.
-
-        Returns:
-            Input feed mapping keyed by ONNX input names.
-
-        Raises:
-            ValueError: If inputs are missing, conflicting, or incompatible with
-                model input arity/names.
-            TypeError: If values cannot be converted to numpy arrays.
-        """
-        if model_inputs is not None and input_tensor is not None:
-            raise ValueError(
-                "Please provide only one of: model_inputs or input_tensor.")
-        if model_inputs is None and input_tensor is not None:
-            warnings.warn(
-                "input_tensor is deprecated. Use model_inputs instead.",
-                FutureWarning,
-                stacklevel=2,
-            )
-            model_inputs = input_tensor
-        if model_inputs is None:
-            raise ValueError(
-                "model_inputs is required for ONNX runtime forward.")
-
-        input_infos = session.get_inputs()
-        input_names = [input_info.name for input_info in input_infos]
-
-        if isinstance(model_inputs, dict):
-
-            provided_keys = set(model_inputs.keys())
-            expected_keys = set(input_names)
-            missing_keys = sorted(expected_keys - provided_keys)
-            extra_keys = sorted(provided_keys - expected_keys)
-
-            if missing_keys or extra_keys:
-                raise ValueError(
-                    f"Invalid input dict keys. missing={missing_keys}, extra={extra_keys}, expected={input_names}"
-                )
-            return {name: self._to_numpy_input(model_inputs[name]) for name in input_names}
-
-        if isinstance(model_inputs, (tuple, list)):
-            if len(model_inputs) != len(input_names):
-                raise ValueError(
-                    f"Expected {len(input_names)} inputs, got {len(model_inputs)}."
-                )
-            return {
-                input_names[index]: self._to_numpy_input(value)
-                for index, value in enumerate(model_inputs)
-            }
-
-        if len(input_names) != 1:
-            raise ValueError(
-                f"Single input value provided but model expects {len(input_names)} inputs."
-            )
-        return {input_names[0]: self._to_numpy_input(model_inputs)}
 
     def set_onnx_source(self,
                         onnx_model: onnx.ModelProto | None | object = _UNSET_SOURCE,
@@ -339,20 +274,33 @@ class OnnxRuntimeApi:
         self._session_cache.clear()
         self._session_meta.clear()
 
+    def session_providers(self) -> tuple[SessionProviderInfo, ...]:
+        """Report the providers of every cached session (read-only).
+
+        No session is created, replaced or evicted, and the cache key/source/provider
+        resolution of :meth:`forward` is unchanged.
+
+        Returns:
+            One :class:`SessionProviderInfo` per cached session, in cache insertion order.
+
+        Example:
+            >>> OnnxRuntimeApi().session_providers()
+            ()
+        """
+        records: list[SessionProviderInfo] = []
+        for key, session in self._session_cache.items():
+            meta = self._session_meta.get(key, {})
+            source_identity = key[0]
+            records.append(SessionProviderInfo(
+                source_kind=str(meta.get("source_kind", source_identity[0])),
+                source=str(source_identity[1]),
+                requested_providers=tuple(meta.get("providers", ())),
+                providers=tuple(session.get_providers()),
+            ))
+        return tuple(records)
+
     def forward(self,
-                model_inputs: (torch.Tensor
-                               | numpy.ndarray
-                               | tuple[torch.Tensor | numpy.ndarray, ...]
-                               | list[torch.Tensor | numpy.ndarray]
-                               | dict[str, torch.Tensor | numpy.ndarray]
-                               | None
-                               ) = None,
-                input_tensor: (torch.Tensor
-                               | numpy.ndarray
-                               | tuple[torch.Tensor | numpy.ndarray, ...]
-                               | list[torch.Tensor | numpy.ndarray]
-                               | None
-                               ) = None,
+                model_inputs: ModelInputs | None = None,
                 providers: list[str] | tuple[str, ...] | None = None,
                 provider_options: dict[str, dict[str, Any]] | None = None,
                 force_new_session: bool = False,
@@ -363,11 +311,11 @@ class OnnxRuntimeApi:
 
         Args:
             model_inputs: Runtime model inputs in tensor, tuple/list, or dict form.
-            input_tensor: Deprecated alias for `model_inputs`.
             providers: Ordered execution providers preference list.
             provider_options: Optional provider-specific options.
             force_new_session: Whether to bypass and refresh session cache.
-            session_options: Optional ORT session options object.
+            session_options: Optional mutable ORT settings. Passing these creates a
+                fresh session without reading or updating the shared session cache.
             onnx_model: Optional ONNX model override source.
             onnx_filepath: Optional ONNX filepath override source.
 
@@ -396,37 +344,30 @@ class OnnxRuntimeApi:
             active_providers, provider_options
         )
 
-        # Build session cache key and retrieve or create session
-        cache_key = self._build_session_cache_key(source_kind=source_kind,
-                                                  source_payload=source_payload,
-                                                  active_providers=active_providers,
-                                                  aligned_provider_options=aligned_provider_options,
-                                                  session_options=session_options,
-                                                  )
-
-        if (not force_new_session) and (cache_key in self._session_cache):
-            # Use cached session
-            session = self._session_cache[cache_key]
+        # SessionOptions is mutable and its repr does not describe the settings.
+        # Only reuse a session whose full configuration is in the key.
+        key_ = None
+        if session_options is None:
+            key_ = self._build_session_cache_key(
+                source_kind, source_payload, active_providers, aligned_provider_options,
+            )
+        if key_ is not None and not force_new_session and key_ in self._session_cache:
+            session = self._session_cache[key_]
         else:
-            # Initialize new session
-            session = self._create_session(source_payload=source_payload,
-                                           active_providers=active_providers,
-                                           aligned_provider_options=aligned_provider_options,
-                                           session_options=session_options,
-                                           )
+            session = self._create_session(
+                source_payload, active_providers, aligned_provider_options, session_options,
+            )
+            if key_ is not None:
+                self._session_cache[key_] = session
+                self._session_meta[key_] = {
+                    "source_kind": source_kind,
+                    "providers": tuple(active_providers),
+                    "provider_options": aligned_provider_options,
+                }
 
-            self._session_cache[cache_key] = session
-            self._session_meta[cache_key] = {
-                "source_kind": source_kind,
-                "providers": tuple(active_providers),
-                "provider_options": aligned_provider_options,
-            }
-
-        # Assemble input
-        input_feed = self._build_input_feed(session=session,
-                                            model_inputs=model_inputs,
-                                            input_tensor=input_tensor,
-                                            )
+        # Use the graph's order even when the caller supplies names in reverse.
+        names_ = [info_.name for info_ in session.get_inputs()]
+        input_feed = _Bind_model_inputs(names_, model_inputs)
 
         # Run inference
         output_values = session.run(None, input_feed)

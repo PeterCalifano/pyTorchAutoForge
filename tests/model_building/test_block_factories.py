@@ -1,212 +1,164 @@
+"""Check the shared layer choices through the public convolution and linear blocks."""
+
+from typing import cast
+
 import pytest
 import torch
-import torch.nn as nn
+from torch import nn
 
-from pyTorchAutoForge.model_building.factories.block_factories import (
-    _initialize_convblock_weights,
-    _initialize_fcnblock_weights,
-    _activation_factory,
-    _pooling_factory,
-    _regularizer_factory,
+from pyTorchAutoForge.model_building import (
+    ActivationType,
+    Convert_batchnorm_to_groupnorm,
+    ConvolutionalBlock2d,
+)
+from pyTorchAutoForge.model_building.fullyConnectedBlocks import (
+    FullyConnectedBlock,
+    FullyConnectedBlockConfig,
+    FullyConnectedStack,
 )
 
-# Dummy classes for testing init functions
-class DummyConvBlock:
-    def __init__(self):
-        self.conv = nn.Conv2d(3, 6, kernel_size=3, bias=True)
-        nn.init.constant_(self.conv.weight, 1.0)
-        nn.init.constant_(self.conv.bias, 1.0)
 
-class DummyFCBlock:
-    def __init__(self):
-        self.linear = nn.Linear(4, 5, bias=True)
-        nn.init.constant_(self.linear.weight, 1.0)
-        nn.init.constant_(self.linear.bias, 1.0)
-
-def _is_dirac_weight(weight: torch.Tensor) -> bool:
-    # dirac_ sets a 1 on the central spatial position for matching in/out channels
-    if weight.dim() < 3:
-        return False
-
-    expected = torch.zeros_like(weight)
-    center = tuple(size // 2 for size in weight.shape[2:])
-    for c in range(min(weight.shape[0], weight.shape[1])):
-        expected[(c, c) + center] = 1.0
-
-    return torch.allclose(weight, expected)
-
-@pytest.mark.parametrize("method,check", [
-    ("xavier_uniform", lambda w: torch.any(w != 1)),
-    ("kaiming_uniform", lambda w: torch.any(w != 1)),
-    ("xavier_normal", lambda w: torch.any(w != 1)),
-    ("kaiming_normal", lambda w: torch.any(w != 1)),
-    ("orthogonal", lambda w: torch.any(w != 1)),
-    ("zero", lambda w: torch.allclose(w, torch.zeros_like(w))),
-    ("identity", _is_dirac_weight),
-])
-def test_initialize_convblock_weights_methods(method, check):
-    block = DummyConvBlock()
-    _initialize_convblock_weights(block, init_method_type=method)
-    # bias should be zeroed
-    assert torch.all(block.conv.bias == 0)
-    assert check(block.conv.weight)
-
-@pytest.mark.parametrize("method,check", [
-    ("xavier_uniform", lambda w: torch.any(w != 1)),
-    ("kaiming_uniform", lambda w: torch.any(w != 1)),
-    ("xavier_normal", lambda w: torch.any(w != 1)),
-    ("kaiming_normal", lambda w: torch.any(w != 1)),
-    ("orthogonal", lambda w: torch.any(w != 1)),
-    ("zero", lambda w: torch.allclose(w, torch.zeros_like(w))),
-    ("identity", lambda w: torch.allclose(
-        w,
-        torch.eye(w.size(0), w.size(1), device=w.device, dtype=w.dtype)
-    )),
-])
-def test_initialize_fcnblock_weights_methods(method, check):
-    block = DummyFCBlock()
-    _initialize_fcnblock_weights(block, init_method_type=method)
-    assert torch.all(block.linear.bias == 0)
-    assert check(block.linear.weight)
-
-@pytest.mark.parametrize("activ,cls", [
-    ("prelu", nn.PReLU),
-    ("leakyrelu", nn.LeakyReLU),
-    ("relu", nn.ReLU),
-    ("elu", nn.ELU),
-    ("selu", nn.SELU),
-    ("gelu", nn.GELU),
-    ("swish", nn.SiLU),
-    ("softplus", nn.Softplus),
-    ("sigmoid", nn.Sigmoid),
-    ("tanh", nn.Tanh),
-    ("none", nn.Identity),
-])
-def test_activation_factory_valid(activ, cls):
-    layer = _activation_factory(activ, out_channels=8, prelu_params="all")
-    assert isinstance(layer, cls)
-
-def test_activation_factory_prelu_param_counts():
-    a_unique = _activation_factory("prelu", out_channels=10, prelu_params="unique")
-    a_all = _activation_factory("prelu", out_channels=10, prelu_params="all")
-
-    # Assert output is a prelu
-    assert isinstance(a_unique, nn.PReLU)
-    assert isinstance(a_all, nn.PReLU)
-
-    assert a_unique.num_parameters == 1
-    assert a_all.num_parameters == 10
-
-def test_activation_factory_invalid():
-    with pytest.raises(ValueError):
-        _activation_factory("invalid", out_channels=4, prelu_params="all")
-
-@pytest.mark.parametrize("pool_type,cls", [
-    ("MaxPool1d", nn.MaxPool1d),
-    ("AvgPool1d", nn.AvgPool1d),
-    ("MaxPool2d", nn.MaxPool2d),
-    ("AvgPool2d", nn.AvgPool2d),
-    ("MaxPool3d", nn.MaxPool3d),
-    ("AvgPool3d", nn.AvgPool3d),
-    ("Adapt_MaxPool1d", nn.AdaptiveMaxPool1d),
-    ("Adapt_AvgPool2d", nn.AdaptiveAvgPool2d),
-])
-def test_pooling_factory_valid(pool_type, cls):
-    if pool_type.startswith("Adapt_"):
-        layer = _pooling_factory(pool_type, kernel_size=2, target_res=3)
-    else:
-        layer = _pooling_factory(pool_type, kernel_size=2)
-    assert isinstance(layer, cls)
-
-def test_pooling_factory_missing_target():
-    with pytest.raises(ValueError):
-        _pooling_factory("Adapt_MaxPool2d", kernel_size=2)
-
-def test_pooling_factory_invalid():
-    with pytest.raises(ValueError):
-        _pooling_factory("invalid", kernel_size=1)
-
-@pytest.mark.parametrize("ndims,rtype,param,cls", [
-    (1, "dropout", 0.5, nn.Dropout),
-    (2, "dropout", 0.3, nn.Dropout2d),
-    (3, "dropout", 0.2, nn.Dropout3d),
-    (1, "batchnorm", None, nn.BatchNorm1d),
-    (2, "batchnorm", None, nn.BatchNorm2d),
-    (3, "batchnorm", None, nn.BatchNorm3d),
-    (1, "groupnorm", 1, nn.GroupNorm),
-    (1, "layernorm", None, nn.LayerNorm),
-    (2, "instancenorm", None, nn.InstanceNorm2d),
-    (3, "instancenorm", None, nn.InstanceNorm3d),
-    (2, "none", None, nn.Identity),
-])
-def test_regularizer_factory_valid(ndims, rtype, param, cls):
-    layer = _regularizer_factory(ndims, rtype, out_channels=4, regularizer_param=param)
-    assert isinstance(layer, cls)
-
-@pytest.mark.parametrize("param", [None, -0.1, 1.0])
-def test_regularizer_dropout_invalid(param):
-    with pytest.raises(ValueError):
-        _regularizer_factory(1, "dropout", out_channels=4, regularizer_param=param)
-
-@pytest.mark.parametrize("param", [None, 0, 1.5])
-def test_regularizer_groupnorm_invalid(param):
-    with pytest.raises(ValueError):
-        _regularizer_factory(1, "groupnorm", out_channels=4, regularizer_param=param)
-
-def test_regularizer_groupnorm_divisibility():
-    with pytest.raises(ValueError):
-        _regularizer_factory(1, "groupnorm", out_channels=5, regularizer_param=2)
-
-def test_regularizer_invalid_type():
-    with pytest.raises(ValueError):
-        _regularizer_factory(1, "invalid", out_channels=4, regularizer_param=None)
-
-# %% Edge cases tests
-def test_pooling_factory_stride_and_padding_defaults():
-
-    kernel_size = (3, 3)
-    layer = _pooling_factory("MaxPool2d", kernel_size=kernel_size)
-    assert isinstance(layer, nn.MaxPool2d)
-
-    # Default stride should be 1
-    assert layer.stride == kernel_size[0] or layer.stride == kernel_size
-    # Default padding should be 0
-    assert layer.padding == 0 or layer.padding == (0, 0)
-
-def test_pooling_factory_case_insensitive():
-    layer = _pooling_factory("mAxPoOl1D", kernel_size=2, stride=2, padding=1)
-    assert isinstance(layer, nn.MaxPool1d)
-    assert layer.stride == 2
-    assert layer.padding == 1
-
-def test_pooling_factory_unsupported_adaptive_type():
-    with pytest.raises(ValueError):
-        _pooling_factory("Adapt_UnknownPool1d", kernel_size=2, target_res=5)
-
-@pytest.mark.parametrize("ndims", [0, 4])
-def test_regularizer_dropout_ndims_unsupported(ndims):
-    with pytest.raises(ValueError):
-        _regularizer_factory(
-            ndims, "dropout", out_channels=3, regularizer_param=0.5)
+@pytest.mark.parametrize(
+    ("activation", "expected"),
+    [
+        (ActivationType.HARDSWISH, [0.0, -1 / 3, 5 / 3, 8.0]),
+        (ActivationType.RELU6, [0.0, 0.0, 2.0, 6.0]),
+        (ActivationType.LEAKY_RELU, [-0.04, -0.01, 2.0, 8.0]),
+    ],
+)
+def test_activation_matches_for_images_and_features(
+    activation: ActivationType, expected: list[float],
+) -> None:
+    """Compare the two configuration formats at both bends and inside the curve."""
+    features_ = torch.tensor([[-4.0, -1.0, 2.0, 8.0]])
+    image_ = features_.reshape(1, 1, 2, 2)
+    linear_ = FullyConnectedBlock(
+        4, 4, activ_type=activation, init_method="identity", inplace=True,
+    )
+    conv_ = ConvolutionalBlock2d(
+        1, 1, 1, pool_type="none", activ_type=activation.value,
+        init_method="identity", inplace=False,
+    )
+    torch.testing.assert_close(linear_(features_).flatten(), torch.tensor(expected))
+    torch.testing.assert_close(conv_(image_).flatten(), torch.tensor(expected))
 
 
-@pytest.mark.parametrize("ndims", [0, 4])
-def test_regularizer_batchnorm_ndims_unsupported(ndims):
-    with pytest.raises(ValueError):
-        _regularizer_factory(ndims, "batchnorm",
-                             out_channels=3, regularizer_param=None)
+def test_stack_uses_its_initializer_and_per_feature_slopes() -> None:
+    """Apply two independent negative slopes to an identity projection."""
+    stack_ = FullyConnectedStack([
+        FullyConnectedBlockConfig(2, 2, activ_type="prelu", prelu_params="all", init_method="identity")
+    ])
+    with torch.no_grad():
+        stack_.get_parameter("blocks.0.activ.weight").copy_(torch.tensor([0.25, 0.5]))
+    inputs_ = torch.tensor([[-4.0, -4.0]], requires_grad=True)
+    outputs_ = stack_(inputs_)
+    torch.testing.assert_close(outputs_, torch.tensor([[-1.0, -2.0]]))
+    outputs_.sum().backward()
+    torch.testing.assert_close(inputs_.grad, torch.tensor([[0.25, 0.5]]))
 
 
-@pytest.mark.parametrize("ndims", [0, 4])
-def test_regularizer_instancenorm_ndims_unsupported(ndims):
-    with pytest.raises(ValueError):
-        _regularizer_factory(ndims, "instancenorm",
-                             out_channels=3, regularizer_param=None)
+def test_group_norm_uses_the_requested_channel_pairs() -> None:
+    """Each pair has a different mean and a unit variance."""
+    layer_ = FullyConnectedBlock(
+        4, 4, activ_type="none", regularizer_type="groupnorm", regularizer_param=2,
+        init_method="identity",
+    )
+    outputs_ = layer_(torch.tensor([[2.0, 4.0, 10.0, 8.0]]))
+    torch.testing.assert_close(
+        outputs_, torch.tensor([[-1.0, 1.0, 1.0, -1.0]]), atol=1e-5, rtol=0,
+    )
 
 
-def test_activation_factory_prelu_invalid_prelu_param():
-    layer = _activation_factory(
-        "prelu", out_channels=5, prelu_params="invalid")
-    # Invalid prelu_params should default to a single parameter
-    assert isinstance(layer, nn.PReLU)
-    assert layer.num_parameters == 1
+@pytest.mark.parametrize("count", [True, 2.0, 1.5])
+def test_group_norm_rejects_non_integer_groups(count: float) -> None:
+    """Reject ambiguous counts even if integer conversion would divide the width."""
+    with pytest.raises(TypeError, match="group count"):
+        ConvolutionalBlock2d(4, 4, 1, regularizer_type="groupnorm", regularizer_param=count)
+
+
+def test_block_reports_invalid_settings_at_construction() -> None:
+    """Reject impossible probabilities, groups and activation options before training."""
+    with pytest.raises(ValueError, match="Dropout"):
+        FullyConnectedBlock(2, 2, regularizer_type="dropout", regularizer_param=1.1)
+    with pytest.raises(ValueError, match="group count"):
+        FullyConnectedBlock(2, 2, regularizer_type="groupnorm", regularizer_param=0)
+    with pytest.raises(ValueError, match="prelu_params"):
+        FullyConnectedBlock(2, 2, activ_type="prelu", prelu_params="pair")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="initialization"):
+        FullyConnectedBlock(2, 2, init_method="invalid")  # type: ignore[arg-type]
+
+
+def test_replacing_frozen_batch_norm_preserves_fine_tuning() -> None:
+    """Keep the original affine parameters in an optimizer built before conversion."""
+    norm_ = nn.BatchNorm2d(3, eps=1 / 3, dtype=torch.float64).eval()
+    with torch.no_grad():
+        norm_.weight.copy_(torch.tensor([2., 3., 4.]))
+        norm_.bias.copy_(torch.tensor([10., 20., 30.]))
+    norm_.weight.requires_grad_(False)
+    optimizer_ = torch.optim.SGD(norm_.parameters(), lr=1.0)
+    model_ = Convert_batchnorm_to_groupnorm(nn.Sequential(norm_).eval(), num_groups=32)
+
+    # Each row has variance 2/3. With epsilon 1/3 the denominator is one.
+    inputs_ = torch.tensor([[1., 2., 3.], [3., 2., 1.]], dtype=torch.float64)[:, :, None, None]
+    output_ = model_(inputs_).flatten(1)
+    expected_ = torch.tensor([[8., 20., 34.], [12., 20., 26.]], dtype=torch.float64)
+    torch.testing.assert_close(output_, expected_)
+
+    # Backpropagate one row. Each bias loses one and the frozen scale must stay fixed.
+    output_[0].sum().backward()
+    optimizer_.step()
+    torch.testing.assert_close(model_(inputs_).flatten(1), expected_ - 1)
+    assert not any(layer_.training for layer_ in model_.modules())
+
+
+def test_replacing_shared_batch_norm_keeps_one_non_affine_layer() -> None:
+    """Share the converted module across branches without adding trainable parameters."""
+    norm_ = nn.BatchNorm2d(6, eps=1 / 3, affine=False)
+    branches_ = nn.ModuleDict({"left": nn.Sequential(norm_), "right": norm_})
+    Convert_batchnorm_to_groupnorm(branches_, num_groups=4)
+
+    # Six channels and four requested groups have two as their greatest common divisor.
+    inputs_ = torch.arange(1., 7.).reshape(1, 6, 1, 1)
+    expected_ = torch.tensor([[-1., 0., 1., -1., 0., 1.]])
+    torch.testing.assert_close(branches_["right"](inputs_).flatten(1), expected_)
+    assert branches_["left"].get_submodule("0") is branches_["right"]
+    assert not list(branches_.parameters())
+
+    # A standalone root has no parent on which to install the replacement.
+    converted_ = Convert_batchnorm_to_groupnorm(norm_, num_groups=4)
+    torch.testing.assert_close(converted_(inputs_).flatten(1), expected_)
+
+
+@pytest.mark.parametrize(("groups", "error"), [(True, TypeError), (2.5, TypeError), (0, ValueError)])
+def test_conversion_rejects_invalid_groups_before_replacing_layers(
+    groups: object, error: type[Exception],
+) -> None:
+    """Preserve the model when the requested group count cannot be used."""
+    model_ = nn.Sequential(nn.BatchNorm2d(2))
+    with pytest.raises(error, match="group"):
+        Convert_batchnorm_to_groupnorm(model_, cast(int, groups))
+    assert isinstance(model_[0], nn.BatchNorm2d)
+
+
+def test_converted_efficientnet_accepts_a_two_output_regression_head() -> None:
+    """Fit the template head to the pooled output of the converted backbone."""
+    from torchvision import models
+
+    from pyTorchAutoForge.model_building import (
+        TemplateFullyConnectedNet,
+        TemplateFullyConnectedNetConfig,
+    )
+
+    # Remove the classifier while keeping the backbone's global average pooling.
+    backbone_ = models.efficientnet_b0(weights=None)
+    features_: nn.Module = nn.Sequential(*list(backbone_.children())[:-1])
+    features_ = Convert_batchnorm_to_groupnorm(features_, num_groups=32)
+
+    # Supply the final two coordinates separately from the hidden widths.
+    head_ = TemplateFullyConnectedNet(TemplateFullyConnectedNetConfig(
+        in_features=1280, out_channels_sizes=[256, 128, 32, 16], out_features=2,
+        prelu_params="all", init_method="kaiming_uniform",
+    ))
+    model_ = nn.Sequential(features_, nn.Flatten(), head_).eval()
+    with torch.no_grad():
+        assert model_(torch.ones(2, 3, 32, 32)).shape == (2, 2)

@@ -1,106 +1,61 @@
-"""
-_summary_
+"""Fit two outputs with AdamW and a cosine learning-rate schedule on the CPU.
 
-_extended_summary_
+Run ``python -m examples.example_RegressionSupervised`` from the repository root.
+Expect decreasing validation loss and a selected epoch and model path under
+``checkpoints``. This example needs no downloads or tracking server.
 """
-from re import S
-import numpy as np
-import seaborn as sns
+
 import torch
-import matplotlib.pyplot as plt
-import pandas as pd
-import time
-
-from sklearn.preprocessing import StandardScaler
+from torch import Tensor, nn
 from torch.utils.data import DataLoader, TensorDataset
 
-# Import classes from PTAF
 from pyTorchAutoForge.datasets import DataloaderIndex
-from pyTorchAutoForge.optimization import ModelTrainingManagerConfig, ModelTrainingManager, TaskType
-from pyTorchAutoForge.model_building import ModelMutator
-from pyTorchAutoForge.utils import GetDevice
-
-# First, let's define a super simple NN model.
-# In PTAF, any model is fine as long as it is torch.nn.Module "compatible". 
-class SimpleNN(torch.nn.Module):
-    def __init__(self, input_size, output_size):
-        super(SimpleNN, self).__init__()
-        self.fc1 = torch.nn.Linear(input_size, 128)
-        self.fc2 = torch.nn.Linear(128, 64)
-        self.fc3 = torch.nn.Linear(64, output_size)
-
-    def forward(self, x):
-        x = torch.relu(self.fc1(x))
-        x = torch.relu(self.fc2(x))
-        x = self.fc3(x)
-        return x
+from pyTorchAutoForge.optimization import ModelTrainingManager, ModelTrainingManagerConfig, TaskType
 
 
-# Define some dummy data
-dummy_X = torch.randn(1000, 20)  # 1000 samples, 20 features
-dummy_y = torch.randn(1000, 2)   # 1000 samples, 2 targets
+class SimpleNN(nn.Module):
+    """Regress two values from a vector through two hidden layers."""
+
+    def __init__(self, input_size: int, output_size: int) -> None:
+        """Build the same network for any input and output widths."""
+        super().__init__()
+        self.fc1 = nn.Linear(input_size, 128)
+        self.fc2 = nn.Linear(128, 64)
+        self.fc3 = nn.Linear(64, output_size)
+
+    def forward(self, inputs: Tensor) -> Tensor:
+        """Predict one output vector per example."""
+        hidden_ = torch.relu(self.fc1(inputs))
+        features_ = torch.relu(self.fc2(hidden_))
+        predictions_: Tensor = self.fc3(features_)
+        return predictions_
 
 
-# %% Define the dataset to build the index
-# For simple tasks like vector to vector regression, PTAF provides a "RegressionDataset" class. 
-batch_size = 512
+def main() -> None:
+    """Train and validate the model with the same optimizer used by the scheduler."""
+    # Give the network a learnable task and hold out a tenth of the samples.
+    torch.manual_seed(7)
+    inputs_ = torch.randn(1000, 20)
+    targets_ = torch.stack((inputs_[:, 0] + inputs_[:, 1], inputs_[:, 2] - inputs_[:, 3]), dim=1)
+    batches_ = DataLoader(TensorDataset(inputs_, targets_), batch_size=128, shuffle=True)
+    loaders_ = DataloaderIndex(batches_, split_ratio=0.9)
 
-train_dataset = TensorDataset(dummy_X, dummy_y)
-train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, pin_memory=True)
+    # Bind the schedule to the actual optimizer so both share its parameter groups.
+    model_ = SimpleNN(input_size=20, output_size=2)
+    optimizer_ = torch.optim.AdamW(model_.parameters(), lr=0.01, weight_decay=1e-8)
+    epochs_ = 15
+    config_ = ModelTrainingManagerConfig(
+        tasktype=TaskType.REGRESSION, epochs=epochs_, optimizer=optimizer_,
+        lr_scheduler=torch.optim.lr_scheduler.CosineAnnealingLR(optimizer_, T_max=epochs_),
+        eval_example=True, checkpoint_dir="checkpoints", device="cpu", mlflow_logging=False,
+    )
 
-# Then, define the dataloader index. This class allows one to store training and validation dataloader in a single object, whereas a random split can be used in case only the first is provided. 
-dataloader_index = DataloaderIndex(train_loader, split_ratio=0.9)
+    # Read the selected epoch and its weights from the same run.
+    trainer_ = ModelTrainingManager(model_, nn.HuberLoss(), config_, dataloader_index=loaders_)
+    trainer_.fit()
+    if trainer_.result is not None:
+        print("Selected epoch", trainer_.result.best_epoch, trainer_.result.model_path)
 
-# Define a loss function as the standard torch ones. 
-# Any function can be used, as long as it is torch-like, one tensor as input and one tensor as output. 
-lossFcn = torch.nn.HuberLoss(delta=0.001)  # Changed to Huber Loss
 
-# Setup the trainer configuration
-# This can be done either by manually defining the configuration object, by loading it from the corresponding yaml file, or lastly by using the default with modifiers from input arguments, through the parser (WIP).
-initial_lr = 1e-2
-step_size_LR = 10
-num_of_epochs = 100
-
-# Define the model
-model = SimpleNN(input_size=20, output_size=2)  # Example input size and output size
-
-# The optimizers are essentially the same as in torch, PTAF currently only provides boilerplate code to automate their usage and logging.
-optimizer = torch.optim.AdamW(model.parameters(), amsgrad=False, lr=initial_lr, weight_decay=1E-8, fused=True)
-
-# You may also want to specify a scheduler for the learning rate. None is used by default.
-lr_scheduler_manual = torch.optim.lr_scheduler.CosineAnnealingLR(
-    optimizer, T_max=num_of_epochs, eta_min=5e-7, last_epoch=-1)
-
-# Lastly, the trainer configuration object is created.
-trainerConfig = ModelTrainingManagerConfig(
-    batch_size=batch_size,
-    tasktype=TaskType.REGRESSION, # Two possible values: REGRESSION or CLASSIFICATION 
-    initial_lr=initial_lr,
-    lr_scheduler=lr_scheduler_manual,
-    num_of_epochs=num_of_epochs,
-    optimizer=optimizer,
-    eval_example=True, # Set whether you want intermediate evaluation of the model on the validation datasets, with some statistics
-    checkpoint_dir="checkpoints", # Specify the directory where the checkpoints will be saved. Created if not existing.
-    optuna_trial=None, # This is a special entry for hyperparameter optimization with optuna, do not consider for now
-    device=GetDevice(),
-    mlflow_logging=True) # Note: currently, checkpoints loading is not yet automated, but soon it will ;)
-
-# Set the trainer to get it ready for training and validation
-# You can also change some parameters directly as input arguments instead of the configuration object
-# Anyhow, a summary will be printed prior to starting the training so you can check if everything is correct.
-trainer = ModelTrainingManager( model=model, 
-                               lossFcn=lossFcn, 
-                               config=trainerConfig,
-                                paramsToLogDict={"model": model} 
-                                )
-
-print("\nModelTrainingManager instance:", trainer)
-
-# Note here that by design, mlflow is automatically used for logging, locally if not set otherwise. You do not really need to do anything. Just open the mlflow UI and see the training process. In shell, go to the parent directory where mlflow_runs folder gets created and type "mlflow ui". A server will start on localhost:5000. You may want to log something more that the default values, just to make sure to distinguish between different runs. Well, it is simple as adding entries in a dictionary passed with the "paramsToLogDict" kwarg.
-
-# Last but not least, set the dataloader index and start the training.
-trainer.setDataloaders(dataloader_index)
-# By default, the best model found during the training is returned. This is regulated by the flag "keep_best" in the configuration.
-# The checkpoints saved are always at the current epoch however, while the trainer can save a traced model or a state dict of the best once finished, which is then returned here
-model = trainer.trainAndValidate()
-
+if __name__ == "__main__":
+    main()

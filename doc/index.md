@@ -4,9 +4,9 @@ pyTorchAutoForge (PTAF) is a Python library to build, train, evaluate and deploy
 logs runs to MLflow or TensorBoard, searches hyperparameters with Optuna, and exports models to ONNX and TensorRT.
 PTAF aims to run on the Jetson Orin Nano with JetPack 6.1.
 
-```{warning}
-The public API still changes between releases. Pin the version for production work.
-```
+Version numbers follow [semantic versioning](https://semver.org/). The
+[feature status](user_guide.md#feature-status) lists the stable and experimental features and the supported
+platforms.
 
 ```bash
 python -m pip install pyTorchAutoForge
@@ -52,9 +52,9 @@ How to run the tests, and the roadmap.
 | --- | --- | --- |
 | `model_building` | convolutional and fully connected blocks, template networks, backbones with input adapters, pooling layers for ONNX export | [Model building](model_building.md) |
 | `datasets` | image datasets read from disk, label containers, image augmentations, error models for label vectors | [Datasets](datasets.md) |
-| `optimization` | the training loop `ModelTrainingManager`, its configuration and custom losses | [Training and monitoring](training_monitoring.md) |
+| `optimization` | `ModelTrainingManager`, training stages, the `TrainingEngine` methods `train_epoch` and `evaluate`, and custom losses | [Training and monitoring](training_monitoring.md), [Training steps, stages and recovery](training_engine.md) |
 | `monitoring` | run loggers for MLflow and TensorBoard | [Training and monitoring](training_monitoring.md) |
-| `hparams_optim` | helpers to create and plot Optuna studies | |
+| `hparams_optim` | helpers to load and plot Optuna studies | |
 | `evaluation` | model evaluation, result plots, profiling and explainers | [Evaluation](evaluation.md), [Model explainability](model_explainer.md) |
 | `api` | saving and loading models, ONNX and TensorRT export and inference, MATLAB and TCP interfaces | [Runtime and export](runtime_export.md) |
 | `classical_ml` | XGBoost regressors for tabular data and PySR symbolic regression | [Classical machine learning](classical_ml.md) |

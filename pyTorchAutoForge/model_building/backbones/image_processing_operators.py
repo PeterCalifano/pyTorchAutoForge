@@ -1,521 +1,275 @@
-import numpy as np
-import cv2
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+"""Compute single-channel feature maps for tensor batches and individual NumPy images.
+
+Pass HW, CHW or BCHW tensors to the modules. The functions also take HW and HWC
+NumPy images, including flipped views. Each returns a map of the same rank and
+layout with one output channel when the input has an explicit channel axis.
+"""
+
+import math
 from typing import Literal
-from pyTorchAutoForge.utils import torch_to_numpy, numpy_to_torch
-# Optional differentiable operations via Kornia
-try:
-    import kornia.filters as KF
-    import kornia
-    USE_KORNIA = True
-except ImportError:
-    USE_KORNIA = False
 
-# Auxiliary functions for handling different formats
-def _ensure_batch(x: torch.Tensor) -> torch.Tensor:
-    """
-    Ensure input is 4D batch tensor (B, C, H, W).
-    Accepts 2D (H, W), 3D (C, H, W), or 4D (B, C, H, W).
-    """
-    if x.dim() == 2:
-        # Interpret as (H, W), thus unsqueeze batch and channel dims
-        return x.unsqueeze(0).unsqueeze(0)
-    
-    if x.dim() == 3:
-        # Interpret as (C, H, W), thus unsqueeze batch dim
-        return x.unsqueeze(0)
-    
-    if x.dim() == 4:
-        # Assumed format (B, C, H, W)
-        return x
-    
-    raise ValueError(f"Unsupported tensor dims {x.dim()}, expected 2,3, or 4.")
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from pyTorchAutoForge.model_building._validation import _Require_positive_int
+from pyTorchAutoForge.utils.conversion_utils import ArrayOrTensor, Rgb_to_grayscale
 
 
-def _restore_shape(out: torch.Tensor, orig_dim: int) -> torch.Tensor:
-    """
-    Restore output shape to match original input dims.
-    """
-    # Input is assumed to be 4D (B, C, H, W) after processing
-
-    if orig_dim == 4:
-        return out  # Return (B, C, H, W)
-
-    if orig_dim == 3:
-        return out[0]  # Return (C, H, W)
-    
-    if orig_dim == 2:
-        return out[0,0] # Return (H, W)
-
-    raise ValueError(f"Unsupported original dimension {orig_dim}, expected 2, 3, or 4.")
+def _Restore_shape(output: torch.Tensor, rank: int) -> torch.Tensor:
+    """Remove only the batch and channel axes introduced by Rgb_to_grayscale."""
+    if rank == 2:
+        return output[0, 0]
+    return output[0] if rank == 3 else output
 
 
-def ConvertToLuminance(x: torch.Tensor) -> torch.Tensor:
+class ThresholdMask(nn.Module):
+    """Threshold each image by an absolute level or a quantile of its finite nonzero pixels.
 
-    C = x.dim()
-    x_bchw = _ensure_batch(x)
-
-    # If C > 1, convert to luminance if C = 3 or mean over channels
-    if C > 1:
-        if C == 3:
-            r, g, b = x_bchw[:, 0:1], x_bchw[:, 1:2], x_bchw[:, 2:3]
-            x_bchw = (0.299 * r + 0.587 * g + 0.114 * b)
-        else:
-            # Average across channels for other C
-            x_bchw = x_bchw.mean(dim=1, keepdim=True)
-
-    return x_bchw
-
-
-class QuantileThresholdMask(nn.Module):
-    """
-    Compute a binary mask of pixels above threshold.
-    Supports inputs of shape: (H, W), (C, H, W), (B, C, H, W).
+    Args:
+        threshold: Fixed grayscale threshold, or None to compute a quantile.
+        quantile: Fraction between zero and one, inclusive.
+        return_type: Return a binary mask or the corresponding masked grayscale image.
     """
 
-    def __init__(self, abs_thr: float | None = None, 
-                 quantile: float = 0.85,
-                 return_type: Literal['mask', 'masked_image'] = 'mask'):
-        """
-        Args:
-            abs_thr: Absolute threshold value. If None, use quantile.
-            quantile: Quantile value for thresholding (0 < quantile < 1).
-            return_type: 'mask' for binary mask, 'masked_image' for masked image.
-        """
+    def __init__(
+        self,
+        threshold: float | None = None,
+        quantile: float = 0.85,
+        return_type: Literal["mask", "masked_image"] = "mask",
+    ) -> None:
+        """Check the requested threshold and result before the first image arrives."""
         super().__init__()
-        self.abs_thr = abs_thr
+        if not 0 <= quantile <= 1:
+            raise ValueError("quantile must be in [0, 1].")
+        if threshold is not None and not math.isfinite(threshold):
+            raise ValueError("threshold must be finite.")
+        if return_type not in ("mask", "masked_image"):
+            raise ValueError("Choose mask or masked_image.")
+        self.threshold = threshold
         self.quantile = quantile
-        self.return_type: Literal['mask', 'masked_image'] = return_type
+        self.return_type = return_type
 
-        # Check quantile value
-        if not (0 <= quantile <= 1):
-            raise ValueError(
-                f"Quantile must be in (0, 1), got {quantile}.")
-        
-        # Check return type
-        if return_type not in ['mask', 'masked_image']:
-            raise ValueError(
-                f"Invalid return type: {return_type}. Must be 'mask' or 'masked_image'.")
-    
     def forward(self, image: torch.Tensor) -> torch.Tensor:
+        """Keep pixels at or above the threshold, preserving the input rank."""
+        values_ = Rgb_to_grayscale(image)
+        if self.threshold is None:
+            # Sort each image independently. Put missing pixels after all foreground values.
+            pixels_ = values_.flatten(2)
+            valid_ = (pixels_ != 0) & torch.isfinite(pixels_)
+            sorted_ = pixels_.masked_fill(~valid_, torch.inf).sort(dim=-1).values
 
-        # Get dimensions and unsqueeze if needed
-        orig_dim = image.dim()
-        x_bchw = _ensure_batch(image)
-
-        B, C, H, W = x_bchw.shape
-        x_bchw = ConvertToLuminance(x_bchw)
-
-        # Renew shape sizes
-        B, C, H, W = x_bchw.shape
-
-        if self.abs_thr is None:
-
-            # Reshape to (B, H*W) for quantile calculation
-            flat = x_bchw.view(B, -1)
-
-            flat_masked = flat.masked_fill(
-                flat == 0, float('nan'))    # zeros → NaN
-
-            # Compute quantile ignoring NaNs
-            thr_per_image = torch.nanquantile(
-                flat_masked,
-                self.quantile,
-                dim=1,
-                keepdim=True,
-                interpolation='linear'
-            ) 
-
-            # Replace all NaN with 0.0
-            thr_per_image = torch.nan_to_num(thr_per_image, nan=0.0)
-            
-            thr_per_image = thr_per_image.view(B, 1, 1, 1)
-            mask = (x_bchw >= thr_per_image).float()
-
+            # For an inclusive mask the first retained rank is ceil(q * (count - 1)).
+            # No pixel lies strictly between adjacent ranks. Sort and gather also export to ONNX.
+            last_ = (valid_.sum(dim=-1, keepdim=True) - 1).clamp_min(0)
+            dtype_ = torch.float64 if pixels_.dtype == torch.float64 else torch.float32
+            rank_ = (last_.to(dtype_) * self.quantile).ceil().long().minimum(last_)
+            cutoff_ = sorted_.gather(-1, rank_)
+            mask_ = (valid_ & (pixels_ >= cutoff_)).reshape_as(values_)
         else:
-            # Apply absolute threshold
-            mask = (x_bchw >= self.abs_thr).float()
-        
-        # Return 
-        
-        if self.return_type == 'masked_image':
-            # If return_type is 'masked_image', apply mask to input
-            masked_image = x_bchw * mask
-            return _restore_shape(masked_image, orig_dim)
-        
-        elif self.return_type == 'mask':
-            # Return binary mask
-            return _restore_shape(mask, orig_dim)
-        else:
-            raise ValueError(
-                f"Invalid return type: {self.return_type}. Must be 'mask' or 'masked_image'.")
+            mask_ = values_ >= self.threshold
+
+        # Use a conditional so missing pixels in the background cannot propagate NaNs.
+        result_ = mask_.float() if self.return_type == "mask" else torch.where(mask_, values_, 0.0)
+        return _Restore_shape(result_, image.ndim)
 
 
 class SobelGradient(nn.Module):
-    """
-    Compute Sobel gradient magnitude feature map.
-    Differentiable via Kornia if available.
-    """
+    """Compute normalized Sobel gradient magnitude with replicated borders."""
 
-    def __init__(self):
+    kernels: torch.Tensor
+
+    def __init__(self) -> None:
+        """Keep both spatial derivatives in one fixed convolution kernel."""
         super().__init__()
-        if not USE_KORNIA:
-            # Register custom kernels if Kornia is unavailable
-            kx = torch.tensor([[-1., 0., 1.], [-2., 0., 2.], [-1., 0., 1.]])
-            ky = torch.tensor([[-1., -2., -1.], [0., 0., 0.], [1., 2., 1.]])
-            self.register_buffer('kx', kx.view(1, 1, 3, 3))
-            self.register_buffer('ky', ky.view(1, 1, 3, 3))
-        else:
-            self.kornia_sobel = KF.Sobel(eps=1E-12)
-            
+        horizontal_ = torch.tensor([[-1., 0., 1.], [-2., 0., 2.], [-1., 0., 1.]]) / 8
+        self.register_buffer(
+            "kernels", torch.stack((horizontal_, horizontal_.T))[:, None], persistent=False,
+        )
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Unsqueeze input to (B, C, H, W)
-        orig_dim = x.dim()
-        x_bchw = _ensure_batch(x)
+        """Return a single magnitude channel for each image."""
+        # Replicate the edge so constant images have zero derivative everywhere.
+        values_ = Rgb_to_grayscale(x)
+        padded_ = F.pad(values_, (1, 1, 1, 1), mode="replicate")
+        gradients_ = F.conv2d(padded_, self.kernels.to(values_))
+        magnitude_ = torch.linalg.vector_norm(gradients_, dim=1, keepdim=True)
+        return _Restore_shape(magnitude_, x.ndim)
 
-        B, C, H, W = x_bchw.shape
-        x_bchw = ConvertToLuminance(x_bchw)
 
-        # Renew shape sizes
-        B, C, H, W = x_bchw.shape
-        
-        if USE_KORNIA:
-            # Compute luminance image
-            mag = self.kornia_sobel(x_bchw)
-
-        else:
-            device = x.device
-            kx, ky = self.kx.to(device), self.ky.to(device)
-            gx = F.conv2d(x_bchw, kx, padding=1) # type: ignore
-            gy = F.conv2d(x_bchw, ky, padding=1)  # type: ignore
-
-            # Compute gradient magnitude feature map
-            mag = torch.sqrt(gx * gx + gy * gy)
-
-        out = mag
-        return _restore_shape(out, orig_dim)
+def _Check_window(kernel_size: int) -> None:
+    """Require a center pixel so the output size agrees with the image."""
+    _Require_positive_int("kernel_size", kernel_size)
+    if kernel_size % 2 == 0:
+        raise ValueError("kernel_size must be odd.")
 
 
 class LaplacianOfGaussian(nn.Module):
-    """
-    Compute Laplacian of Gaussian feature map.
-    Differentiable via Kornia if available.
+    """Smooth by a Gaussian and then apply the four-neighbor discrete Laplacian.
+
+    Args:
+        kernel_size: Odd width and height of the Gaussian kernel in pixels.
+        sigma: Positive standard deviation in pixels.
     """
 
-    def __init__(self, kernel_size: int = 5, sigma: float = 1.0):
+    gaussian_kernel: torch.Tensor
+    laplacian_kernel: torch.Tensor
+
+    def __init__(self, kernel_size: int = 5, sigma: float = 1.0) -> None:
+        """Build both fixed kernels from the requested scale."""
         super().__init__()
-
+        _Check_window(kernel_size)
+        if not math.isfinite(sigma) or sigma <= 0:
+            raise ValueError("sigma must be finite and positive.")
         self.kernel_size = kernel_size
         self.sigma = sigma
 
-        # Register torch kernels if Kornia is unavailable
-        if not USE_KORNIA:
-            # Build Gaussian kernel
-            img_coords = torch.arange(
-                kernel_size, dtype=torch.float32) - (kernel_size - 1) / 2
-            
-            yy, xx = torch.meshgrid(img_coords, img_coords, indexing='ij')
-            gaussian_kernel = torch.exp(-(xx**2 + yy**2) / (2 * sigma**2))
-            gaussian_kernel = gaussian_kernel / gaussian_kernel.sum()
-            self.register_buffer('gauss_kernel', gaussian_kernel.view(
-                1, 1, kernel_size, kernel_size))
-            
-            # Build Laplacian kernel
-            laplacian_kernel = torch.tensor(
-                [[0., 1, 0], [1, -4, 1], [0, 1, 0]], dtype=torch.float32)
-            self.register_buffer('lap_kernel', laplacian_kernel.view(1, 1, 3, 3))
-        else:
-            
-            self.kornia_laplacian = KF.Laplacian(kernel_size, border_type='reflect', normalized=True)
-            
+        # Normalize the Gaussian to preserve constant regions before differentiation.
+        positions_ = torch.arange(kernel_size, dtype=torch.float64) - kernel_size // 2
+        profile_ = torch.exp(-0.5 * (positions_ / sigma).square())
+        profile_ = profile_ / profile_.sum()
+        gaussian_ = torch.outer(profile_, profile_).float()
+        laplacian_ = torch.tensor([[0., 1., 0.], [1., -4., 1.], [0., 1., 0.]])
+        self.register_buffer("gaussian_kernel", gaussian_[None, None], persistent=False)
+        self.register_buffer("laplacian_kernel", laplacian_[None, None], persistent=False)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-
-        # Unsqueeze input to (B, C, H, W)
-        orig_dim = x.dim()
-        x_bchw = _ensure_batch(x)
-        x_bchw = ConvertToLuminance(x_bchw)
-
-        if USE_KORNIA:
-            # Kornia's gaussian_laplace: input (B,C,H,W)
-            log = self.kornia_laplacian(x_bchw)
-            return _restore_shape(log, orig_dim)
-
-        else:
-            # Use custom kernels
-            device = x.device
-            gauss = self.gauss_kernel.to(device)
-            lap = self.lap_kernel.to(device)
-            blur = F.conv2d(x_bchw, gauss, padding=self.kernel_size // 2) # type: ignore
-            log = F.conv2d(blur, lap, padding=1) # type: ignore
-
-            return _restore_shape(log, orig_dim)
+        """Return the signed response with the same spatial dimensions as the input."""
+        # Extend the image at both operations to avoid a spurious edge at its boundary.
+        values_ = Rgb_to_grayscale(x)
+        pad_ = self.kernel_size // 2
+        padded_ = F.pad(values_, (pad_,) * 4, mode="replicate")
+        blurred_ = F.conv2d(padded_, self.gaussian_kernel.to(values_))
+        edges_ = F.conv2d(F.pad(blurred_, (1,) * 4, mode="replicate"), self.laplacian_kernel.to(values_))
+        return _Restore_shape(edges_, x.ndim)
 
 
 class DistanceTransformMap(nn.Module):
-    """
-    Euclidean distance transform of binary mask.
-    Non-differentiable (OpenCV backend).
-    """
+    """Measure distance to the nearest zero pixel with OpenCV's five-pixel L2 mask."""
 
     def forward(self, mask: torch.Tensor) -> torch.Tensor:
-        orig_dim = mask.dim()
-        x_bchw = _ensure_batch(mask)
-        device = x_bchw.device
+        """Return non-differentiable distances in pixels on the input device."""
+        import cv2
 
-        # Convert to luminance 
-        x_bchw = ConvertToLuminance(x_bchw)
-
-        # Scale adjustment: if in [0,1] then multiply by 255   
-        if x_bchw.max() <= 1:
-            x_bchw = x_bchw * 255.0
-
-        # Convert to uint8 and apply distance transform
-        img = torch_to_numpy(tensor=x_bchw).astype(np.uint8)
-        out_np = np.stack([cv2.distanceTransform(img_i[0], cv2.DIST_L2, 5) for img_i in img])
-        
-        out = torch.from_numpy(out_np).to(device).unsqueeze(1)
-
-        return _restore_shape(out, orig_dim)
+        # OpenCV needs a binary byte array. A different image's range must have no effect.
+        occupied_ = (Rgb_to_grayscale(mask) > 0).to(torch.uint8).cpu().numpy()
+        distances_ = np.stack([
+            cv2.distanceTransform(image_[0], cv2.DIST_L2, 5) for image_ in occupied_
+        ])
+        result_ = torch.from_numpy(distances_).to(mask.device)[:, None]
+        return _Restore_shape(result_, mask.ndim)
 
 
 class LocalVarianceMap(nn.Module):
-    """
-    Local variance via sliding window.
-    """
+    """Compute population variance over a zero-padded square neighborhood."""
 
-    def __init__(self, kernel_size: int = 7):
+    mean_kernel: torch.Tensor
+
+    def __init__(self, kernel_size: int = 7) -> None:
+        """Use an odd window so its center is the output pixel."""
         super().__init__()
+        _Check_window(kernel_size)
         self.kernel_size = kernel_size
-
-        # Register parameters
-        kernel = torch.ones(1, 1, kernel_size, kernel_size) / (kernel_size ** 2)
-        self.register_buffer('mean_kernel', kernel)
+        kernel_ = torch.ones(1, 1, kernel_size, kernel_size) / (kernel_size ** 2)
+        self.register_buffer("mean_kernel", kernel_, persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        orig_dim = x.dim()
-        x_bchw = _ensure_batch(x)
-        device = x_bchw.device
+        """Subtract the squared local mean from the local second moment."""
+        values_ = Rgb_to_grayscale(x)
+        kernel_ = self.mean_kernel.to(values_)
+        mean_ = F.conv2d(values_, kernel_, padding=self.kernel_size // 2)
+        second_ = F.conv2d(values_.square(), kernel_, padding=self.kernel_size // 2)
+        return _Restore_shape((second_ - mean_.square()).clamp_min(0), x.ndim)
 
-        # Convert to luminance 
-        x_bchw = ConvertToLuminance(x_bchw)
 
-        kernel = self.mean_kernel.to(device)
+def _Apply_image_operator(operator: nn.Module, image: ArrayOrTensor) -> ArrayOrTensor:
+    """Apply a tensor operator to HW or HWC NumPy data without changing axis order."""
+    if isinstance(image, torch.Tensor):
+        result_: torch.Tensor = operator(image)
+        return result_
+    if not isinstance(image, np.ndarray):
+        raise TypeError("Pass a torch tensor or a NumPy image.")
+    if image.ndim != 2 and not (image.ndim == 3 and image.shape[-1] in (1, 3)):
+        raise ValueError(f"Expected a grayscale or RGB NumPy image, got {image.shape}.")
 
-        # Compute mean and second moment
-        mean = F.conv2d(x_bchw, kernel, padding=self.kernel_size // 2) # type: ignore
-        sqr_mean = F.conv2d(x_bchw * x_bchw, kernel, padding=self.kernel_size // 2) # type: ignore
-        
-        # Compute local variance as Var(X) = E[X^2] - (E[X])^2 (second central moment)
-        var = sqr_mean - mean * mean
+    # Accept flipped NumPy views and keep the channel dimension on color inputs.
+    tensor_ = torch.from_numpy(np.ascontiguousarray(image))
+    if image.ndim == 3:
+        tensor_ = tensor_.movedim(-1, 0)
+    output_: torch.Tensor = operator(tensor_)
+    return (output_.movedim(0, -1) if image.ndim == 3 else output_).numpy()
 
-        return _restore_shape(var, orig_dim)
 
-# Functional wrappers for both NumPy and Torch inputs
-def Compute_threshold_mask(img, thr: float | None = None, 
-                           quantile: float = 0.85, 
-                           return_type: Literal['mask', 'masked_image'] = 'mask') -> torch.Tensor | np.ndarray:
-    """
-    Computes a unified threshold mask.
-
-    Args:
-        img: Input image, either a NumPy array (H, W) or (H, W, C), or a PyTorch tensor.
-        thr: Absolute threshold value. If None, uses quantile.
-        quantile: Quantile value for thresholding (0 < quantile < 1).
-        return_type: Specifies the return type, either 'mask' for binary mask 
-                     or 'masked_image' for the masked image.
-
-    Returns:
-        If input is a NumPy array, returns a NumPy array. If input is a PyTorch tensor, 
-        returns a PyTorch tensor.
-    """
-    # Torch input handling
-    if isinstance(img, torch.Tensor):
-        operator = QuantileThresholdMask(thr, quantile, return_type)
-
-        return operator(img) # type: ignore
-    
-    # NumPy case
-    array = img
-    
-    # Detect channels-last (H,W,C)
-    if array.ndim == 3 and array.shape[2] in (1, 3):
-        arr_ch = array.transpose(2, 0, 1)
-
-    elif array.ndim == 2:
-        arr_ch = array[np.newaxis, ...]
-
-    else:
-        raise ValueError(f"Unsupported numpy shape {array.shape}. Must be 2D or 3D (no batch dim).")
-    
-    arr_ch = numpy_to_torch(arr_ch)
-    out = QuantileThresholdMask(thr, quantile, return_type)(arr_ch)
-    out_np = torch_to_numpy(out)
-
-    # Output interface
-    if array.ndim == 2:
-        out_np = out_np[0] 
-    elif array.ndim == 3 and array.shape[2] in (1, 3):
-        # Re-transpose
-        out_np = out_np.transpose(1, 2, 0)
-    
-    return out_np
-
-def Apply_sobel_gradient(img):
-    """Applies the Sobel gradient to an input image.
-
-    This function computes the Sobel gradient magnitude feature map for an input
-    image. It supports both NumPy arrays and PyTorch tensors as input and returns
-    the result in the same type as the input.
+def Compute_threshold_mask(
+    img: ArrayOrTensor,
+    threshold: float | None = None,
+    quantile: float = 0.85,
+    return_type: Literal["mask", "masked_image"] = "mask",
+) -> ArrayOrTensor:
+    """Apply an absolute threshold or a quantile to each grayscale image.
 
     Args:
-        img: Input image, either a NumPy array (H, W) or (H, W, C), or a PyTorch tensor.
+        img: Images to threshold independently.
+        threshold: Fixed inclusive cutoff, or None to compute it from finite nonzero pixels.
+        quantile: Fraction in [0, 1] used when no cutoff is supplied.
+        return_type: Select a binary mask or the grayscale values of the retained pixels.
 
     Returns:
-        The Sobel gradient magnitude feature map as a NumPy array or PyTorch tensor,
-        depending on the input type.
-
-    Raises:
-        ValueError: If the input image has an unsupported shape.
+        The mask or masked image. An empty set of nonzero pixels gives an empty mask.
     """
-    if isinstance(img, torch.Tensor):
-        return SobelGradient()(img)
+    return _Apply_image_operator(ThresholdMask(threshold, quantile, return_type), img)
 
-    array = img
-    if array.ndim == 3 and array.shape[2] in (1, 3):
-        arr_ch = array.transpose(2, 0, 1)
-    elif array.ndim == 2:
-        arr_ch = array[np.newaxis, ...]
-    else:
-        raise ValueError(
-            f"Unsupported numpy shape {array.shape}. Must be 2D or 3D.")
-    
-    arr_ch = numpy_to_torch(arr_ch)
-    out = SobelGradient()(arr_ch)
-    out_np = torch_to_numpy(out)
 
-    # Output interface
-    if array.ndim == 2:
-        out_np = out_np[0]
-    elif array.ndim == 3 and array.shape[2] in (1, 3):
-        # Re-transpose
-        out_np = out_np.transpose(1, 2, 0)
-
-    return out_np
-
-def Apply_laplacian_of_gaussian(img, kernel_size: int = 5, sigma: float = 1.0):
-    """
-    Unified Laplacian of Gaussian (LoG) computation.
-
-    This function computes the Laplacian of Gaussian feature map for an input
-    image. It supports both NumPy arrays and PyTorch tensors as input and returns
-    the result in the same type as the input.
+def Apply_sobel_gradient(img: ArrayOrTensor) -> ArrayOrTensor:
+    """Compute Sobel derivatives with replicated edges.
 
     Args:
-        img: Input image, either a NumPy array (H, W) or (H, W, C), or a PyTorch tensor.
-        kernel_size: Size of the Gaussian kernel.
-        sigma: Standard deviation of the Gaussian kernel.
+        img: Images to convert to grayscale before differentiation.
 
     Returns:
-        The Laplacian of Gaussian feature map as a NumPy array or PyTorch tensor,
-        depending on the input type.
-
-    Raises:
-        ValueError: If the input image has an unsupported shape.
+        The gradient magnitude with each derivative normalized by eight.
     """
-    if isinstance(img, torch.Tensor):
-        return LaplacianOfGaussian(kernel_size, sigma)(img)
+    return _Apply_image_operator(SobelGradient(), img)
 
-    array = img
 
-    if array.ndim == 3 and array.shape[2] in (1, 3):
-        arr_ch = array.transpose(2, 0, 1)
-    elif array.ndim == 2:
-        arr_ch = array[np.newaxis, ...]
-    else:
-        raise ValueError(
-            f"Unsupported numpy shape {array.shape}. Must be 2D or 3D.")
-    
-    arr_ch = numpy_to_torch(arr_ch)
-    out = LaplacianOfGaussian(kernel_size, sigma)(arr_ch)
-    out_np = torch_to_numpy(out)
-
-    # Output interface
-    if array.ndim == 2:
-        out_np = out_np[0]
-    elif array.ndim == 3 and array.shape[2] in (1, 3):
-        # Re-transpose
-        out_np = out_np.transpose(1, 2, 0)
-
-    return out_np
-
-def Compute_distance_transform_map(img):
-    """
-    Unified distance transform: accepts np.ndarray or torch.Tensor. Returns same type.
-    """
-    if isinstance(img, torch.Tensor):
-        return DistanceTransformMap()(img)
-
-    array = img
-    # Treat multi-channel as single-mask by luminance or first channel
-
-    if array.ndim == 3 and array.shape[2] in (1, 3):
-        arr_ch = array.transpose(2, 0, 1)
-        arr_ch = arr_ch[0]
-
-    elif array.ndim == 2:
-        arr_ch = array
-
-    else:
-        raise ValueError(
-            f"Unsupported numpy shape {array.shape}. Must be 2D or 3D.")
-    
-    arr_ch = numpy_to_torch(arr_ch)
-    out = DistanceTransformMap()(arr_ch)
-    out_np = torch_to_numpy(out)
-
-    return out_np
-
-def Compute_local_variance_map(img, kernel_size: int = 5):
-    """
-    Computes the local variance map for an input image.
-
-    This function calculates the local variance of an image using a sliding window
-    approach. It supports both NumPy arrays and PyTorch tensors as input and returns
-    the result in the same type as the input.
+def Apply_laplacian_of_gaussian(
+    img: ArrayOrTensor, kernel_size: int = 5, sigma: float = 1.0,
+) -> ArrayOrTensor:
+    """Apply the four-neighbor Laplacian after Gaussian smoothing.
 
     Args:
-        img: Input image, either a NumPy array (H, W) or (H, W, C), or a PyTorch tensor.
-        kernel_size: Size of the sliding window kernel.
+        img: Images to convert to grayscale before smoothing.
+        kernel_size: Positive odd width of the Gaussian kernel in pixels.
+        sigma: Positive standard deviation in pixels.
 
     Returns:
-        The local variance map as a NumPy array or PyTorch tensor, depending on the input type.
-
-    Raises:
-        ValueError: If the input image has an unsupported shape.
+        The signed response with the same height and width as the input.
     """
-    if isinstance(img, torch.Tensor):
-        return LocalVarianceMap(kernel_size)(img)
+    return _Apply_image_operator(LaplacianOfGaussian(kernel_size, sigma), img)
 
-    array = img
-    if array.ndim == 3 and array.shape[2] in (1, 3):
-        arr_ch = array.transpose(2, 0, 1)
-    elif array.ndim == 2:
-        arr_ch = array[np.newaxis, ...]
-    else:
-        raise ValueError(
-            f"Unsupported numpy shape {array.shape}. Must be 2D or 3D.")
-    
-    arr_ch = numpy_to_torch(arr_ch)
-    out = LocalVarianceMap(kernel_size)(arr_ch)
-    out_np = torch_to_numpy(out)
 
-    # Output interface
-    if array.ndim == 2:
-        out_np = out_np[0]
-    elif array.ndim == 3 and array.shape[2] in (1, 3):
-        # Re-transpose
-        out_np = out_np.transpose(1, 2, 0)
+def Compute_distance_transform_map(img: ArrayOrTensor) -> ArrayOrTensor:
+    """Measure foreground distances with OpenCV on the CPU.
 
-    return out_np
+    Args:
+        img: Masks with positive grayscale values for foreground pixels.
+
+    Returns:
+        Approximate Euclidean distance to the nearest background pixel in each image.
+        Tensor results return to the input device without gradient information.
+    """
+    return _Apply_image_operator(DistanceTransformMap(), img)
+
+
+def Compute_local_variance_map(img: ArrayOrTensor, kernel_size: int = 7) -> ArrayOrTensor:
+    """Measure local grayscale variance over a square window.
+
+    Args:
+        img: Images to convert to grayscale before pooling.
+        kernel_size: Positive odd width of the neighborhood in pixels.
+
+    Returns:
+        The population variance at each pixel with zero padding at the image boundary.
+    """
+    return _Apply_image_operator(LocalVarianceMap(kernel_size), img)

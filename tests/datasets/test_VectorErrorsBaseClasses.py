@@ -168,27 +168,25 @@ def test_return_error_shapes() -> None:
 
 
 def test_vector_augmentation_helper_torch_return_error() -> None:
-    model = _uniform_model(
-        low=1.5,
-        high=1.5,
-        target_keys=(PTAF_Datakey.RANGE_TO_COM,),
-    )
-    helper = Vector1dAugmentationHelper(
-        Vector1dAugmentationConfig(
-            keys=(PTAF_Datakey.BBOX_XYWH, PTAF_Datakey.RANGE_TO_COM),
-            error_models=(model,),
-        )
-    )
-    values = torch.zeros((2, 5), dtype=torch.float32)
+    """Preserve both the original values and the last error after changing the outputs."""
+    bias_ = _uniform_model(low=1.5, high=1.5, target_keys=(PTAF_Datakey.RANGE_TO_COM,))
+    helper_ = Vector1dAugmentationHelper(Vector1dAugmentationConfig(
+        keys=(PTAF_Datakey.BBOX_XYWH, PTAF_Datakey.RANGE_TO_COM),
+        error_models=(bias_,), return_error=True,
+    ))
 
-    out, err = helper(values, return_error=True)
+    # Apply a fixed range error and leave the four bounding box entries alone.
+    values_ = torch.tensor([[2., 3., 4., 5., 6.]])
+    out_, error_ = helper_(values_)
+    torch.testing.assert_close(out_, torch.tensor([[2., 3., 4., 5., 7.5]]))
+    torch.testing.assert_close(error_, torch.tensor([[0., 0., 0., 0., 1.5]]))
 
-    expected_err = torch.zeros_like(values)
-    expected_err[:, 4] = 1.5
-    assert torch.allclose(err, expected_err)
-    assert torch.allclose(out, expected_err)
-    assert helper.get_last_error() is not None
-    assert torch.allclose(helper.get_last_error(), expected_err)
+    # A caller can reuse its buffers without changing the audit of the previous call.
+    out_.zero_()
+    error_.zero_()
+    torch.testing.assert_close(values_, torch.tensor([[2., 3., 4., 5., 6.]]))
+    torch.testing.assert_close(helper_.get_last_error(), torch.tensor([[0., 0., 0., 0., 1.5]]))
+    torch.testing.assert_close(helper_(values_, return_error=False), torch.tensor([[2., 3., 4., 5., 7.5]]))
 
 
 def test_vector_augmentation_helper_numpy_roundtrip() -> None:

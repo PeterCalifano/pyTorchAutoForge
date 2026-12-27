@@ -100,7 +100,7 @@ def test_model_runtime_api_clear_cache_routing() -> None:
     assert fake_onnx_api.clear_cache_calls == 1
     assert fake_tensorrt_api.clear_cache_calls == 0
 
-    runtime_api.clear_session_cache(backend="tensorrt")
+    runtime_api.clear_session_cache(backend=RuntimeBackend.TENSORRT)
     assert fake_onnx_api.clear_cache_calls == 1
     assert fake_tensorrt_api.clear_cache_calls == 1
 

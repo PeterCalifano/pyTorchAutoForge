@@ -1,13 +1,12 @@
 # Rework plan: generic training engine of pyTorchAutoForge
 
-Status, 2026-12-10:
+Status, 2026-12-27:
 
-- State: on hold until the owner restarts the work.
-- Done: this plan, with the owner decisions of 2026-12-10 listed under "Inputs". Stage 1 is done: the AGENTS.md
-  naming section is in commit 0d1726d on the explainer branch. None of the fixes of stages 2 to 7 is in the code
-  yet.
-- Depends on: the owner's restart and answers to the decisions table (section 7); export commits A and B on the
-  branch before the engine stages (N6); the training-engine worktree as the source of the engine code.
+- Done: stages 1 to 14, 18 and 19 are in version 1.0.0, mostly through pull request #50.
+- Open: quantization-aware training (stages 15 and 16) is issue #55, and the large examples (stage 17) are issue
+  #68. From "Later", the training command is issue #61 and cross-validation is issue #62.
+- The text below is the plan from before the work. Some names changed since then: `doc/training_engine.md` and
+  `CHANGELOG.md` describe the released interface.
 - Added on 2026-12-10: open training items from the July 2026 reviews and the old `TODO` file, in stages 2, 8 and 11
   and in "Later". Each item names its source.
 

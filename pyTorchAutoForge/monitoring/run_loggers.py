@@ -4,92 +4,112 @@ from __future__ import annotations
 
 import json
 import time
-from numbers import Number
+from contextlib import ExitStack, closing
+from dataclasses import fields, is_dataclass
+from enum import Enum
+from numbers import Number, Real
 from pathlib import Path
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Literal, Mapping
 
-import mlflow
-from mlflow import MlflowClient
-from mlflow.entities import Metric, Param
-from torch.utils.tensorboard import SummaryWriter
+from .run_logger_protocol import MetricInput, MetricSplit, MetricsAsDict, RunLogger
 
-from .types import MetricInput, MetricSplit, MetricsAsDict
+# The loggers import MLflow and TensorBoard inside the methods that use them, so that importing
+# this module does not load either package. These imports serve the type annotations only.
+if TYPE_CHECKING:
+    from mlflow import MlflowClient
+    from torch.utils.tensorboard import SummaryWriter
 
 
-# Internal helpers
-def _metrics_to_mapping(metrics: MetricInput) -> Mapping[str, Any]:
-    """Normalize metric containers to mapping form.
+def _Flatten_run_params(params: Mapping[str, object]) -> dict[str, object]:
+    """Keep nested parameter names distinct without copying live objects.
 
-    Parameters
-    ----------
-    metrics
-        Mapping or object exposing ``as_dict``.
+    Args:
+        params: Parameters that can contain mappings and dataclass instances.
 
-    Returns
-    -------
-    Mapping[str, Any]
-        Metric values keyed by metric name.
+    Returns:
+        Scalar values keyed by their slash-separated paths.
+
+    Raises:
+        ValueError: A nested path conflicts with an explicit parameter key.
     """
-    if isinstance(metrics, Mapping):
-        return metrics
+    values_: dict[str, object] = {}
 
-    if isinstance(metrics, MetricsAsDict):
-        return metrics.as_dict()
+    def _Add_value(key: str, value: object) -> None:
+        # Read fields in place. Dataclass asdict would copy models and optimizers.
+        if is_dataclass(value) and not isinstance(value, type):
+            value = {item_.name: getattr(value, item_.name) for item_ in fields(value)}
+        if isinstance(value, Mapping):
+            for name_, entry_ in value.items():
+                _Add_value(f"{key}/{name_}" if key else str(name_), entry_)
+            return
 
-    raise TypeError(
-        "metrics must be a mapping or expose an as_dict() method. "
-        f"Got {type(metrics)!r}."
-    )
+        # Do not let a caller-supplied path overwrite a nested value.
+        if key in values_:
+            raise ValueError(f"Duplicate run parameter {key!r}.")
+        values_[key] = value.value if isinstance(value, Enum) else value
+
+    _Add_value("", params)
+    return values_
 
 
-def _iter_scalar_metrics(metrics: MetricInput) -> dict[str, float]:
-    """Extract scalar metrics accepted by MLflow and TensorBoard.
+def _Epoch_metrics(
+    train: MetricInput,
+    valid: MetricInput | None,
+    current_lr: float | None,
+    best_valid_loss: float | None,
+) -> dict[str, float]:
+    """Name scalar metrics once for every tracking backend.
 
-    Parameters
-    ----------
-    metrics
-        Mapping or dataclass-like metric container.
+    Args:
+        train: Metrics of the training epoch.
+        valid: Optional validation metrics.
+        current_lr: Learning rate of the first parameter group.
+        best_valid_loss: Best validation loss through this epoch.
 
-    Returns
-    -------
-    dict[str, float]
-        Scalar metric map. Two-number tuples are expanded into ``*_x`` and
-        ``*_y`` entries. Keys prefixed with ``sample_`` are skipped because
-        they describe per-sample debug payloads.
+    Returns:
+        Scalar metrics with the split prefix and separate x and y values for pairs.
+
+    Raises:
+        TypeError: A metric container provides neither a mapping nor ``as_dict()``.
     """
-    scalar_metrics_: dict[str, float] = {}
-
-    # Keep only values each backend can store as scalar time-series data.
-    for key_, value_ in _metrics_to_mapping(metrics).items():
-        if key_.startswith("sample_"):
+    values_: dict[str, float] = {}
+    for split_, metrics_ in ((MetricSplit.TRAIN, train), (MetricSplit.VALID, valid)):
+        if metrics_ is None:
             continue
+        if isinstance(metrics_, MetricsAsDict):
+            metrics_ = metrics_.as_dict()
+        if not isinstance(metrics_, Mapping):
+            raise TypeError("Pass a mapping of metrics or an object with as_dict().")
 
-        if isinstance(value_, Number):
-            scalar_metrics_[key_] = float(value_)
-            continue
+        # Keep per-sample data out of run logs. Read scalar tensors without
+        # requiring PyTorch to import a logger or converting an entire array.
+        for key_, value_ in metrics_.items():
+            if key_.startswith("sample_"):
+                continue
+            name_ = f"{split_.value}/{key_}"
+            if getattr(value_, "ndim", None) == 0 and callable(getattr(value_, "item", None)):
+                value_ = value_.item()
+            if isinstance(value_, Real):
+                values_[name_] = float(value_)
+            elif isinstance(value_, tuple) and len(value_) == 2 and all(
+                isinstance(component_, Real) for component_ in value_
+            ):
+                values_[f"{name_}_x"] = float(value_[0])
+                values_[f"{name_}_y"] = float(value_[1])
 
-        if (
-            isinstance(value_, tuple)
-            and len(value_) == 2
-            and all(isinstance(component_, Number) for component_ in value_)
-        ):
-            scalar_metrics_[f"{key_}_x"] = float(value_[0])
-            scalar_metrics_[f"{key_}_y"] = float(value_[1])
-
-    return scalar_metrics_
+    # The scheduler and selection have precedence over metrics with the same keys.
+    if current_lr is not None:
+        values_["train/lr"] = float(current_lr)
+    if best_valid_loss is not None:
+        values_["valid/best_loss"] = float(best_valid_loss)
+    return values_
 
 
-def _normalize_split(split: MetricSplit | str) -> str:
-    """Return metric namespace string from enum or caller-provided value."""
-    if isinstance(split, MetricSplit):
-        return split.value
-    return str(split)
+_TerminalStatus = Literal["FINISHED", "FAILED", "KILLED"]
 
 
 class MlflowRunLogger:
     """Logger for MLflow experiment tracking."""
-
-    VALID_TERMINAL_STATUS: tuple[str, ...] = ("FINISHED", "FAILED", "KILLED")
 
     # Public API
     def __init__(self,
@@ -114,6 +134,12 @@ class MlflowRunLogger:
             Optional preconfigured client, useful for tests. Replaces the
             client built from ``tracking_uri``.
         """
+        import mlflow
+        from mlflow import MlflowClient
+
+        # Only create_run sets this flag. It marks a run that this logger created through its
+        # own client, so that its terminal status bypasses the fluent active-run stack.
+        self._created_by_logger: bool = False
         self.run_id = run_id
         self.experiment_id = experiment_id
         self.tracking_uri = tracking_uri if tracking_uri is not None else mlflow.get_tracking_uri()
@@ -123,15 +149,49 @@ class MlflowRunLogger:
             else MlflowClient(tracking_uri=self.tracking_uri)
         )
 
-    @staticmethod
-    def flatten_dataclass_fields(obj: Any, prefix: str = "") -> dict[str, Any]:
-        """Unpack dataclass-like fields into a one-level flat dictionary."""
-        out_: dict[str, Any] = {}
-        fields_ = vars(obj) if hasattr(obj, "__dict__") else {}
-        for field_name_, value_ in fields_.items():
-            key_ = f"{prefix}/{field_name_}" if prefix else field_name_
-            out_[key_] = value_
-        return out_
+    @classmethod
+    def create_run(
+        cls, tracking_uri: str | None, experiment_name: str, *, run_name: str = "training"
+    ) -> MlflowRunLogger:
+        """Create a named run through a dedicated client.
+
+        Args:
+            tracking_uri: Store URI for all writes, or None for the current store.
+            experiment_name: Existing or new experiment name in the store.
+            run_name: Display name for the new run.
+
+        Returns:
+            A logger bound to the new run. Marking it terminal uses the client
+            without changing MLflow's fluent tracking URI or active-run stack.
+        """
+        from mlflow import MlflowClient
+        from mlflow.exceptions import MlflowException
+
+        # Write through a dedicated client, so that the fluent tracking URI and active run of
+        # the caller stay unchanged.
+        client_ = MlflowClient(tracking_uri=tracking_uri)
+
+        # Two Optuna jobs can create the same experiment concurrently. Only retry
+        # the lookup if another process could have created it since the first read.
+        experiment_ = client_.get_experiment_by_name(experiment_name)
+        if experiment_ is None:
+            try:
+                experiment_id_ = client_.create_experiment(experiment_name)
+            except MlflowException as error_:
+                if error_.error_code != "RESOURCE_ALREADY_EXISTS":
+                    raise
+                experiment_ = client_.get_experiment_by_name(experiment_name)
+                if experiment_ is None:
+                    raise
+                experiment_id_ = experiment_.experiment_id
+        else:
+            experiment_id_ = experiment_.experiment_id
+
+        # Create the run and mark the logger as its owner.
+        run_ = client_.create_run(experiment_id_, run_name=run_name)
+        logger_ = cls(run_.info.run_id, experiment_id_, tracking_uri, client_)
+        logger_._created_by_logger = True
+        return logger_
 
     def log_run_params(self,
                        params_dict: Mapping[str, Any],
@@ -139,6 +199,8 @@ class MlflowRunLogger:
                        experiment_id: str | None = None,
                        ) -> None:
         """Log run parameters to MLflow."""
+        from mlflow.entities import Param
+
         if not params_dict:
             print(
                 "\033[38;5;208mWarning: Empty params_dict passed to log_run_params. Nothing logged.\033[0m"
@@ -156,7 +218,9 @@ class MlflowRunLogger:
         # Write through the bound client so the run is found in its own store.
         self.mlflow_client.log_batch(
             run_id=resolved_run_id_,
-            params=[Param(key_, str(value_)) for key_, value_ in params_dict.items()],
+            params=[
+                Param(key_, str(value_)) for key_, value_ in _Flatten_run_params(params_dict).items()
+            ],
         )
 
     def log_epoch_data(self,
@@ -168,41 +232,47 @@ class MlflowRunLogger:
                        run_id: str | None = None,
                        experiment_id: str | None = None,
                        ) -> None:
-        """Log one training epoch to MLflow."""
-        # Keep learning-rate and metric streams independently optional.
-        if current_lr is not None:
-            self._log_current_lr(
-                current_lr=current_lr,
-                epoch_num=epoch_num,
-                run_id=run_id,
-                experiment_id=experiment_id,
-            )
+        """Write epoch metrics under their original names in the bound store.
 
-        self._log_metrics(
-            metrics_set_tag=MetricSplit.TRAIN,
-            metrics=train_metrics,
-            epoch_num=epoch_num,
-            run_id=run_id,
-            experiment_id=experiment_id,
+        Raises:
+            ValueError: MLflow cannot store a metric name. The logger sends the
+                valid metrics first, then identifies the rejected names.
+        """
+        from mlflow.entities import Metric
+        from mlflow.utils.validation import (
+            MAX_ENTITY_KEY_LENGTH,
+            path_not_unique,
+            validate_param_and_metric_name,
         )
 
-        if valid_metrics is None:
+        # Resolve the run and record a single timestamp for all measurements.
+        resolved_id_, _ = self._resolve_run_context(run_id, experiment_id, "epoch logging")
+        if resolved_id_ is None:
             return
+        values_ = _Epoch_metrics(train_metrics, valid_metrics, current_lr, best_valid_loss)
+        # A single invalid key would cause MLflow to reject the other metrics as well.
+        # Apply its own naming rules, including the platform-dependent character set.
+        time_ms_ = int(time.time() * 1000)
+        metrics_: list[Metric] = []
+        invalid_: list[str] = []
+        for key_, value_ in values_.items():
+            if (
+                len(key_) > MAX_ENTITY_KEY_LENGTH
+                or not validate_param_and_metric_name(key_)
+                or path_not_unique(key_)
+            ):
+                invalid_.append(key_)
+            else:
+                metrics_.append(Metric(key_, value_, time_ms_, epoch_num))
 
-        self._log_metrics(
-            metrics_set_tag=MetricSplit.VALID,
-            metrics=valid_metrics,
-            epoch_num=epoch_num,
-            run_id=run_id,
-            experiment_id=experiment_id,
-        )
-
-        if best_valid_loss is not None:
-            self._log_best_valid_loss(
-                best_valid_loss=best_valid_loss,
-                epoch_num=epoch_num,
-                run_id=run_id,
-                experiment_id=experiment_id,
+        # Keep the original names. Replacing characters can merge two different series.
+        if metrics_:
+            self.mlflow_client.log_batch(run_id=resolved_id_, metrics=metrics_)
+        if invalid_:
+            raise ValueError(
+                f"Invalid MLflow metric names {invalid_!r}. Use unique paths of at most "
+                f"{MAX_ENTITY_KEY_LENGTH} characters with letters, digits, spaces, underscores, "
+                "hyphens, periods or slashes. Other metrics were submitted."
             )
 
     def mark_run_finished(self,
@@ -243,6 +313,8 @@ class MlflowRunLogger:
         if resolved_run_id_ is not None:
             return resolved_run_id_, resolved_experiment_id_
 
+        import mlflow
+
         active_run_ = mlflow.active_run()
         if active_run_ is None:
             print(
@@ -256,117 +328,35 @@ class MlflowRunLogger:
             resolved_experiment_id_ = active_run_.info.experiment_id
         return resolved_run_id_, resolved_experiment_id_
 
-    def _log_current_lr(self,
-                        current_lr: float,
-                        epoch_num: int,
-                        run_id: str | None = None,
-                        experiment_id: str | None = None,
-                        ) -> None:
-        """Log learning rate for one epoch."""
-        resolved_run_id_, _ = self._resolve_run_context(
-            run_id=run_id,
-            experiment_id=experiment_id,
-            operation_name="learning-rate logging",
-        )
-        if resolved_run_id_ is None:
-            return
-
-        self.mlflow_client.log_metric(
-            resolved_run_id_,
-            "train/lr",
-            float(current_lr),
-            step=epoch_num,
-        )
-
-    def _log_best_valid_loss(self,
-                             best_valid_loss: float,
-                             epoch_num: int,
-                             run_id: str | None = None,
-                             experiment_id: str | None = None,
-                             ) -> None:
-        """Log best validation loss for one epoch."""
-        resolved_run_id_, _ = self._resolve_run_context(
-            run_id=run_id,
-            experiment_id=experiment_id,
-            operation_name="best-valid-loss logging",
-        )
-        if resolved_run_id_ is None:
-            return
-
-        self.mlflow_client.log_metric(
-            resolved_run_id_,
-            "valid/best_loss",
-            float(best_valid_loss),
-            step=epoch_num,
-        )
-
-    def _log_metrics(self,
-                     metrics_set_tag: MetricSplit | str,
-                     metrics: MetricInput,
-                     epoch_num: int,
-                     run_id: str | None = None,
-                     experiment_id: str | None = None,
-                     ) -> None:
-        """Log scalar metrics under train, validation, or custom namespace."""
-        prefix_ = _normalize_split(metrics_set_tag)
-        prefixed_epoch_metrics_ = {
-            f"{prefix_}/{key_}": value_
-            for key_, value_ in _iter_scalar_metrics(metrics).items()
-        }
-
-        if not prefixed_epoch_metrics_:
-            print(
-                f"\033[38;5;208mWarning: No metrics logged for epoch {epoch_num} with tag "
-                f"'{prefix_}' - all metrics were either sample-level or non-numeric.\033[0m"
-            )
-            return
-
-        resolved_run_id_, _ = self._resolve_run_context(
-            run_id=run_id,
-            experiment_id=experiment_id,
-            operation_name=f"metrics logging ({prefix_})",
-        )
-        if resolved_run_id_ is None:
-            return
-
-        timestamp_ms_ = int(time.time() * 1000)
-        self.mlflow_client.log_batch(
-            run_id=resolved_run_id_,
-            metrics=[
-                Metric(key_, value_, timestamp_ms_, epoch_num)
-                for key_, value_ in prefixed_epoch_metrics_.items()
-            ],
-        )
-
     def _set_run_status(self,
-                        status: str,
+                        status: _TerminalStatus,
                         run_id: str | None = None,
                         experiment_id: str | None = None,
                         use_end_run: bool = True,
                         ) -> None:
         """Set terminal MLflow run status."""
-        normalized_status_ = status.strip().upper()
-        if normalized_status_ not in self.VALID_TERMINAL_STATUS:
-            print(
-                f"\033[38;5;208mWarning: Skipping MLflow run termination. "
-                f"Invalid status '{status}'. Valid values: {self.VALID_TERMINAL_STATUS}.\033[0m"
-            )
-            return
-
         resolved_run_id_, _ = self._resolve_run_context(
             run_id=run_id,
             experiment_id=experiment_id,
-            operation_name=f"setting terminated state ({normalized_status_})",
+            operation_name=f"setting terminated state ({status})",
         )
         if resolved_run_id_ is None:
             return
 
+        # A run made by create_run is ended through its own client. end_run would act on the
+        # fluent active run, which belongs to the caller.
+        if self._created_by_logger and resolved_run_id_ == self.run_id:
+            self.mlflow_client.set_terminated(run_id=resolved_run_id_, status=status)
+            return
+
         if use_end_run:
+            import mlflow
+
             active_run_ = mlflow.active_run()
             if active_run_ is None:
                 # No fluent run to pop, so terminate the run in the bound store.
                 self.mlflow_client.set_terminated(
-                    run_id=resolved_run_id_, status=normalized_status_)
+                    run_id=resolved_run_id_, status=status)
                 return
 
             active_run_id_ = active_run_.info.run_id
@@ -376,7 +366,7 @@ class MlflowRunLogger:
                 global_uri_ = mlflow.get_tracking_uri()
                 mlflow.set_tracking_uri(self.mlflow_client.tracking_uri)
                 try:
-                    mlflow.end_run(status=normalized_status_)
+                    mlflow.end_run(status=status)
                 finally:
                     mlflow.set_tracking_uri(global_uri_)
                 return
@@ -384,17 +374,15 @@ class MlflowRunLogger:
             print(
                 f"\033[38;5;208mWarning: Requested end_run for run_id "
                 f"'{resolved_run_id_}', but active run is '{active_run_id_}'. "
-                "Falling back to client.update_run.\033[0m"
+                "Ending the requested run through the client instead.\033[0m"
             )
 
-        self.mlflow_client.update_run(
-            run_id=resolved_run_id_, status=normalized_status_)
+        # Use set_terminated, which also records the end time. update_run sets the status only.
+        self.mlflow_client.set_terminated(run_id=resolved_run_id_, status=status)
 
 
 class TensorBoardRunLogger:
     """TensorBoard logger with MLflow-like run context."""
-
-    VALID_TERMINAL_STATUS: tuple[str, ...] = ("FINISHED", "FAILED", "KILLED")
 
     # Public API
     def __init__(self,
@@ -425,10 +413,6 @@ class TensorBoardRunLogger:
         if resolved_experiment_id_ is not None:
             self.experiment_id = resolved_experiment_id_
 
-    def Set_run_context_from_object(self, run_context: Any) -> None:
-        """Backward-compatible alias for older callers."""
-        self.set_run_context_from_object(run_context)
-
     def log_run_params(self,
                        params_dict: Mapping[str, Any],
                        run_id: str | None = None,
@@ -443,14 +427,23 @@ class TensorBoardRunLogger:
         if writer_ is None:
             return
 
-        for key_, value_ in params_dict.items():
+        # Keep a stage update separate from the run configuration in the text tab.
+        summary_name_ = "params/all"
+        if len(params_dict) == 1:
+            name_, group_ = next(iter(params_dict.items()))
+            if name_.startswith("stage/") and isinstance(group_, Mapping):
+                summary_name_ = f"params/{name_}"
+
+        # Use the same keys in the text summary and both scalar backends.
+        flat_params_ = _Flatten_run_params(params_dict)
+        for key_, value_ in flat_params_.items():
             if isinstance(value_, bool):
                 writer_.add_scalar(f"params/{key_}", int(value_), global_step=0)
             elif isinstance(value_, Number):
                 writer_.add_scalar(f"params/{key_}", float(value_), global_step=0)
 
-        params_json_ = json.dumps(params_dict, indent=2, default=str, sort_keys=True)
-        writer_.add_text("params/all", params_json_, global_step=0)
+        params_json_ = json.dumps(flat_params_, indent=2, default=str, sort_keys=True)
+        writer_.add_text(summary_name_, params_json_, global_step=0)
 
     def log_epoch_data(self,
                        epoch_num: int,
@@ -461,56 +454,46 @@ class TensorBoardRunLogger:
                        run_id: str | None = None,
                        experiment_id: str | None = None,
                        ) -> None:
-        """Log one training epoch to TensorBoard."""
-        if current_lr is not None:
-            self._log_current_lr(current_lr, epoch_num, run_id, experiment_id)
+        """Write the same scalar series to TensorBoard, flushing once per epoch."""
+        writer_, _, _ = self._resolve_writer(run_id, experiment_id, "epoch logging")
+        if writer_ is None:
+            return
 
-        self._log_metrics(MetricSplit.TRAIN, train_metrics,
-                          epoch_num, run_id, experiment_id)
-
-        if valid_metrics is not None:
-            self._log_metrics(MetricSplit.VALID, valid_metrics,
-                              epoch_num, run_id, experiment_id)
-
-        if best_valid_loss is not None:
-            self._log_best_valid_loss(
-                best_valid_loss, epoch_num, run_id, experiment_id)
-
-        writer_, _, _ = self._resolve_writer(
-            run_id=run_id,
-            experiment_id=experiment_id,
-            operation_name="flush",
-        )
-        if writer_ is not None:
-            writer_.flush()
+        # Use the same names as the MLflow log so plots can compare both stores.
+        values_ = _Epoch_metrics(train_metrics, valid_metrics, current_lr, best_valid_loss)
+        for key_, value_ in values_.items():
+            writer_.add_scalar(key_, value_, epoch_num)
+        writer_.flush()
 
     def mark_run_finished(self,
                           run_id: str | None = None,
                           experiment_id: str | None = None,
                           ) -> None:
         """Mark TensorBoard run as finished."""
-        self._set_terminate_run("FINISHED", run_id, experiment_id)
+        self._set_run_status("FINISHED", run_id, experiment_id)
 
     def mark_run_failed(self,
                         run_id: str | None = None,
                         experiment_id: str | None = None,
                         ) -> None:
         """Mark TensorBoard run as failed."""
-        self._set_terminate_run("FAILED", run_id, experiment_id)
+        self._set_run_status("FAILED", run_id, experiment_id)
 
     def mark_run_killed(self,
                         run_id: str | None = None,
                         experiment_id: str | None = None,
                         ) -> None:
         """Mark TensorBoard run as killed."""
-        self._set_terminate_run("KILLED", run_id, experiment_id)
+        self._set_run_status("KILLED", run_id, experiment_id)
 
     def close(self) -> None:
         """Flush and close all open TensorBoard writers."""
-        for writer_ in self._writer_by_run_key.values():
-            writer_.flush()
-            writer_.close()
-        self._writer_by_run_key.clear()
+        # SummaryWriter.close flushes pending events. Attempt every writer even if
+        # one event file has failed, and leave no closed writer in the cache.
+        with ExitStack() as cleanup_:
+            for writer_ in self._writer_by_run_key.values():
+                cleanup_.callback(writer_.close)
+            self._writer_by_run_key.clear()
 
     # Internal methods
     @staticmethod
@@ -578,7 +561,9 @@ class TensorBoardRunLogger:
         if writer_ is not None:
             return writer_, resolved_run_id_, resolved_experiment_id_
 
-        # Writer cache avoids multiple event files for repeated epoch calls.
+        from torch.utils.tensorboard import SummaryWriter
+
+        # Reuse the writer to keep each run in a single event stream.
         writer_ = SummaryWriter(
             log_dir=self._build_log_dir(
                 resolved_run_id=resolved_run_id_,
@@ -587,115 +572,50 @@ class TensorBoardRunLogger:
             max_queue=self.max_queue,
             flush_secs=self.flush_secs,
         )
-        writer_.add_text("run/run_id", resolved_run_id_, global_step=0)
-        writer_.add_text(
-            "run/experiment_id",
-            resolved_experiment_id_ or "default_experiment",
-            global_step=0,
-        )
-        self._writer_by_run_key[run_key_] = writer_
+        # A failed header must still release the event writer and its background thread.
+        with ExitStack() as cleanup_:
+            cleanup_.callback(writer_.close)
+            writer_.add_text("run/run_id", resolved_run_id_, global_step=0)
+            writer_.add_text(
+                "run/experiment_id", resolved_experiment_id_ or "default_experiment", global_step=0,
+            )
+            self._writer_by_run_key[run_key_] = writer_
+            cleanup_.pop_all()
         return writer_, resolved_run_id_, resolved_experiment_id_
 
-    def _log_current_lr(self,
-                        current_lr: float,
-                        epoch_num: int,
-                        run_id: str | None = None,
-                        experiment_id: str | None = None,
-                        ) -> None:
-        """Log learning rate scalar to TensorBoard."""
-        writer_, _, _ = self._resolve_writer(
-            run_id=run_id,
-            experiment_id=experiment_id,
-            operation_name="learning-rate logging",
-        )
-        if writer_ is not None:
-            writer_.add_scalar("train/lr", float(current_lr), epoch_num)
-
-    def _log_best_valid_loss(self,
-                             best_valid_loss: float,
-                             epoch_num: int,
-                             run_id: str | None = None,
-                             experiment_id: str | None = None,
-                             ) -> None:
-        """Log best validation loss scalar to TensorBoard."""
-        writer_, _, _ = self._resolve_writer(
-            run_id=run_id,
-            experiment_id=experiment_id,
-            operation_name="best-valid-loss logging",
-        )
-        if writer_ is not None:
-            writer_.add_scalar("valid/best_loss", float(best_valid_loss), epoch_num)
-
-    def _log_metrics(self,
-                     metrics_set_tag: MetricSplit | str,
-                     metrics: MetricInput,
-                     epoch_num: int,
-                     run_id: str | None = None,
-                     experiment_id: str | None = None,
-                     ) -> None:
-        """Log scalar metrics under TensorBoard namespace."""
-        writer_, _, _ = self._resolve_writer(
-            run_id=run_id,
-            experiment_id=experiment_id,
-            operation_name=f"metrics logging ({_normalize_split(metrics_set_tag)})",
-        )
-        if writer_ is None:
-            return
-
-        prefix_ = _normalize_split(metrics_set_tag)
-        logged_any_metric_ = False
-        for key_, value_ in _iter_scalar_metrics(metrics).items():
-            writer_.add_scalar(f"{prefix_}/{key_}", float(value_), epoch_num)
-            logged_any_metric_ = True
-
-        if not logged_any_metric_:
-            print(
-                f"\033[38;5;208mWarning: No metrics logged for epoch {epoch_num} with tag "
-                f"'{prefix_}' - all metrics were either sample-level or non-numeric.\033[0m"
-            )
-
-    def _set_terminate_run(self,
-                           status: str,
+    def _set_run_status(self,
+                           status: _TerminalStatus,
                            run_id: str | None = None,
                            experiment_id: str | None = None,
                            ) -> None:
         """Write terminal run status and close TensorBoard writer."""
-        normalized_status_ = status.strip().upper()
-        if normalized_status_ not in self.VALID_TERMINAL_STATUS:
-            print(
-                f"\033[38;5;208mWarning: Skipping TensorBoard run termination. "
-                f"Invalid status '{status}'. Valid values: {self.VALID_TERMINAL_STATUS}.\033[0m"
-            )
-            return
-
         writer_, resolved_run_id_, resolved_experiment_id_ = self._resolve_writer(
             run_id=run_id,
             experiment_id=experiment_id,
-            operation_name=f"setting terminated state ({normalized_status_})",
+            operation_name=f"setting terminated state ({status})",
         )
         if writer_ is None or resolved_run_id_ is None:
             return
 
-        writer_.add_text("run/status", normalized_status_, global_step=0)
-        writer_.flush()
-        writer_.close()
-
+        # Release the writer even if the status cannot be recorded. A subsequent
+        # status correction must open a new stream instead of reusing a failed writer.
         run_key_ = (resolved_experiment_id_ or "default_experiment", resolved_run_id_)
         self._writer_by_run_key.pop(run_key_, None)
+        with closing(writer_):
+            writer_.add_text("run/status", status, global_step=0)
 
 
 class CompositeRunLogger:
-    """Fan-out logger for multiple run logger backends."""
+    """Send each event to every logger before raising the first backend error."""
 
     # Public API
-    def __init__(self, *loggers: Any) -> None:
+    def __init__(self, *loggers: RunLogger | None) -> None:
         """Create composite logger from non-null backends."""
         self.loggers = tuple(logger_ for logger_ in loggers if logger_ is not None)
 
     def log_run_params(self, params_dict: Mapping[str, Any], **kwargs: Any) -> None:
         """Forward parameter logging to every backend."""
-        for logger_ in self.loggers:
-            logger_.log_run_params(params_dict, **kwargs)
+        self._call_all("log_run_params", params_dict, **kwargs)
 
     def log_epoch_data(self,
                        epoch_num: int,
@@ -706,34 +626,65 @@ class CompositeRunLogger:
                        **kwargs: Any,
                        ) -> None:
         """Forward epoch logging to every backend."""
+        self._call_all(
+            "log_epoch_data",
+            epoch_num=epoch_num,
+            train_metrics=train_metrics,
+            valid_metrics=valid_metrics,
+            current_lr=current_lr,
+            best_valid_loss=best_valid_loss,
+            **kwargs,
+        )
+
+    def _call_all(self, method_name: str, *args: Any, **kwargs: Any) -> None:
+        """Send an event to all backends, including those after a failure.
+
+        Args:
+            method_name: RunLogger method or the optional close method.
+            *args: Positional arguments of the selected logger method.
+            **kwargs: Keyword arguments, including backend run identifiers.
+
+        Raises:
+            Exception: The first backend error, after all loggers were called.
+        """
+        # A temporary outage in one store must not erase the other store's history.
+        first_error_: Exception | None = None
         for logger_ in self.loggers:
-            logger_.log_epoch_data(
-                epoch_num=epoch_num,
-                train_metrics=train_metrics,
-                valid_metrics=valid_metrics,
-                current_lr=current_lr,
-                best_valid_loss=best_valid_loss,
-                **kwargs,
-            )
+            try:
+                if method_name == "close" and getattr(logger_, "close", None) is None:
+                    continue
+                getattr(logger_, method_name)(*args, **kwargs)
+            except Exception as error_:
+                if first_error_ is None:
+                    first_error_ = error_
+
+        if first_error_ is not None:
+            raise first_error_
 
     def mark_run_finished(self, **kwargs: Any) -> None:
-        """Mark all backends finished."""
-        for logger_ in self.loggers:
-            logger_.mark_run_finished(**kwargs)
+        """Mark all backends finished.
+
+        Raises:
+            Exception: The first backend failure, after every backend was called.
+        """
+        self._call_all("mark_run_finished", **kwargs)
 
     def mark_run_failed(self, **kwargs: Any) -> None:
-        """Mark all backends failed."""
-        for logger_ in self.loggers:
-            logger_.mark_run_failed(**kwargs)
+        """Mark all backends failed.
+
+        Raises:
+            Exception: The first backend failure, after every backend was called.
+        """
+        self._call_all("mark_run_failed", **kwargs)
 
     def mark_run_killed(self, **kwargs: Any) -> None:
-        """Mark all backends killed."""
-        for logger_ in self.loggers:
-            logger_.mark_run_killed(**kwargs)
+        """Mark all backends killed.
+
+        Raises:
+            Exception: The first backend failure, after every backend was called.
+        """
+        self._call_all("mark_run_killed", **kwargs)
 
     def close(self) -> None:
         """Close backend loggers that expose ``close``."""
-        for logger_ in self.loggers:
-            close_ = getattr(logger_, "close", None)
-            if close_ is not None:
-                close_()
+        self._call_all("close")

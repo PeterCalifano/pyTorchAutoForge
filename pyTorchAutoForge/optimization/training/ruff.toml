@@ -1,0 +1,19 @@
+# Apply explicitly to the new engine surface; do not rename legacy public APIs.
+target-version = "py310"
+line-length = 100
+
+[lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF", "N", "C4", "PT", "PTH", "TID", "ANN", "D"]
+# The installed package retains its historical pyTorchAutoForge name.
+ignore = ["N999"]
+
+[lint.per-file-ignores]
+# PTAF helpers outside the engine use Capital_snake or _Capital_snake.
+# Keep the engine's PEP 8 function check in effect for every training module.
+"**/test_*.py" = ["D", "ANN", "N802"]
+"**/model_building/*.py" = ["N802"]
+"**/model_building/factories/*.py" = ["N802"]
+"**/scripts/*.py" = ["N802"]
+
+[lint.pydocstyle]
+convention = "google"

@@ -5,6 +5,7 @@ installed. The script prints held-out position error and saves one image per met
 """
 
 import argparse
+from collections.abc import Iterator
 from pathlib import Path
 
 import matplotlib
@@ -12,6 +13,7 @@ import torch
 from torch import nn
 
 from pyTorchAutoForge.evaluation import ModelExplainer, Patch_groups
+from pyTorchAutoForge.optimization import TrainingStep, TrainingEngine
 
 _IMAGE_SIZE = 16
 
@@ -58,12 +60,15 @@ def Main() -> None:
 
     # Fit the CNN to the known centers with small random batches.
     optimizer_ = torch.optim.Adam(model_.parameters(), lr=0.005)
-    for _ in range(120):
-        indices_ = torch.randint(len(train_images_), (32,))
-        optimizer_.zero_grad()
-        loss_ = nn.functional.mse_loss(model_(train_images_[indices_]), train_centers_[indices_])
-        loss_.backward()
-        optimizer_.step()
+    engine_ = TrainingEngine(model_, optimizer_, TrainingStep.paired(nn.MSELoss()))
+
+    def Batches() -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+        """Preserve the original sampling with replacement and its 120 updates."""
+        for _ in range(120):
+            indices_ = torch.randint(len(train_images_), (32,))
+            yield train_images_[indices_], train_centers_[indices_]
+
+    engine_.train_epoch(Batches(), max_batches=120)
 
     # Check localization on unseen blobs and show the true and predicted x for the explained samples.
     model_.eval()

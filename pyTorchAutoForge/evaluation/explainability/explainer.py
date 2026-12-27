@@ -11,6 +11,7 @@ from torch import nn
 from pyTorchAutoForge.evaluation.explainability._group_masking import GroupMasking, Groups
 from pyTorchAutoForge.evaluation.explainability._model_call import Inputs, ModelCall, Target
 from pyTorchAutoForge.evaluation.explainability.result import DeletionTestResult, ExplainerResult
+from pyTorchAutoForge.utils.conversion_utils import torch_to_numpy
 
 # Warn if the values miss more than this fraction of the change in the prediction.
 _MAX_RESIDUAL_FRACTION = 0.05
@@ -398,9 +399,8 @@ class ModelExplainer:
 
         # Keep the structure the caller used: an array or a tuple. Grad-CAM has one map, also for a tuple of inputs.
         def to_numpy_(tensors: tuple[torch.Tensor, ...]) -> np.ndarray | tuple[np.ndarray, ...]:
-            # NumPy has no bfloat16.
-            arrays_ = tuple((tensor_.float() if tensor_.dtype == torch.bfloat16 else tensor_).detach().cpu().numpy().copy()
-                            for tensor_ in tensors)
+            # Keep the exported arrays independent of tensors reused by the explainer.
+            arrays_ = tuple(torch_to_numpy(tensor_).copy() for tensor_ in tensors)
             return arrays_ if call.is_tuple and len(arrays_) == len(call.inputs) else arrays_[0]
 
         # Name the columns of a table for the gradient methods. SHAP passes the names of its groups.
