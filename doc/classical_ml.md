@@ -86,7 +86,7 @@ True
 ```
 
 R² is 0.994, but the mean absolute percentage error (MAPE) is 107.6%. The targets cross zero, and
-the errors of targets near zero are divided by small numbers. See [Metrics](#metrics).
+the errors of targets near zero are divided by small numbers. See {ref}`classical-ml-metrics`.
 
 ## Configure and fit XGBoost
 
@@ -139,6 +139,7 @@ Other methods of the regressor:
 - `get_xgb_model_info()` returns the number of leaves (`n_params`) and the size of the model in
   MiB (`size_mb`).
 
+(classical-ml-metrics)=
 ## Metrics
 
 {class}`~pyTorchAutoForge.classical_ml.xgboost_regression.GoodnessOfFitMeter` holds `mse`, `mae`,

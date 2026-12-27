@@ -1,7 +1,5 @@
-from .mlflow_api import StartMLflowUI, RecursiveLogParamsInDict, SetupMlflowTrackingSession
+"""Manage the MLflow store and UI."""
 
-__all__ = [
-    "StartMLflowUI",
-    "RecursiveLogParamsInDict",
-    "SetupMlflowTrackingSession"
-]
+from .mlflow_api import SetupMlflowTrackingSession, StartMLflowUI
+
+__all__ = ["SetupMlflowTrackingSession", "StartMLflowUI"]

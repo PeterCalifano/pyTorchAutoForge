@@ -1,870 +1,332 @@
-import os
-import tempfile
-from pyTorchAutoForge.datasets.DatasetClasses import ImagesLabelsContainer, NormalizeDataMatrix, NormalizationType, DatasetLoaderConfig, ImagesDatasetConfig, ImagesLabelsDatasetBase, PTAF_Datakey, DatasetPathsContainer, FetchDatasetPaths, SamplesSelectionCriteria
+"""Check paired image and label loading from small local files and cached arrays."""
 
-import pytest
+from __future__ import annotations
+
 from pathlib import Path
-from unittest.mock import patch, MagicMock
-from typing import Any
-import torch
+from typing import Literal
+
 import numpy as np
+import pytest
+import torch
+from PIL import Image
 from torch.utils.data import DataLoader
-import pyTorchAutoForge.datasets.DatasetClasses as dataset_classes_module
+
+from pyTorchAutoForge.datasets.DatasetClasses import (
+    PTAF_Datakey,
+    DatasetLoaderConfig,
+    DatasetPathsContainer,
+    FetchDatasetPaths,
+    ImagesDatasetConfig,
+    ImagesLabelsCachedDataset,
+    ImagesLabelsContainer,
+    ImagesLabelsDatasetBase,
+    SamplesSelectionCriteria,
+)
 from pyTorchAutoForge.datasets.LabelsClasses import LabelsContainer
 
-# %% Auxiliary functions
-def _get_dataset_env_root():
-    # Set dataset root
-    DATASET_ENV_ROOT = os.getenv('DATASETS')
-    print(f"DATASET_ENV_ROOT: {DATASET_ENV_ROOT}")
 
-    if DATASET_ENV_ROOT is None:
-        pytest.skip("Set the environment variable DATASETS to run this test.")
-    
-    return DATASET_ENV_ROOT
+def _Write_pairs(
+    root: Path,
+    name: str,
+    stems: list[str],
+    *,
+    sizes: dict[str, float] | None = None,
+    boxes: dict[str, tuple[float, float, float, float]] | None = None,
+    pixels: dict[str, np.ndarray] | None = None,
+) -> None:
+    """Write pairs with distinct centre and range labels in source order."""
+    images_ = root / name / "images"
+    labels_ = root / name / "labels"
+    images_.mkdir(parents=True)
+    labels_.mkdir()
 
-# %% Tests for dataset configuration classes
-def test_ImagesDatasetConfig():
-    dataset_env_root = _get_dataset_env_root()
+    # Avoid encoding pixels for the path and label filters that never open the images.
+    for index_, stem_ in enumerate(stems, start=1):
+        path_ = images_ / f"{stem_}.png"
+        if pixels is None:
+            path_.touch()
+        else:
+            Image.fromarray(pixels[stem_]).save(path_)
 
-    # Define dataset paths
-    dataset_root = (os.path.join(dataset_env_root, 'UniformlyScatteredPointCloudsDatasets/Moon'),
-                    os.path.join(dataset_env_root, 'UniformlyScatteredPointCloudsDatasets/Ceres'))
+        # Let both worker modes read the same label values from disk.
+        label_ = LabelsContainer()
+        label_.geometric.centre_of_figure = (float(index_), 2.0)
+        label_.geometric.distance_to_obj_centre = 10.0 * index_
+        label_.geometric.obj_apparent_size_in_pix = sizes[stem_] if sizes else 1.0
+        if boxes:
+            label_.geometric.bbox_coords_order = "xywh"
+            label_.geometric.bound_box_coordinates = boxes[stem_]
+        label_.save_to_yaml(str(labels_ / f"{stem_}.yml"))
 
-    dataset_names = "Dataset_UniformAzElPointCloud_ABRAM_Moon_2500_ID0"
-    lbl_vector_data_keys = (PTAF_Datakey.CENTRE_OF_FIGURE,
-                            PTAF_Datakey.RANGE_TO_COM)
-    
-    dset_config = ImagesDatasetConfig(dataset_names_list=dataset_names,
-                                      datasets_root_folder=dataset_root,
-                                lbl_vector_data_keys=lbl_vector_data_keys,)
 
-    assert dset_config.dataset_names_list == (dataset_names,)
-    assert dset_config.datasets_root_folder == dataset_root
-    assert dset_config.lbl_vector_data_keys == lbl_vector_data_keys
+def _Check_pairs(result: DatasetPathsContainer, expected: list[str]) -> None:
+    """Check that the labels still follow their image after filtering and limiting."""
+    assert result.total_num_entries == len(expected)
+    assert [Path(path_).stem for path_ in result.img_filepaths] == expected
+    assert [Path(path_).stem for path_ in result.lbl_filepaths] == expected
 
-    return dset_config
 
-def test_ImagesDatasetConfig_path_not_existing():
-    dataset_env_root = _get_dataset_env_root()
+def test_loader_config_accepts_strings_paths_and_several_roots(tmp_path: Path) -> None:
+    """Accept strings, paths and multiple roots and validate each label key."""
+    keys_ = (PTAF_Datakey.CENTRE_OF_FIGURE, PTAF_Datakey.RANGE_TO_COM)
+    single_ = DatasetLoaderConfig("A", str(tmp_path), ("centre_of_figure", "RANGE_TO_COM"))
+    assert single_.dataset_names_list == ("A",)
+    assert single_.datasets_root_folder == (str(tmp_path),)
+    assert single_.lbl_vector_data_keys == keys_
 
-    # Define dataset paths
-    dataset_root = (os.path.join(dataset_env_root, 'UniformlyScatteredPointCloudsDatasets/Moon'),
-                    os.path.join(dataset_env_root, 'NonExistentPath/Ceres'))  # Non-existent path
+    # Pass paths directly and allow an ordered search across multiple roots.
+    path_ = DatasetLoaderConfig(Path("B"), tmp_path, keys_)
+    assert path_.dataset_names_list == (Path("B"),)
+    assert path_.datasets_root_folder == (tmp_path,)
+    roots_ = (tmp_path, tmp_path / "second")
+    roots_[1].mkdir()
+    multiple_ = ImagesDatasetConfig(["A", "B"], roots_, keys_, num_workers=4)
+    assert multiple_.datasets_root_folder == roots_
+    assert multiple_.dataset_names_list == ["A", "B"]
+    assert multiple_.num_workers == 4
 
-    dataset_names = "Dataset_UniformAzElPointCloud_ABRAM_Moon_2500_ID0"
-    lbl_vector_data_keys = (PTAF_Datakey.CENTRE_OF_FIGURE,
-                            PTAF_Datakey.RANGE_TO_COM)
-    
+    # Reject an invalid second root even if the first one exists.
     with pytest.raises(FileNotFoundError, match="Dataset root folder.*does not exist"):
-        dset_config = ImagesDatasetConfig(dataset_names_list=dataset_names,
-                                      datasets_root_folder=dataset_root,
-                                lbl_vector_data_keys=lbl_vector_data_keys,)
-
-
-def test_DatasetLoaderConfig_init_with_strings():
-    """Test initialization of DatasetLoaderConfig with string values"""
-    with patch('os.path.exists', return_value=True):
-        config = DatasetLoaderConfig(
-            dataset_names_list="dataset1",
-            datasets_root_folder="/fake/path",
-            lbl_vector_data_keys=(PTAF_Datakey.CENTRE_OF_FIGURE,)
-        )
-
-        assert config.dataset_names_list == ("dataset1",)
-        assert config.datasets_root_folder == ("/fake/path",)
-        assert config.lbl_vector_data_keys == (PTAF_Datakey.CENTRE_OF_FIGURE,)
-        assert config.labels_folder_name == "labels"
-        assert config.lbl_dtype == torch.float32
-        assert config.samples_limit_per_dataset == -1
-        assert config.num_workers == 0
-
-
-def test_DatasetLoaderConfig_init_with_lists_and_tuples():
-    """Test initialization with lists and tuples"""
-    with patch('os.path.exists', return_value=True):
-        config = DatasetLoaderConfig(
-            dataset_names_list=["dataset1", "dataset2"],
-            datasets_root_folder=("/fake/path1", "/fake/path2"),
-            lbl_vector_data_keys=(
-                PTAF_Datakey.CENTRE_OF_FIGURE, PTAF_Datakey.RANGE_TO_COM)
-        )
-
-        assert isinstance(config.dataset_names_list, list)
-        assert len(config.dataset_names_list) == 2
-        assert isinstance(config.datasets_root_folder, tuple)
-        assert len(config.datasets_root_folder) == 2
-
-
-def test_DatasetLoaderConfig_init_with_paths():
-    """Test initialization with Path objects"""
-    with patch('os.path.exists', return_value=True):
-        path1 = Path("/fake/path1")
-        path2 = Path("/fake/path2")
-
-        config = DatasetLoaderConfig(
-            dataset_names_list=path1,
-            datasets_root_folder=path2,
-            lbl_vector_data_keys=(PTAF_Datakey.CENTRE_OF_FIGURE,)
-        )
-
-        assert config.dataset_names_list == (path1,)
-        assert config.datasets_root_folder == (path2,)
-
-
-def test_DatasetLoaderConfig_nonexistent_folder():
-    """Test validation of dataset root folders existence"""
-    with patch('os.path.exists', side_effect=lambda path: path != "/nonexistent/path"):
-        with pytest.raises(FileNotFoundError, match="Dataset root folder.*does not exist"):
-            DatasetLoaderConfig(
-                dataset_names_list="dataset1",
-                datasets_root_folder="/nonexistent/path",
-                lbl_vector_data_keys=(PTAF_Datakey.CENTRE_OF_FIGURE,)
-            )
-
-
-def test_DatasetLoaderConfig_string_datakeys():
-    """Test handling of string data keys by converting to PTAF_Datakey"""
-    with patch('os.path.exists', return_value=True):
-        config = DatasetLoaderConfig(
-            dataset_names_list="dataset1",
-            datasets_root_folder="/fake/path",
-            lbl_vector_data_keys=("CENTRE_OF_FIGURE", "RANGE_TO_COM")
-        )
-
-    # Check all lbl_vector_data_keys are PTAF_Datakey instances
-    assert all(isinstance(key, PTAF_Datakey) for key in config.lbl_vector_data_keys)
-
-
-
-def test_DatasetLoaderConfig_invalid_string_datakey():
-    """Test error handling with invalid string data keys"""
-    with patch('os.path.exists', return_value=True):
-        with patch.object(PTAF_Datakey, '__getitem__', side_effect=KeyError("INVALID_KEY")):
-            with pytest.raises(ValueError, match="Invalid label data key string"):
-                DatasetLoaderConfig(
-                    dataset_names_list="dataset1",
-                    datasets_root_folder="/fake/path",
-                    lbl_vector_data_keys=("INVALID_KEY",)
-                )
-
-
-def test_DatasetLoaderConfig_invalid_datakey_type():
-    """Test error handling with invalid data key types"""
-    with patch('os.path.exists', return_value=True):
-        with pytest.raises(TypeError, match="lbl_vector_data_keys must be of type PTAF_Datakey or str"):
-            DatasetLoaderConfig(
-                dataset_names_list="dataset1",
-                datasets_root_folder="/fake/path",
-                lbl_vector_data_keys=(123,)  # Not a PTAF_Datakey or str
-            )
-
-
-def test_DatasetLoaderConfig_invalid_num_workers():
-    with patch('os.path.exists', return_value=True):
-        with pytest.raises(ValueError, match="num_workers must be >= 0"):
-            DatasetLoaderConfig(
-                dataset_names_list="dataset1",
-                datasets_root_folder="/fake/path",
-                lbl_vector_data_keys=(PTAF_Datakey.CENTRE_OF_FIGURE,),
-                num_workers=-1,
-            )
-
-        with pytest.raises(TypeError, match="num_workers must be an integer"):
-            DatasetLoaderConfig(
-                dataset_names_list="dataset1",
-                datasets_root_folder="/fake/path",
-                lbl_vector_data_keys=(PTAF_Datakey.CENTRE_OF_FIGURE,),
-                num_workers=1.5,  # type: ignore[arg-type]
-            )
-
-
-def test_ImagesDatasetConfig_inheritance():
-    """Test that ImagesDatasetConfig inherits from DatasetLoaderConfig"""
-    with patch('os.path.exists', return_value=True):
-        config = ImagesDatasetConfig(
-            dataset_names_list="dataset1",
-            datasets_root_folder="/fake/path",
-            lbl_vector_data_keys=(PTAF_Datakey.CENTRE_OF_FIGURE,),
-            image_dtype=np.uint8,
-        )
-
-        # Test inherited attributes
-        assert config.dataset_names_list == ("dataset1",)
-        assert config.datasets_root_folder == ("/fake/path",)
-
-        # Test class-specific attributes
-        assert config.binary_masks_folder_name == "binary_masks"
-        assert config.images_folder_name == "images"
-        assert config.image_format == "png"
-        assert config.image_dtype == np.uint8
-        assert config.image_backend == "cv2"
-        assert config.convert_rgb_to_grayscale is False
-        assert config.intensity_scaling_mode == "dtype"
-        assert config.intensity_scale_value is None
-
-
-def test_ImagesDatasetConfig_intensity_scaling_validation():
-    """Test validation of intensity scaling options"""
-    with patch('os.path.exists', return_value=True):
-        # Valid configurations
-        config1 = ImagesDatasetConfig(
-            dataset_names_list="dataset1",
-            datasets_root_folder="/fake/path",
-            lbl_vector_data_keys=(PTAF_Datakey.CENTRE_OF_FIGURE,),
-            intensity_scaling_mode="none"
-        )
-        assert config1.intensity_scaling_mode == "none"
-
-        config2 = ImagesDatasetConfig(
-            dataset_names_list="dataset1",
-            datasets_root_folder="/fake/path",
-            lbl_vector_data_keys=(PTAF_Datakey.CENTRE_OF_FIGURE,),
-            intensity_scaling_mode="custom",
-            intensity_scale_value=0.5
-        )
-        assert config2.intensity_scaling_mode == "custom"
-        assert config2.intensity_scale_value == 0.5
-
-        # Invalid scaling mode
-        with pytest.raises(ValueError, match="Unsupported intensity scaling mode"):
-            ImagesDatasetConfig(
-                dataset_names_list="dataset1",
-                datasets_root_folder="/fake/path",
-                lbl_vector_data_keys=(PTAF_Datakey.CENTRE_OF_FIGURE,),
-                intensity_scaling_mode="invalid_mode"
-            )
-
-        # Custom mode without scale value should still pass (not enforced)
-        config3 = ImagesDatasetConfig(
-            dataset_names_list="dataset1",
-            datasets_root_folder="/fake/path",
-            lbl_vector_data_keys=(PTAF_Datakey.CENTRE_OF_FIGURE,),
-            intensity_scaling_mode="custom",
-            intensity_scale_value=None
-        )
-        assert config3.intensity_scaling_mode == "custom"
-
-        # Non-custom mode with scale value
-        with pytest.raises(ValueError, match="intensity_scale_value must be None"):
-            ImagesDatasetConfig(
-                dataset_names_list="dataset1",
-                datasets_root_folder="/fake/path",
-                lbl_vector_data_keys=(PTAF_Datakey.CENTRE_OF_FIGURE,),
-                intensity_scaling_mode="dtype",
-                intensity_scale_value=0.5)
-
-
-def _create_test_dataset(root_path: Path,
-                         dataset_name: str,
-                         stems: list[str],
-                         apparent_sizes: dict[str, float] | None = None,
-                         bbox_by_stem: dict[str, tuple[float, float, float, float]] | None = None) -> tuple[Path, Path]:
-    dataset_path = root_path / dataset_name
-    images_path = dataset_path / "images"
-    labels_path = dataset_path / "labels"
-    images_path.mkdir(parents=True, exist_ok=True)
-    labels_path.mkdir(parents=True, exist_ok=True)
-
-    for stem in stems:
-        (images_path / f"{stem}.png").write_bytes(b"")
-        label_container = LabelsContainer()
-        label_container.geometric.bbox_coords_order = "xywh"
-        label_container.geometric.bound_box_coordinates = (
-            bbox_by_stem.get(stem, (0.0, 0.0, 10.0, 10.0))
-            if bbox_by_stem is not None else (0.0, 0.0, 10.0, 10.0)
-        )
-        label_container.geometric.obj_apparent_size_in_pix = (
-            apparent_sizes.get(stem, 0.0) if apparent_sizes is not None else 0.0
-        )
-        label_container.save_to_yaml(str(labels_path / f"{stem}.yml"))
-
-    return images_path, labels_path
-
-
-def _create_test_dataset_with_images(root_path: Path,
-                                     dataset_name: str,
-                                     images_by_stem: dict[str, np.ndarray],
-                                     apparent_sizes: dict[str, float] | None = None,
-                                     bbox_by_stem: dict[str, tuple[float, float, float, float]] | None = None) -> tuple[Path, Path]:
-    dataset_path = root_path / dataset_name
-    images_path = dataset_path / "images"
-    labels_path = dataset_path / "labels"
-    images_path.mkdir(parents=True, exist_ok=True)
-    labels_path.mkdir(parents=True, exist_ok=True)
-
-    for stem, image_data in images_by_stem.items():
-        saved_ok = dataset_classes_module.ocv.imwrite(str(images_path / f"{stem}.png"), image_data)
-        if not saved_ok:
-            raise RuntimeError(f"Failed to write synthetic image for stem '{stem}'.")
-
-        label_container = LabelsContainer()
-        label_container.geometric.bbox_coords_order = "xywh"
-        label_container.geometric.bound_box_coordinates = (
-            bbox_by_stem.get(stem, (0.0, 0.0, 10.0, 10.0))
-            if bbox_by_stem is not None else (0.0, 0.0, 10.0, 10.0)
-        )
-        label_container.geometric.obj_apparent_size_in_pix = (
-            apparent_sizes.get(stem, 0.0) if apparent_sizes is not None else 0.0
-        )
-        label_container.save_to_yaml(str(labels_path / f"{stem}.yml"))
-
-    return images_path, labels_path
-
-
-def test_FetchDatasetPaths_basic_collects_all_pairs():
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        root_path = Path(tmp_dir)
-        dataset_name = "dataset_basic"
-        stems = ["000001", "000002", "000003"]
-        _create_test_dataset(root_path, dataset_name, stems)
-
-        result = FetchDatasetPaths(
-            dataset_name=dataset_name,
-            datasets_root_folder=(str(root_path),),
-        )
-
-        assert result.total_num_entries == 3
-        assert len(result.img_filepaths) == 3
-        assert len(result.lbl_filepaths) == 3
-        assert [Path(path).stem for path in result.img_filepaths] == stems
-        assert [Path(path).stem for path in result.lbl_filepaths] == stems
-
-
-def test_FetchDatasetPaths_samples_limit_applies_to_single_dataset():
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        root_path = Path(tmp_dir)
-        dataset_name = "dataset_limit"
-        stems = ["000001", "000002", "000003", "000004"]
-        _create_test_dataset(root_path, dataset_name, stems)
-
-        result = FetchDatasetPaths(
-            dataset_name=dataset_name,
-            datasets_root_folder=(str(root_path),),
-            samples_limit_per_dataset=2,
-        )
-
-        assert result.total_num_entries == 2
-        assert len(result.img_filepaths) == 2
-        assert len(result.lbl_filepaths) == 2
-        assert [Path(path).stem for path in result.img_filepaths] == stems[:2]
-
-
-def test_FetchDatasetPaths_selection_criteria_filters_by_apparent_size():
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        root_path = Path(tmp_dir)
-        dataset_name = "dataset_apparent_size"
-        stems = ["000001", "000002", "000003"]
-        apparent_sizes = {"000001": 1.0, "000002": 20.0, "000003": 5.0}
-        _create_test_dataset(root_path, dataset_name, stems, apparent_sizes=apparent_sizes)
-
-        result = FetchDatasetPaths(
-            dataset_name=dataset_name,
-            datasets_root_folder=(str(root_path),),
-            selection_criteria=SamplesSelectionCriteria(max_apparent_size=10.0),
-        )
-
-        assert [Path(path).stem for path in result.img_filepaths] == ["000001", "000003"]
-        assert result.total_num_entries == 2
-
-
-def test_FetchDatasetPaths_selection_criteria_filters_by_bbox():
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        root_path = Path(tmp_dir)
-        dataset_name = "dataset_bbox"
-        stems = ["000001", "000002", "000003"]
-        bbox_by_stem = {
-            "000001": (0.0, 0.0, 2.0, 2.0),
-            "000002": (0.0, 0.0, 10.0, 1.0),
-            "000003": (0.0, 0.0, 6.0, 8.0),
-        }
-        _create_test_dataset(root_path, dataset_name, stems, bbox_by_stem=bbox_by_stem)
-
-        result = FetchDatasetPaths(
-            dataset_name=dataset_name,
-            datasets_root_folder=(str(root_path),),
-            selection_criteria=SamplesSelectionCriteria(min_bbox_width_height=(4.0, 4.0)),
-        )
-
-        assert [Path(path).stem for path in result.img_filepaths] == ["000002", "000003"]
-        assert result.total_num_entries == 2
-
-
-def test_FetchDatasetPaths_string_root_folder_supported():
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        root_path = Path(tmp_dir)
-        dataset_name = "dataset_root_as_string"
-        stems = ["000001", "000002"]
-        _create_test_dataset(root_path, dataset_name, stems)
-
-        result = FetchDatasetPaths(
-            dataset_name=dataset_name,
-            datasets_root_folder=str(root_path),
-        )
-
-        assert [Path(path).stem for path in result.img_filepaths] == stems
-        assert result.total_num_entries == 2
-
-
-def test_FetchDatasetPaths_samples_limit_keeps_multiple_datasets():
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        root_path = Path(tmp_dir)
-        dataset_a = "dataset_A"
-        dataset_b = "dataset_B"
-        stems_a = ["000001", "000002", "000003"]
-        stems_b = ["000004", "000005", "000006"]
-        _create_test_dataset(root_path, dataset_a, stems_a)
-        _create_test_dataset(root_path, dataset_b, stems_b)
-
-        result = FetchDatasetPaths(
-            dataset_name=[dataset_a, dataset_b],
-            datasets_root_folder=(str(root_path),),
-            samples_limit_per_dataset=2,
-        )
-
-        assert result.total_num_entries == 4
-        assert result.num_of_entries_in_set == [2, 2]
-        assert [Path(path).stem for path in result.img_filepaths] == ["000001", "000002", "000004", "000005"]
-
-
-def test_FetchDatasetPaths_parallel_matches_sequential():
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        root_path = Path(tmp_dir)
-        dataset_name = "dataset_parallel"
-        stems = [f"{i:06d}" for i in range(1, 41)]
-        apparent_sizes = {stem: float(i % 7) for i, stem in enumerate(stems)}
-        _create_test_dataset(root_path, dataset_name, stems, apparent_sizes=apparent_sizes)
-
-        criteria = SamplesSelectionCriteria(max_apparent_size=3.0)
-        result_seq = FetchDatasetPaths(
-            dataset_name=dataset_name,
-            datasets_root_folder=(str(root_path),),
-            selection_criteria=criteria,
-            num_workers=0,
-        )
-        result_par = FetchDatasetPaths(
-            dataset_name=dataset_name,
-            datasets_root_folder=(str(root_path),),
-            selection_criteria=criteria,
-            num_workers=4,
-        )
-
-        assert result_par.img_filepaths == result_seq.img_filepaths
-        assert result_par.lbl_filepaths == result_seq.lbl_filepaths
-        assert result_par.total_num_entries == result_seq.total_num_entries
-
-
-def test_FetchDatasetPaths_parallel_respects_samples_limit_early_stop():
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        root_path = Path(tmp_dir)
-        dataset_name = "dataset_parallel_limit"
-        stems = [f"{i:06d}" for i in range(1, 701)]
-        _create_test_dataset(root_path, dataset_name, stems)
-
-        criteria = SamplesSelectionCriteria(max_apparent_size=10.0)
-        result = FetchDatasetPaths(
-            dataset_name=dataset_name,
-            datasets_root_folder=(str(root_path),),
-            samples_limit_per_dataset=300,
-            selection_criteria=criteria,
-            num_workers=4,
-        )
-
-        assert result.total_num_entries == 300
-        assert [Path(path).stem for path in result.img_filepaths] == stems[:300]
-
-
-@pytest.mark.skipif(not dataset_classes_module.hasOpenCV, reason="OpenCV is required for intensity-filter parity test.")
-def test_FetchDatasetPaths_parallel_and_sequential_match_with_intensity_filter():
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        root_path = Path(tmp_dir)
-        dataset_name = "dataset_intensity_parallel"
-        stems = [f"{i:06d}" for i in range(1, 321)]
-
-        images_by_stem: dict[str, np.ndarray] = {}
-        for i, stem in enumerate(stems):
-            if i % 2 == 0:
-                images_by_stem[stem] = np.full((16, 16), 32, dtype=np.uint8)
-            else:
-                images_by_stem[stem] = np.zeros((16, 16), dtype=np.uint8)
-
-        _create_test_dataset_with_images(root_path, dataset_name, images_by_stem)
-        criteria = SamplesSelectionCriteria(min_Q75_intensity=10.0)
-
-        result_seq = FetchDatasetPaths(
-            dataset_name=dataset_name,
-            datasets_root_folder=(str(root_path),),
-            selection_criteria=criteria,
-            num_workers=0,
-        )
-        result_par = FetchDatasetPaths(
-            dataset_name=dataset_name,
-            datasets_root_folder=(str(root_path),),
-            selection_criteria=criteria,
-            num_workers=4,
-        )
-
-        assert result_par.img_filepaths == result_seq.img_filepaths
-        assert result_par.lbl_filepaths == result_seq.lbl_filepaths
-        assert result_par.total_num_entries == result_seq.total_num_entries
-
-
-def test_FetchDatasetPaths_auto_threshold_falls_back_to_sequential_for_small_workloads():
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        root_path = Path(tmp_dir)
-        dataset_name = "dataset_auto_threshold_small"
-        stems = [f"{i:06d}" for i in range(1, 41)]
-        apparent_sizes = {stem: float(i % 5) for i, stem in enumerate(stems)}
-        _create_test_dataset(root_path, dataset_name, stems, apparent_sizes=apparent_sizes)
-
-        criteria = SamplesSelectionCriteria(max_apparent_size=2.0)
-        result_seq = FetchDatasetPaths(
-            dataset_name=dataset_name,
-            datasets_root_folder=(str(root_path),),
-            selection_criteria=criteria,
-            num_workers=0,
-        )
-        result_auto = FetchDatasetPaths(
-            dataset_name=dataset_name,
-            datasets_root_folder=(str(root_path),),
-            selection_criteria=criteria,
-            num_workers=4,
-        )
-
-        assert result_auto.img_filepaths == result_seq.img_filepaths
-        assert result_auto.lbl_filepaths == result_seq.lbl_filepaths
-        assert result_auto.total_num_entries == result_seq.total_num_entries
-
-
-def test_FetchDatasetPaths_parallel_deterministic_order_under_limit():
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        root_path = Path(tmp_dir)
-        dataset_name = "dataset_parallel_sparse_order"
-        stems = [f"{i:06d}" for i in range(1, 801)]
-        apparent_sizes = {stem: (0.0 if (i % 3 == 0) else 5.0) for i, stem in enumerate(stems)}
-        _create_test_dataset(root_path, dataset_name, stems, apparent_sizes=apparent_sizes)
-
-        criteria = SamplesSelectionCriteria(max_apparent_size=1.0)
-        result_seq = FetchDatasetPaths(
-            dataset_name=dataset_name,
-            datasets_root_folder=(str(root_path),),
-            samples_limit_per_dataset=260,
-            selection_criteria=criteria,
-            num_workers=0,
-        )
-        result_par = FetchDatasetPaths(
-            dataset_name=dataset_name,
-            datasets_root_folder=(str(root_path),),
-            samples_limit_per_dataset=260,
-            selection_criteria=criteria,
-            num_workers=4,
-        )
-
-        assert result_par.img_filepaths == result_seq.img_filepaths
-        assert result_par.lbl_filepaths == result_seq.lbl_filepaths
-        assert result_par.total_num_entries == result_seq.total_num_entries
-
-# %% Tests for dataset classes
-def test_ImagesLabelsDatasetBase():
-    dset_config = test_ImagesDatasetConfig()
-
-    # Create dataset object
-    dataset = ImagesLabelsDatasetBase(dset_cfg=dset_config)
-
-    assert dataset is not None
-    assert dataset.dset_cfg == dset_config
-
-    # Test getitem with a valid index
-    img, lbl = dataset[0]
-    assert img is not None
-    assert lbl is not None
-
-    # Check shape of img is (B,C,H,W) and lbl is (B, num_labels)
-    assert len(img.shape) == 3 # Image loaded as (C,H,W)
-    assert img.shape[0] == 1
-    assert lbl.shape[0] == 3 # Determined by datakeys from dset_config. Output is 1D array.
-
-    # Test dataloader definition and batch fetching
-    try:
-        from torch.utils.data import DataLoader
-        
-        # Create a dataloader with the dataset
-        dataloader = DataLoader(dataset, batch_size=2, shuffle=True)
-        
-        # Get a batch
-        batch_imgs, batch_lbls = next(iter(dataloader))
-        
-        # Check shapes: should be (batch_size, channels, height, width) for images
-        # and (batch_size, num_labels) for labels
-        assert batch_imgs.dim() == 4
-        assert batch_imgs.shape[0] <= 2  # Batch size might be smaller if dataset has only 1 item
-        assert batch_lbls.dim() == 2
-        assert batch_lbls.shape[0] <= 2
-        assert batch_lbls.shape[1] == 3  # Should match the number of label components
-        
-    except Exception as e:
-        pytest.fail(f"DataLoader test failed with exception: {str(e)}")
-
-
-def test_ImagesLabelsCachedDataset():
-    import numpy as np
-    import torch
-    from pyTorchAutoForge.datasets.DatasetClasses import ImagesLabelsContainer, ImagesLabelsCachedDataset
-    from torchvision.transforms import Compose, ToTensor
-    from unittest.mock import patch, MagicMock
-    
-    # Test with numpy arrays
-    images_np = np.random.randint(0, 255, (10, 32, 32), dtype=np.uint8)
-    labels_np = np.random.rand(10, 5).astype(np.float32)
-    
-    container_np = ImagesLabelsContainer(images=images_np, labels=labels_np)
-    dataset_np = ImagesLabelsCachedDataset(images_labels=container_np)
-    
-    assert dataset_np is not None
-    assert len(dataset_np) == 10
-    
-    # Test with torch tensors
-    images_torch = torch.randint(0, 255, (10, 32, 32), dtype=torch.uint8)
-    labels_torch = torch.rand(10, 5)
-    
-    container_torch = ImagesLabelsContainer(images=images_torch, labels=labels_torch)
-    dataset_torch = ImagesLabelsCachedDataset(images_labels=container_torch)
-    
-    assert dataset_torch is not None
-    assert len(dataset_torch) == 10
-    
-    # Test with transforms
-    simple_transform = Compose([ToTensor()])
-    dataset_with_transforms = ImagesLabelsCachedDataset(
-        images_labels=container_np, 
-        transforms=simple_transform
-    )
-    
-    assert dataset_with_transforms is not None
-    
-    # Test getitem with normalization
-    img, lbl = dataset_torch[0]
-    assert img.dtype == torch.float32  # Should be normalized to float
-    assert torch.max(img) <= 1.0  # Should be normalized to [0,1]
-    
-    # Test invalid inputs
-    with pytest.raises(TypeError):
-        ImagesLabelsCachedDataset(images_labels="not_a_container")
-    
-    with pytest.raises(ValueError):
-        ImagesLabelsCachedDataset(images_labels=None)
-    
-    # Test not-implemented loading from paths
-    with pytest.raises(NotImplementedError):
-        ImagesLabelsCachedDataset(images_path="dummy_path", labels_path="dummy_path")
-    
-    # Test with mismatched batch dimensions
-    images_mismatch = torch.randint(0, 255, (10, 32, 32), dtype=torch.uint8)
-    labels_mismatch = torch.rand(8, 5)  # Different batch size
-    
-    with pytest.raises(ValueError):
-        container_mismatch = ImagesLabelsContainer(images=images_mismatch, labels=labels_mismatch)
-        dataset_mismatch = ImagesLabelsCachedDataset(images_labels=container_mismatch)
-
-    # Test with 3D images (should be unsqueezed to 4D)
-    images_3d = torch.randint(0, 255, (10, 32, 32), dtype=torch.uint8)
-    labels_3d = torch.rand(10, 5)
-    
-    container_3d = ImagesLabelsContainer(images=images_3d, labels=labels_3d)
-    dataset_3d = ImagesLabelsCachedDataset(images_labels=container_3d)
-    
-    # The 3D images should have been unsqueezed to 4D [B, C, H, W]
-    assert dataset_3d.tensors[0].dim() == 4
-    assert dataset_3d.tensors[0].shape[1] == 1  # Channel dimension should be 1
-
-
-def _build_minimal_paths_container(image_paths: list[str], label_paths: list[str]) -> DatasetPathsContainer:
-    return DatasetPathsContainer(
-        img_filepaths=image_paths,
-        lbl_filepaths=label_paths,
-        num_of_entries_in_set=[len(image_paths)],
-        total_num_entries=len(image_paths),
-    )
-
-
-def _build_mocked_dataset(monkeypatch: pytest.MonkeyPatch,
-                          image_paths: list[str],
-                          convert_rgb_to_grayscale: bool,
-                          image_backend: str = "cv2",
-                          intensity_scaling_mode: str = "none",
-                          ) -> ImagesLabelsDatasetBase:
-    with patch('os.path.exists', return_value=True):
-        dset_cfg = ImagesDatasetConfig(
-            dataset_names_list="dummy_set",
-            datasets_root_folder="/dummy_root",
-            lbl_vector_data_keys=(PTAF_Datakey.PHASE_ANGLE,),
-            image_backend=image_backend,  # type:ignore[arg-type]
-            intensity_scaling_mode=intensity_scaling_mode,  # type:ignore[arg-type]
-            convert_rgb_to_grayscale=convert_rgb_to_grayscale,
-        )
-
-    container = _build_minimal_paths_container(
-        image_paths=image_paths,
-        label_paths=["dummy_lbl.yml"] * len(image_paths),
-    )
-    monkeypatch.setattr(dataset_classes_module, "FetchDatasetPaths",
-                        lambda *args, **kwargs: container)
-    monkeypatch.setattr(
-        dataset_classes_module.LabelsContainer,
-        "load_from_yaml",
-        lambda _path: LabelsContainer(),
-    )
-    return ImagesLabelsDatasetBase(dset_cfg=dset_cfg)
-
-
-def test_ImagesLabelsDatasetBase_passes_num_workers_to_fetch(monkeypatch: pytest.MonkeyPatch):
-    captured_kwargs: dict[str, Any] = {}
-
-    def _fetch_spy(*_args, **kwargs):
-        captured_kwargs.update(kwargs)
-        return _build_minimal_paths_container(
-            image_paths=["dummy_img.png"],
-            label_paths=["dummy_lbl.yml"],
-        )
-
-    with patch('os.path.exists', return_value=True):
-        dset_cfg = ImagesDatasetConfig(
-            dataset_names_list="dummy_set",
-            datasets_root_folder="/dummy_root",
-            lbl_vector_data_keys=(PTAF_Datakey.PHASE_ANGLE,),
-            num_workers=4,
-        )
-
-    monkeypatch.setattr(dataset_classes_module, "FetchDatasetPaths", _fetch_spy)
-    monkeypatch.setattr(
-        dataset_classes_module.LabelsContainer,
-        "load_from_yaml",
-        lambda _path: LabelsContainer(),
-    )
-
-    _ = ImagesLabelsDatasetBase(dset_cfg=dset_cfg)
-    assert captured_kwargs["num_workers"] == 4
-
-
-@pytest.mark.skipif(not dataset_classes_module.hasOpenCV, reason="OpenCV is required for cv2 backend tests.")
-def test_ImagesLabelsDatasetBase_mixed_rgb_and_grayscale_to_grayscale(monkeypatch: pytest.MonkeyPatch):
-    dataset = _build_mocked_dataset(
-        monkeypatch=monkeypatch,
-        image_paths=["gray.png", "rgb.png"],
-        convert_rgb_to_grayscale=True,
-        image_backend="cv2",
-    )
-
-    image_map = {
-        "gray.png": np.random.randint(0, 255, (12, 12), dtype=np.uint8),
-        "rgb.png": np.random.randint(0, 255, (12, 12, 3), dtype=np.uint8),
+        ImagesDatasetConfig("A", (tmp_path, tmp_path / "missing"), keys_)
+    with pytest.raises(ValueError, match="Invalid label data key string"):
+        DatasetLoaderConfig("A", tmp_path, ("MISSING",))
+    with pytest.raises(TypeError, match="lbl_vector_data_keys"):
+        DatasetLoaderConfig("A", tmp_path, (123,))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="num_workers"):
+        DatasetLoaderConfig("A", tmp_path, keys_, num_workers=-1)
+    with pytest.raises(TypeError, match="num_workers"):
+        DatasetLoaderConfig("A", tmp_path, keys_, num_workers=1.5)  # type: ignore[arg-type]
+
+
+def test_path_limit_applies_per_dataset(tmp_path: Path) -> None:
+    """Keep the first two pairs of each dataset when the limit is two."""
+    _Write_pairs(tmp_path, "A", ["000001", "000002", "000003"])
+    _Write_pairs(tmp_path, "B", ["000004", "000005", "000006"])
+
+    _Check_pairs(FetchDatasetPaths("A", str(tmp_path)), ["000001", "000002", "000003"])
+    _Check_pairs(FetchDatasetPaths("A", (tmp_path,), 2), ["000001", "000002"])
+    both_ = FetchDatasetPaths(["A", "B"], (tmp_path,), 2)
+    assert both_.num_of_entries_in_set == [2, 2]
+    _Check_pairs(both_, ["000001", "000002", "000004", "000005"])
+
+
+@pytest.mark.parametrize("workers", [0, 4])
+def test_selection_criteria_filter_by_apparent_size_and_bbox(tmp_path: Path, workers: int) -> None:
+    """Filter the same three labels by two different criteria."""
+    sizes_ = {"000001": 1.0, "000002": 20.0, "000003": 5.0}
+    boxes_ = {
+        "000001": (0.0, 0.0, 2.0, 2.0),
+        "000002": (0.0, 0.0, 10.0, 1.0),
+        "000003": (0.0, 0.0, 6.0, 8.0),
     }
-    dataset._load_img_from_file = lambda path: image_map[path]
+    _Write_pairs(tmp_path, "A", list(sizes_), sizes=sizes_, boxes=boxes_)
+    small_ = SamplesSelectionCriteria(max_apparent_size=10.0)
+    _Check_pairs(
+        FetchDatasetPaths("A", tmp_path, selection_criteria=small_, num_workers=workers),
+        ["000001", "000003"],
+    )
 
-    img0, _ = dataset[0]
-    img1, _ = dataset[1]
-    assert img0.shape == (1, 12, 12)
-    assert img1.shape == (1, 12, 12)
-
-    dataloader = DataLoader(dataset, batch_size=2, shuffle=False, num_workers=0)
-    batch_img, batch_lbl = next(iter(dataloader))
-    assert batch_img.shape == (2, 1, 12, 12)
-    assert batch_lbl.shape == (2, 1)
+    # Keep a box when at least one of its dimensions reaches the minimum.
+    large_ = SamplesSelectionCriteria(min_bbox_width_height=(4.0, 4.0))
+    _Check_pairs(
+        FetchDatasetPaths("A", tmp_path, selection_criteria=large_, num_workers=workers),
+        ["000002", "000003"],
+    )
 
 
-@pytest.mark.skipif(not dataset_classes_module.hasOpenCV, reason="OpenCV is required for cv2 backend tests.")
-def test_ImagesLabelsDatasetBase_rgba_to_grayscale(monkeypatch: pytest.MonkeyPatch):
-    dataset = _build_mocked_dataset(
-        monkeypatch=monkeypatch,
-        image_paths=["rgba.png"],
+@pytest.mark.parametrize("workers", [0, 4])
+def test_order_after_filtering_and_limiting(tmp_path: Path, workers: int) -> None:
+    """Stop at the requested number of accepted pairs, even for sparse matches."""
+    stems_ = [f"{i:06d}" for i in range(1, 801)]
+    sizes_ = {stem_: (1.0 if i % 3 == 0 else 5.0) for i, stem_ in enumerate(stems_)}
+    _Write_pairs(tmp_path, "A", stems_, sizes=sizes_)
+
+    # Every sample passes the larger limit. The smaller limit keeps one in three.
+    all_ = SamplesSelectionCriteria(max_apparent_size=10.0)
+    sparse_ = SamplesSelectionCriteria(max_apparent_size=1.0)
+    _Check_pairs(FetchDatasetPaths("A", tmp_path, 300, all_, workers), stems_[:300])
+    _Check_pairs(FetchDatasetPaths("A", tmp_path, 260, sparse_, workers), stems_[:780:3])
+
+
+@pytest.mark.parametrize("workers", [0, 4])
+def test_intensity_filter_keeps_bright_images_in_source_order(tmp_path: Path, workers: int) -> None:
+    """Keep the 160 uniformly bright images and their labels in source order."""
+    pytest.importorskip("cv2")
+    stems_ = [f"{i:06d}" for i in range(1, 321)]
+    bright_ = np.full((16, 16), 32, dtype=np.uint8)
+    dark_ = np.zeros_like(bright_)
+    pixels_ = {stem_: dark_ if i % 2 else bright_ for i, stem_ in enumerate(stems_)}
+    _Write_pairs(tmp_path, "A", stems_, pixels=pixels_)
+
+    # Run the filter through the dataset so its configured worker count reaches selection.
+    config_ = ImagesDatasetConfig(
+        "A", tmp_path, ("RANGE_TO_COM",), num_workers=workers, image_backend="cv2"
+    )
+    dataset_ = ImagesLabelsDatasetBase(
+        config_, selection_criteria=SamplesSelectionCriteria(min_Q75_intensity=10.0)
+    )
+    _Check_pairs(dataset_.dataset_paths_container, stems_[::2])
+    assert dataset_[159][1].tolist() == [3190.0]
+
+
+@pytest.mark.parametrize("workers", [0, 2])
+def test_mixed_channels_and_labels_in_one_batch(tmp_path: Path, workers: int) -> None:
+    """Load grayscale, RGB and RGBA pixels together and keep each three-value label."""
+    pytest.importorskip("cv2")
+    pixels_ = {
+        "000001": np.full((4, 4), 35, dtype=np.uint8),
+        "000002": np.full((4, 4, 3), [255, 0, 0], dtype=np.uint8),
+        "000003": np.full((4, 4, 4), [0, 255, 0, 128], dtype=np.uint8),
+    }
+    _Write_pairs(tmp_path, "A", list(pixels_), pixels=pixels_)
+    config_ = ImagesDatasetConfig(
+        "A",
+        tmp_path,
+        ("CENTRE_OF_FIGURE", "RANGE_TO_COM"),
+        image_backend="cv2",
+        intensity_scaling_mode="none",
         convert_rgb_to_grayscale=True,
-        image_backend="cv2",
     )
-    dataset._load_img_from_file = lambda _path: np.random.randint(
-        0, 255, (10, 10, 4), dtype=np.uint8
-    )
+    dataset_ = ImagesLabelsDatasetBase(config_)
+    loader_ = DataLoader(dataset_, batch_size=3, shuffle=False, num_workers=workers)
+    try:
+        images_, labels_ = next(iter(loader_))
+    except PermissionError as exc:
+        if not workers:
+            raise
+        pytest.skip(f"Multiprocessing semaphores unavailable: {exc}")
 
-    img, _ = dataset[0]
-    assert img.shape == (1, 10, 10)
-
-
-@pytest.mark.skipif(not dataset_classes_module.hasOpenCV, reason="OpenCV is required for cv2 backend tests.")
-def test_ImagesLabelsDatasetBase_unsupported_channels_raise(monkeypatch: pytest.MonkeyPatch):
-    dataset = _build_mocked_dataset(
-        monkeypatch=monkeypatch,
-        image_paths=["bad_channels.png"],
-        convert_rgb_to_grayscale=True,
-        image_backend="cv2",
-    )
-    dataset._load_img_from_file = lambda _path: np.random.randint(
-        0, 255, (10, 10, 5), dtype=np.uint8
-    )
-
-    with pytest.raises(ValueError, match="Unsupported image shape for grayscale conversion"):
-        _ = dataset[0]
+    # OpenCV uses luminance coefficients 0.299 for red and 0.587 for green.
+    assert images_.shape == (3, 1, 4, 4)
+    assert images_[:, 0, 0, 0].tolist() == [35, 76, 150]
+    assert labels_.tolist() == [[1, 2, 10], [2, 2, 20], [3, 2, 30]]
 
 
-@pytest.mark.skipif(not dataset_classes_module.hasOpenCV, reason="OpenCV is required for cv2 backend tests.")
-def test_ImagesLabelsDatasetBase_disabled_conversion_keeps_rgb(monkeypatch: pytest.MonkeyPatch):
-    dataset = _build_mocked_dataset(
-        monkeypatch=monkeypatch,
-        image_paths=["rgb.png"],
-        convert_rgb_to_grayscale=False,
-        image_backend="cv2",
-    )
-    dataset._load_img_from_file = lambda _path: np.random.randint(
-        0, 255, (16, 16, 3), dtype=np.uint8
-    )
+@pytest.mark.parametrize("backend", ["pil", "cv2"])
+def test_backends_read_colour_order_and_luminance(tmp_path: Path, backend: Literal["pil", "cv2"]) -> None:
+    """Read the same red PNG in the backend's color order and as a luminance image."""
+    if backend == "cv2":
+        pytest.importorskip("cv2")
+    red_ = np.full((4, 4, 3), [255, 0, 0], dtype=np.uint8)
+    _Write_pairs(tmp_path, "red", ["000001"], pixels={"000001": red_})
 
-    img, _ = dataset[0]
-    assert img.shape == (3, 16, 16)
-
-
-@pytest.mark.skipif(not dataset_classes_module.hasOpenCV, reason="OpenCV is required for multiprocessing cv2 test.")
-def test_ImagesLabelsDatasetBase_worker_collate_with_mixed_inputs():
-    import cv2
-
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        dataset_name = "dataset_mixed_inputs"
-        images_dir = Path(tmp_dir) / dataset_name / "images"
-        labels_dir = Path(tmp_dir) / dataset_name / "labels"
-        images_dir.mkdir(parents=True, exist_ok=True)
-        labels_dir.mkdir(parents=True, exist_ok=True)
-
-        gray_img = np.random.randint(0, 255, (20, 20), dtype=np.uint8)
-        rgb_img = np.random.randint(0, 255, (20, 20, 3), dtype=np.uint8)
-        cv2.imwrite(str(images_dir / "000001.png"), gray_img)
-        cv2.imwrite(str(images_dir / "000002.png"), rgb_img)
-
-        LabelsContainer().save_to_yaml(str(labels_dir / "000001.yml"))
-        LabelsContainer().save_to_yaml(str(labels_dir / "000002.yml"))
-
-        dset_cfg = ImagesDatasetConfig(
-            dataset_names_list=dataset_name,
-            datasets_root_folder=(tmp_dir,),
-            lbl_vector_data_keys=(PTAF_Datakey.PHASE_ANGLE,),
-            image_backend="cv2",
+    # Preserve RGB for Pillow and BGR for OpenCV. Both yield the same luminance.
+    color_ = [255, 0, 0] if backend == "pil" else [0, 0, 255]
+    for grayscale_, expected_ in ((False, color_), (True, [76])):
+        config_ = ImagesDatasetConfig(
+            "red",
+            tmp_path,
+            ("RANGE_TO_COM",),
+            image_backend=backend,
             intensity_scaling_mode="none",
-            convert_rgb_to_grayscale=True,
+            convert_rgb_to_grayscale=grayscale_,
+            load_as_tensor=True,
         )
-        dataset = ImagesLabelsDatasetBase(dset_cfg=dset_cfg)
-        dataloader = DataLoader(dataset, batch_size=2,
-                                shuffle=False, num_workers=2)
+        image_, _ = ImagesLabelsDatasetBase(config_)[0]
+        assert image_.shape == (len(expected_), 4, 4)
+        assert image_[:, 0, 0].tolist() == expected_
 
-        try:
-            batch_img, batch_lbl = next(iter(dataloader))
-        except PermissionError as exc:
-            pytest.skip(
-                f"Multiprocessing semaphores are not available in this execution environment: {exc}"
-            )
-        assert batch_img.shape == (2, 1, 20, 20)
-        assert batch_lbl.shape == (2, 1)
-            
 
-# %% MANUAL CALLS for debugging
+def test_pillow_decodes_palette_values_and_retains_grayscale_precision(tmp_path: Path) -> None:
+    """Check a palette entry with transparency and a gray sample outside the 8-bit range."""
+    _Write_pairs(tmp_path, "pixels", ["000001"])
+    path_ = tmp_path / "pixels" / "images" / "000001.png"
+    config_ = ImagesDatasetConfig(
+        "pixels", tmp_path, ("RANGE_TO_COM",), image_backend="pil",
+        intensity_scaling_mode="none", convert_rgb_to_grayscale=False, load_as_tensor=True,
+    )
 
-if __name__ == "__main__":
-    #pytest.main([__file__])
-    ##test_ImagesDatasetConfig()
-    #test_ImagesLabelsDatasetBase()
-    pass
+    # Palette index one selects red with an alpha of 64.
+    palette_ = Image.new("P", (4, 4), 1)
+    palette_.putpalette([0, 0, 0, 255, 0, 0])
+    palette_.save(path_, transparency=bytes([0, 64]))
+    image_, _ = ImagesLabelsDatasetBase(config_)[0]
+    assert image_[:, 0, 0].tolist() == [255, 0, 0, 64]
+
+    # A grayscale conversion must leave an existing 16-bit pixel unchanged.
+    Image.fromarray(np.full((4, 4), 1000, dtype=np.uint16)).save(path_)
+    config_.convert_rgb_to_grayscale = True
+    image_, _ = ImagesLabelsDatasetBase(config_)[0]
+    assert image_.dtype == torch.uint16 and image_[0, 0, 0].item() == 1000
+
+
+def test_five_channel_image_raises_before_grayscale_conversion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reject a decoded five-channel image before grayscale conversion."""
+    cv2_ = pytest.importorskip("cv2")
+    _Write_pairs(tmp_path, "A", ["000001"])
+
+    # Simulate the invalid decoder output that a PNG cannot store.
+    monkeypatch.setattr(cv2_, "imread", lambda path, flags: np.zeros((4, 4, 5), dtype=np.uint8))
+    config_ = ImagesDatasetConfig(
+        "A", tmp_path, ("RANGE_TO_COM",), image_backend="cv2", convert_rgb_to_grayscale=True
+    )
+    with pytest.raises(ValueError, match="Unsupported image shape for grayscale conversion"):
+        ImagesLabelsDatasetBase(config_)[0]
+
+
+def test_intensity_scaling_of_known_pixels(tmp_path: Path) -> None:
+    """Scale known pixels, rejecting inconsistent options before returning a sample."""
+    keys_ = (PTAF_Datakey.RANGE_TO_COM,)
+    pixels_ = np.array([[0, 2], [4, 6]], dtype=np.uint8)
+    _Write_pairs(tmp_path, "A", ["000001"], pixels={"000001": pixels_})
+    scaled_ = ImagesDatasetConfig(
+        "A",
+        tmp_path,
+        keys_,
+        image_backend="pil",
+        intensity_scaling_mode="custom",
+        intensity_scale_value=0.5,
+    )
+    image_, _ = ImagesLabelsDatasetBase(scaled_)[0]
+    assert image_.tolist() == [[[0, 1], [2, 3]]]
+
+    # Validate the option combination at construction and the required scale on use.
+    with pytest.raises(ValueError, match="Unsupported intensity scaling mode"):
+        ImagesDatasetConfig("A", tmp_path, keys_, intensity_scaling_mode="bad")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="intensity_scale_value must be None"):
+        ImagesDatasetConfig(
+            "A", tmp_path, keys_, intensity_scaling_mode="dtype", intensity_scale_value=0.5
+        )
+    missing_ = ImagesDatasetConfig(
+        "A",
+        tmp_path,
+        keys_,
+        image_backend="pil",
+        intensity_scaling_mode="custom",
+        intensity_scale_value=None,
+    )
+    with pytest.raises(ValueError, match="intensity_scale_value must be set"):
+        ImagesLabelsDatasetBase(missing_)[0]
+
+
+@pytest.mark.parametrize("as_tensor", [False, True])
+def test_cached_dataset_returns_normalized_grayscale_with_channel_axis(as_tensor: bool) -> None:
+    """Read normalized uint8 images with a channel axis from either cache format."""
+    images_ = np.array([[[0, 255]], [[255, 0]]], dtype=np.uint8)
+    labels_ = np.array([[4.0], [8.0]], dtype=np.float32)
+    pairs_ = ImagesLabelsContainer(
+        torch.from_numpy(images_) if as_tensor else images_,
+        torch.from_numpy(labels_) if as_tensor else labels_,
+    )
+
+    # Check the returned values after normalization and after the caller's transform.
+    cached_ = ImagesLabelsCachedDataset(pairs_)
+    assert len(cached_) == 2
+    image_, label_ = cached_[0]
+    assert image_.dtype == torch.float32
+    assert image_.tolist() == [[[0, 1]]]
+    assert label_.tolist() == [4.0]
+    transformed_ = ImagesLabelsCachedDataset(pairs_, transforms=torch.neg)
+    assert transformed_[1][0].tolist() == [[[-1, 0]]]
+
+
+def test_cached_dataset_rejects_missing_or_unpaired_inputs() -> None:
+    """Reject missing, unsupported or unpaired inputs."""
+    with pytest.raises(TypeError, match="ImagesLabelsContainer"):
+        ImagesLabelsCachedDataset(images_labels="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="must be provided"):
+        ImagesLabelsCachedDataset(images_labels=None)
+    with pytest.raises(NotImplementedError, match="Loading from paths"):
+        ImagesLabelsCachedDataset(images_path="images", labels_path="labels")
+    with pytest.raises(ValueError, match="alignment"):
+        ImagesLabelsCachedDataset(ImagesLabelsContainer(torch.zeros(10, 4, 4), torch.zeros(8, 5)))

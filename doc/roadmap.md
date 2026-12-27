@@ -1,12 +1,19 @@
 # Development roadmap
 
-This page lists what the development setup already provides and the work that is still open. The open items were
-last checked against the code on 2026-12-10. The design notes in `doc/developments/` hold the larger plans: the
-training engine rework (with the open items of the legacy trainer), the research extensions of the engine, and the
-ESA and image sequence loaders.
+This page lists what is in place and the open work. The plans in `doc/developments/`
+record earlier designs and research proposals. For the current trainer, see
+[training and monitoring](training_monitoring.md) and
+[training steps, stages and recovery](training_engine.md).
 
 ## In place
 
+- One training loop serves the manager, stage plans and standalone evaluation.
+  The tests cover full and truncated BPTT and restart at an epoch boundary.
+  `example_ClassificationCIFAR10.py --pretrained` shows fine-tuning.
+- Image transforms accept NumPy and tensor inputs, with optional masks and
+  keypoints. The model filters and soft binarization use the same RGB weights.
+  Rotation and translation have separate probabilities. `random_apply_photometric`
+  keeps intensity, optics and sensor effects in order.
 - Sphinx documentation with the PyData theme and generated API pages, published on GitHub Pages. The site has one
   build of `main` (`stable`), one of `develop` (`dev`) and one per tagged release, with a version switcher.
 - Test markers `slow`, `gpu`, `visual`, `integration` and `export`. The first three run only with their opt-in
@@ -36,7 +43,7 @@ These modules have no tests yet, or only a few:
 - `api/mlflow/mlflow_api.py`: only `StartMLflowUI` has a test.
 - `api/tcp/tcp_socket_server.py` and `api/tcp/tcp_torchModel_eval.py`.
 - `datasets/AugmentationsBaseClasses.py` and the modules in `datasets/noise_models/`.
-- `hparams_optim/optuna_auxiliary.py` and `hparams_optim/seedNewOptunaStudy.py`.
+- `hparams_optim/OptunaStudyAnalyzer.py`, especially the optional Plotly figures.
 - `model_building/backbones/spatial_features_operators.py`.
 - `optimization/lossFunctionsClasses.py`.
 - `programs/profile_and_export_model.py`.
@@ -51,11 +58,6 @@ These items are marked as TODO or not implemented in the code, or were found in 
 ### Datasets and augmentations
 
 - `DataloaderIndex` should also accept datasets, not only data loaders.
-- `DataloaderIndex` drops the collate function, the sampler and other loader options when it splits a dataset. It
-  also drops a given test loader.
-- `ImageAugmentationsHelper` should accept NumPy inputs and batches without keypoints.
-- `ImageAugmentationsHelper` and `build_kornia_augs` apply shifts with the rotation probability. A shift-only
-  setting does nothing.
 - `AugmentationsManager` should support augmentations of image sequences.
 - `SamplesSelectionCriteria.is_valid_img_lbl` and loading `ImagesLabelsCachedDataset` from file paths are not
   implemented.
@@ -64,54 +66,29 @@ These items are marked as TODO or not implemented in the code, or were found in 
   label separately, so random paired transforms do not match.
 - `FetchDatasetPaths` ignores `images_folder_name` and `labels_folder_name`. No code reads
   `binary_masks_folder_name`.
-- Image loading does not handle RGBA images.
 - `BaseLabelsContainer.from_dict` without YAML aliases sets missing fields to `None` instead of their defaults.
 - `LabelsContainer.get_labels` fails for string keys.
 - `TupledImagesLabelsCachedDataset` returns a tuple element instead of one sample. Fix or remove it.
 - `LoadDatasetToMem` fails when every sample is rejected.
-- `NormalizeDataMatrix` returns NumPy arrays for tensor inputs in two of its modes.
-- `RandomSoftBinarizeImage` turns RGB images into one channel. `RandomGaussianNoiseVariableSigma` returns float32
-  for half-precision inputs.
-- The camera error models in `FrameCameraErrorModels` cannot be built, and `RandomConvertTextureToShadingLaw`
-  returns `None`. Finish or remove them.
+- The separate camera component prototypes in `FrameCameraErrorModels` are incomplete.
+  `ImagesAugsModule` uses the working image pipeline. `RandomConvertTextureToShadingLaw` returns `None`.
 - Add a batched generator of bounding-box labels from binary masks.
 
 ### Model building
 
-- `AutoForgeModule.save()` and `load()`, `ModelAssembler.forward()` and `ModelAutoBuilder.build()` are not implemented.
+- `ModelAutoBuilder.build()` is not implemented.
 - `ResNetConfig` has no registered builder.
-- `MultiHeadAdapter` sets attributes before `nn.Module.__init__` runs. Fix or remove it.
-- `DropoutEnsemblingNetworkWrapper` leaves the model in train mode after ensembling.
-- `EfficientNetBackbone` leaves its added layers on the default device and ignores `remove_classifier`.
+- `EfficientNetBackbone` ignores `remove_classifier`.
   `EfficientNetConfig` lists the variants b1 to b6, but only b0 works.
-- `ScalerAdapter` does not store its config, uses the variance as the z-score scale and passes positional arguments
-  to `MinMaxScaler`.
-- `ImageMaskFilterAdapter` ignores the absolute threshold mask. Without a mask, it writes the filter outputs to the
-  wrong channels.
-- `ResizeCopyChannelsAdapter` cannot reduce the number of channels. It should reject channel counts it cannot
-  produce.
-- `ConvertToLuminance` uses the tensor rank as the channel count. `LaplacianOfGaussian` ignores `sigma` when Kornia
-  is installed.
-- `CustomAdaptiveMaxPool2d` resizes the input when the sizes do not divide. Document this or rename the class.
-- The layer-norm and 1-D instance-norm options of the block factory normalize the wrong axes.
-- `FullyConnectedBlocksStack` ignores `init_method`. `FullyConnectedResidualBlockStack` does not check that both
-  skip index lists have the same length.
-- `ModelMutator` drops the device, dtype and affine settings when it replaces BatchNorm layers, and rejects prime
-  channel counts.
+- `OnnxAdaptiveMaxPool2d` resizes the input when the sizes do not divide, unlike `nn.AdaptiveMaxPool2d`.
+  Decide whether it should reject such sizes.
 
 ### Losses, evaluation and monitoring
 
-- `CustomLossFcn` uses attributes it never sets. Make it an abstract base class for losses, or remove it.
-- `ModelEvaluator` rebuilds the loader it receives and loses its sampler and collate function.
-- With an augmentation module, `ModelEvaluator` scales the targets and the residuals twice.
-- `ModelEvaluator` should also evaluate scikit-learn and XGBoost models.
-- `ModelHparamsOptimizer` is a stub and `HyperParamOptimManager` is partial. Finish them with a default search
-  space, or remove them.
-- `MlflowRunLogger` logs through the global MLflow state, not through its own tracking URI.
-- The run loggers drop 0-dim tensor metrics.
-- `monitoring/run_loggers.py` imports MLflow and TensorBoard when it loads, so using one logger loads both.
-- `CompositeRunLogger` stops at the first backend that raises. It should call every backend and report the
-  failures.
+- Compare several models on the same samples in one plot. `ModelEvaluator` currently reports
+  one regressor at a time. Support for scikit-learn and XGBoost is also open.
+- `GetOptunaStudy` and Optuna's history, importance and timeline plots are available.
+  Decide which further study comparisons belong in PTAF.
 - The run loggers print warnings with ANSI color codes. Use `warnings` or `logging` instead.
 - `KillTensorboard` stops every TensorBoard process, not only the one it started.
 - `Plot2DlossLandscape` does not restore the weights after an error, divides by zero norms and blocks on
@@ -127,7 +104,7 @@ These items are marked as TODO or not implemented in the code, or were found in 
 - `torch_to_numpy` and `numpy_to_torch` fail for dtypes of the other library.
 - `hdf5_to_json_yml` keeps HDF5 strings as bytes, so writing the JSON file fails.
 - `ConfigArgumentParser` ignores CLI values when a YAML file is given and skips the required-argument checks. It
-  should apply the defaults, then the file, then the CLI values. Remove the unused `StopParsingAction`.
+  should apply the defaults, then the file, then the CLI values.
 - The `utils/rename_images.py` script does not sort the files, fails on an empty folder, adds a second dot to the
   names, does not create the output folder and does not check for name collisions.
 - `GetDeviceMulti` and `Wait_for_gpu_memory` prompt on stdin and call `sys.exit` when NVML is missing. They should
@@ -140,27 +117,19 @@ These items are marked as TODO or not implemented in the code, or were found in 
 
 - The TCP server reads partial frames, trusts the message length and tensor shape sent by the client, has no
   timeout and accepts an unauthenticated shutdown message. Define a framed protocol with size limits first.
-- `ModelHandlerONNx` passes a tuple input to the exporter as one argument. It should pass the items as separate
-  model arguments.
+- Support an explicit choice of argument unpacking in `OnnxModelHandler`. It currently treats a tuple
+  as one argument. Use `ModelExportBundle` for separate positional arguments.
 - Pin or test the compatible versions of torch and onnxscript.
-- `LoadModel` loads with `weights_only=False`, and the default save mode writes a full pickle. Load state dicts with
-  `weights_only=True`, and require an explicit option for full pickles.
-- `LoadModel` prompts on stdin and calls `sys.exit(0)` when keys are missing or unexpected. It should raise.
 - `TensorrtRuntimeApi` shares one execution context between calls without a lock, and sets the CUDA device after
   it creates the engine and the context.
 - `TRTengineExporter` enables INT8 without calibration data or a Q/DQ model.
-- `TorchModelMATLABwrapper` fails with the default `loading_mode=None`, passes `loadAsTraced` to `LoadModel`, does
-  not accept a model path, does not convert float32 arrays and returns error text instead of raising.
 - `CTorchModelWrapper.m` contains local paths of one machine.
-- The profile program imports `onnx2pytorch` when it loads, so `--help` fails without that package.
 
 ### Packaging and documentation
 
-- The wheel contains the `.deprecated` folders, `datasets/.experimental.py`, the `TODO` files of the package,
-  `utils/pytest_test.py`, `utils/test_fixtures` and `optimization/sessionConfig.yaml`. Exclude them and check the
-  wheel contents against a list.
-- Some library modules contain test functions, for example `api/tcp/tcpServerPy.py` and `api/mlflow/mlflow_api.py`.
-  Move them to `tests/`.
+- The wheel contains the `.deprecated` folders, `datasets/.experimental.py`, the `TODO` files of the package and
+  `utils/test_fixtures`. Exclude them and check the wheel contents against a list.
+- Move the remaining test functions in `api/tcp/tcpServerPy.py` to `tests/`.
 - Declare h5py, OpenCV, psutil and onnx2pytorch as dependencies or extras. Move pytest and mypy from the core
   dependencies to the `test` extra.
 - `environment.yml` pins an older torch than `pyproject.toml` and has an absolute `prefix`. Align it.

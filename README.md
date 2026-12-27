@@ -2,7 +2,7 @@
 
 pyTorchAutoForge (PTAF) is a Python library for developing neural networks with
 [PyTorch](https://pytorch.org/), from building the model to deploying it. It collects the parts that
-most projects rewrite: configurable network blocks, dataset and label readers, a training loop with
+most projects rewrite: configurable network blocks, dataset and label readers, a trainer with
 [MLflow](https://mlflow.org/) logging, [Optuna](https://optuna.org/) studies, evaluation and
 explanation tools, and export to ONNX and TensorRT. PTAF aims to run on the Jetson Orin Nano with
 JetPack 6.1, so deployment paths stay compatible with ONNX and embedded targets.
@@ -18,9 +18,9 @@ PTAF is split into subpackages. Each one has a guide in the documentation.
 | --- | --- |
 | `model_building` | convolutional and fully connected blocks, template networks, regression heads, pretrained backbones with input adapters, pooling layers that export to ONNX |
 | `datasets` | image datasets read from disk, YAML and JSON label files, image augmentations, error models for label vectors |
-| `optimization` | the training loop `ModelTrainingManager`, its configuration, custom losses |
+| `optimization` | `ModelTrainingManager`, `TrainingStep` to combine supervised, self-supervised and distillation losses on one forward pass, training stages, recovery checkpoints, the `TrainingEngine` methods `train_epoch` and `evaluate`, and custom losses |
 | `monitoring` | run loggers for MLflow and TensorBoard |
-| `hparams_optim` | helpers to create, load and plot Optuna studies |
+| `hparams_optim` | helpers to load and plot Optuna studies |
 | `evaluation` | evaluation statistics, result plots, profiling, explanations with SHAP, Captum and shapiq |
 | `api` | saving and loading models, ONNX and TensorRT export and inference, MATLAB and TCP interfaces |
 | `classical_ml` | XGBoost regressors for tabular data, PySR symbolic regression |
@@ -125,12 +125,12 @@ from pyTorchAutoForge.model_building import (
 # 8 features.
 backbone_ = TemplateConvNet2d(
     TemplateConvNet2dConfig(
-        num_input_channels=1,
+        in_channels=1,
         kernel_sizes=[3, 3],
         out_channels_sizes=[8, 16],
         pool_kernel_sizes=2,
         activ_type="relu",
-        linear_output_layer_size=8,
+        head_out_features=8,
     )
 )
 heads_ = MultiHeadRegressor(
@@ -181,8 +181,7 @@ disk, augmentations, and error models for label vectors.
 
 ### Train a model
 
-Train a linear model on data made from known weights `[1, -2, 0.5]` and bias `0.3`, and check that the
-training recovers them.
+Fit a linear model to targets made from known weights, then print the fitted weights.
 
 ```python
 from tempfile import TemporaryDirectory
@@ -197,23 +196,28 @@ from pyTorchAutoForge.optimization import (
     TaskType,
 )
 
+# Make the targets from weights [1, -2, 0.5] and bias 0.3, so that the result
+# can be checked.
 torch.manual_seed(0)
 features_ = torch.randn(256, 3)
 targets_ = features_ @ torch.tensor([[1.0], [-2.0], [0.5]]) + 0.3
 train_loader_ = DataLoader(
-    TensorDataset(features_[:192], targets_[:192]), batch_size=32, shuffle=True
+    TensorDataset(features_[:192], targets_[:192]),
+    batch_size=32,
+    shuffle=True,
 )
 valid_loader_ = DataLoader(
-    TensorDataset(features_[192:], targets_[192:]), batch_size=32
+    TensorDataset(features_[192:], targets_[192:]),
+    batch_size=32,
 )
 
 with TemporaryDirectory() as tmp_dir_:
-    # MLflow logging is on by default. Turn it off for this example.
+    # Keep this example local to the temporary directory.
     config_ = ModelTrainingManagerConfig(
         tasktype=TaskType.REGRESSION,
         batch_size=32,
-        num_of_epochs=20,
-        initial_lr=0.05,
+        epochs=20,
+        learning_rate=0.05,
         optimizer=torch.optim.Adam,
         mlflow_logging=False,
         device="cpu",
@@ -221,25 +225,33 @@ with TemporaryDirectory() as tmp_dir_:
     )
     trainer_ = ModelTrainingManager(
         model=torch.nn.Linear(3, 1),
-        lossFcn=torch.nn.MSELoss(),
+        loss_fn=torch.nn.MSELoss(),
         config=config_,
-        dataLoaderIndex=DataloaderIndex(train_loader_, valid_loader_),
+        dataloader_index=DataloaderIndex(train_loader_, valid_loader_),
     )
-    best_model_ = trainer_.trainAndValidate()
+    best_model_ = trainer_.fit()
 
-print(
-    [round(value_, 2) for value_ in best_model_.weight.flatten().tolist()],
-    round(best_model_.bias.item(), 2),
-)
+    print(
+        [round(value_, 2) for value_ in best_model_.weight.flatten().tolist()],
+        round(best_model_.bias.item(), 2),
+    )
+    print(trainer_.result.model_path.name)
 ```
+
+After the per-epoch summaries the script prints the fitted parameters and the file name.
 
 ```text
 [1.0, -2.0, 0.5] 0.3
+model.pth
 ```
 
-The trainer prints its progress for each epoch before this line. More in
-[Training and monitoring](https://petercalifano.github.io/pyTorchAutoForge/dev/training_monitoring.html):
-the configuration fields, MLflow logging, and the run loggers.
+To learn from several signals at once, such as labels and an input reconstruction, build a
+`TrainingStep` with one loss term per signal. Pass it as `training_step=` and set `loss_fn=None`.
+[`example_TrainingStepMixedLosses.py`](https://github.com/PeterCalifano/pyTorchAutoForge/tree/HEAD/examples/example_TrainingStepMixedLosses.py)
+shows a complete run.
+
+More in [Training and monitoring](https://petercalifano.github.io/pyTorchAutoForge/dev/training_monitoring.html):
+training stages, fine-tuning, Optuna and run logging.
 
 ### Evaluate a model
 
@@ -279,10 +291,10 @@ with TemporaryDirectory() as tmp_dir_:
     evaluator_ = ModelEvaluator(
         Offset(), torch.nn.MSELoss(), loader_, plotter_, device="cpu"
     )
-    stats_ = evaluator_.evaluateRegressor()
-    evaluator_.makeOutputPlots()
+    stats_ = evaluator_.evaluate()
+    evaluator_.plot_results()
 
-    print(stats_["mean_prediction_err"].round(3), stats_["num_samples"])
+    print(stats_.statistics["mean_prediction_err"].round(3), stats_.num_samples)
     print(sorted(path_.name for path_ in Path(plotter_.output_folder).iterdir()))
 ```
 
@@ -291,6 +303,8 @@ with TemporaryDirectory() as tmp_dir_:
 ['eval_stats.json', 'prediction_errors_all_components.png']
 ```
 
+`evaluate()` returns a `RegressionReport`. Before these lines it prints the output folder and a table
+of the statistics.
 More in [Evaluation](https://petercalifano.github.io/pyTorchAutoForge/dev/evaluation.html): result plots
 and profiling.
 
@@ -334,7 +348,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import torch
 
-from pyTorchAutoForge.api.onnx import ModelHandlerONNx, OnnxRuntimeApi
+from pyTorchAutoForge.api.onnx import OnnxModelHandler, OnnxRuntimeApi
 
 torch.manual_seed(0)
 model_ = torch.nn.Sequential(
@@ -346,12 +360,12 @@ inputs_ = torch.randn(4, 3)
 
 with TemporaryDirectory() as tmp_dir_:
     # Export with one sample. The batch dimension stays dynamic.
-    handler_ = ModelHandlerONNx(
+    handler_ = OnnxModelHandler(
         model_,
         dummy_input_sample=inputs_[:1],
         onnx_export_path=str(Path(tmp_dir_) / "mlp.onnx"),
     )
-    onnx_path_ = handler_.export_onnx(backend="legacy")
+    onnx_path_ = handler_.export_onnx(backend="torchscript")
 
     # Run 4 samples with ONNX Runtime and compare with PyTorch.
     outputs_ = OnnxRuntimeApi(onnx_filepath=onnx_path_).forward(inputs_)
@@ -435,7 +449,15 @@ More in [Utilities](https://petercalifano.github.io/pyTorchAutoForge/dev/utiliti
 selection rules and timing helpers.
 
 The [`examples/`](https://github.com/PeterCalifano/pyTorchAutoForge/tree/HEAD/examples) folder has
-longer scripts, such as training a regression model in `example_RegressionSupervised.py`.
+longer scripts, such as training a regression model in `example_RegressionSupervised.py` and
+combining three losses in one training step in `example_TrainingStepMixedLosses.py`.
+[Getting started](https://petercalifano.github.io/pyTorchAutoForge/dev/getting_started.html#example-scripts)
+lists them.
+
+The [training guide](https://petercalifano.github.io/pyTorchAutoForge/dev/training_engine.html) covers
+training steps that combine loss terms, training stages, model files and recovery checkpoints. The
+[model building guide](https://petercalifano.github.io/pyTorchAutoForge/dev/model_building.html) covers
+2D convolution blocks and bilinear sampling with valid masks.
 
 ## Run the tests
 

@@ -1,186 +1,129 @@
-from pickle import NONE
-from pyTorchAutoForge.utils.utils import GetDevice
-from pyTorchAutoForge.model_building.modelBuildingBlocks import AutoForgeModule
-from pyTorchAutoForge.api.torch import LoadModel
-import numpy as np
-import torch, os
-from torch import nn
+"""Evaluate a PyTorch model from MATLAB using a NumPy array for each call."""
+
+from __future__ import annotations
+
 from dataclasses import dataclass
+from pathlib import Path
 
-@dataclass 
-class MatlabWrapperConfig():
-    # Default wrapper configuration
-    DEBUG_MODE: bool = False
-    device : torch.device | str | None = None
-    input_shape_validation: list | None = None # None for no validation
-    loading_mode: str | None = None # 'traced', 'state_dict', None
-    trained_model_path: str | None = None
-    
+import numpy as np
+import torch
+from numpy.typing import NDArray
+from torch import nn
 
-# %% MATLAB wrapper class for Torch models evaluation - 11-06-2024 # TODO: update class
-class TorchModelMATLABwrapper():
-    '''Class to wrap a trained PyTorch model for evaluation in MATLAB'''
-    def __init__(self, trainedModel: str | nn.Module | AutoForgeModule, 
-                 wrapperConfig: MatlabWrapperConfig = MatlabWrapperConfig(),
-                 modelArch: nn.Module | None = None) -> None:
-        
-        '''Constructor for TorchModelMATLABwrapper'''
+from pyTorchAutoForge.api.torch import AutoForgeModuleSaveMode, LoadModel
+from pyTorchAutoForge.api.torch.torchModulesIO import _Set_evaluation_mode
+from pyTorchAutoForge.utils.conversion_utils import numpy_to_torch, numpy_types
+from pyTorchAutoForge.utils.utils import GetDevice
 
-        if wrapperConfig == MatlabWrapperConfig():
-            print('Using default wrapper configuration...')
 
-        # Initialize using configuration class
-        self.DEBUG_MODE = wrapperConfig.DEBUG_MODE
-        self.device = wrapperConfig.device if wrapperConfig.device is not None else GetDevice()
-        self.enable_warning = True # To disable warning for batch size
-        self.input_shape_validation = wrapperConfig.input_shape_validation
-        self.loading_mode = wrapperConfig.loading_mode
-        self.trained_model_path = wrapperConfig.trained_model_path
+@dataclass
+class MatlabWrapperConfig:
+    """Choose the model format and device for a MATLAB inference session.
 
-        # Define flag for model loading mode
-        traced_loading = True if self.loading_mode.lower() == 'traced' else False
-        
-        # Check modelArch is provided if state_dict loading mode is selected
-        #if self.loading_mode.lower() == 'state_dict' and modelArch is None:
-        #    raise ValueError(
-        #        'Model architecture must be provided for state_dict loading mode. Please provide modelArch as nn.Module or callable function with modelArch as output.')
+    Attributes:
+        verbose: Print input dimensions and predictions.
+        device: PyTorch device for inference.
+        input_shape: Optional complete input shape, including batch.
+        save_mode: Explicit file format. Leave unset for a live module.
+        trained_model_path: Path to weights when passing an architecture as the first argument.
+    """
 
-        if isinstance(trainedModel, (nn.Module, AutoForgeModule)) and self.loading_mode is None:
-            self.trainedModel = trainedModel # Assume model is already loaded and provided
+    verbose: bool = False
+    device: torch.device | str | None = None
+    input_shape: list[int] | None = None
+    save_mode: AutoForgeModuleSaveMode | str | None = None
+    trained_model_path: str | Path | None = None
 
-        elif isinstance(trainedModel, (nn.Module, AutoForgeModule)) and self.loading_mode == 'traced':
-            self.trainedModel = LoadModel(
-                None, self.trained_model_path, loadAsTraced=traced_loading).to(self.device)
 
-        elif isinstance(trainedModel, (nn.Module, AutoForgeModule)) and self.loading_mode == 'state_dict':
-            self.trainedModel = LoadModel(
-                trainedModel, self.trained_model_path, loadAsTraced=traced_loading).to(self.device)
+class TorchModelMATLABwrapper:
+    """Load a single-input model once and run inference on successive arrays."""
+
+    def __init__(
+        self,
+        model: str | Path | nn.Module,
+        config: MatlabWrapperConfig | None = None,
+        model_architecture: nn.Module | None = None,
+    ) -> None:
+        """Bind a live model, a graph, or an architecture and a weights file.
+
+        Args:
+            model: Module or explicit file path.
+            config: Format, device and optional shape check.
+            model_architecture: Architecture to receive weights when passing a file path.
+
+        Raises:
+            ValueError: If the model or format is missing or specified twice.
+        """
+        config_ = config or MatlabWrapperConfig()
+        self.verbose = config_.verbose
+        self.device = config_.device if config_.device is not None else GetDevice()
+        self.input_shape = config_.input_shape
+        self.save_mode = (
+            None if config_.save_mode is None else AutoForgeModuleSaveMode(config_.save_mode)
+        )
+
+        # Accept the path in either the MATLAB call or its configuration, only once.
+        model_: nn.Module | None
+        if isinstance(model, nn.Module):
+            if model_architecture is not None:
+                raise ValueError("Pass the architecture as model or model_architecture only once.")
+            model_ = model
+            self.trained_model_path = config_.trained_model_path
         else:
-            raise ValueError(
-                'Invalid input for trainedModel, trained_model_path and loading_mode or invalid combination. Please provide a valid model path or nn.Module object.')
-        
-        (self.trainedModel).eval()
+            if config_.trained_model_path is not None:
+                raise ValueError("Pass the model path either directly or in the configuration.")
+            model_ = model_architecture
+            self.trained_model_path = model
 
-        # Print model data
-        if self.DEBUG_MODE:
-            print("The following model has been loaded and will be used in forward() call: \n", self.trainedModel)
+        # Use the same verified file reader as training and profiling.
+        if self.save_mode is None:
+            if self.trained_model_path is not None or model_ is None:
+                raise ValueError("Specify save_mode for a model file.")
+        else:
+            if self.trained_model_path is None:
+                raise ValueError("Specify the path of the model file.")
+            model_ = LoadModel(
+                model_, self.trained_model_path, self.save_mode, map_location=self.device,
+            )
 
+        # Exported programs keep the evaluation mode selected at export time.
+        self.trainedModel = model_.to(self.device)
+        _Set_evaluation_mode(self.trainedModel)
 
-    def forward(self, inputSample: np.ndarray | torch.Tensor, numBatches: int | None = None, inputShape: list[int] | None = None) -> np.ndarray:
-        '''Forward method to perform inference on N sample input using loaded trainedModel. Batch size assumed as 1 if not given.'''
-        
-        if self.DEBUG_MODE:
-            print('Input sample shape: ', inputSample.shape, 'on device: ', self.device)
-        
-        if self.input_shape_validation is not None:
-            if inputSample.shape != self.input_shape_validation:
-                raise ValueError(f'Input shape {inputSample.shape} does not match the expected shape: {self.input_shape_validation}')
-            
-        try:
-            # Set batch size if not provided
-            if numBatches != None and len(inputSample.shape) > 2:
-                # Assume first dimension of array is batch size
-                numBatches = inputSample.shape[0]
-            else:
-                if self.enable_warning:
-                    Warning('Batch size not provided and input is two-dimensional. Assuming batch size of 1.')
-                    self.enable_warning = False
-                numBatches = 1
+    def forward(
+        self,
+        input_sample: NDArray[numpy_types] | torch.Tensor,
+        batch_size: int | None = None,
+        input_shape: list[int] | None = None,
+    ) -> NDArray[numpy_types]:
+        """Run one float32 input through the model.
 
-            # Check input type and convert to torch.tensor if necessary
-            if isinstance(inputSample, np.ndarray) and inputSample.dtype != np.float32:
-                Warning('Converting input to np.float32 from', inputSample.dtype)
-                inputSample = torch.from_numpy(np.float32(inputSample))
+        Args:
+            input_sample: Tensor or numeric array in the model's input order.
+            batch_size: Optional expected first dimension.
+            input_shape: Optional expected shape for this call.
 
-            elif isinstance(inputSample, torch.Tensor) and inputSample.dtype != torch.float32:
-                Warning('Converting input to torch.float32 from', inputSample.dtype)
-                inputSample = inputSample.float()
+        Returns:
+            The output tensor as a CPU NumPy array.
 
+        Raises:
+            ValueError: If a declared batch size or input shape differs.
+            TypeError: If the model returns multiple outputs or a non-tensor value.
+        """
+        # Validate dimensions before transferring the input to the inference device.
+        for shape_ in (self.input_shape, input_shape):
+            if shape_ is not None and tuple(input_sample.shape) != tuple(shape_):
+                raise ValueError(f"Expected shape {shape_}, got {tuple(input_sample.shape)}.")
+        if batch_size is not None and (not input_sample.ndim or input_sample.shape[0] != batch_size):
+            raise ValueError(f"Expected batch size {batch_size}, got shape {tuple(input_sample.shape)}.")
 
-            if inputShape is not None:
-                raise NotImplementedError('Input shape validation/reshaping is not implemented yet. Please set inputShape to None for now.')
-                X = inputSample.view()
-            else:
-                # Reshape according to batch dimension
-                X = inputSample
-
-        except Exception as e:
-            max_chars = 400  # Define the max length you want to print
-            print( f"\nError during input preprocessing: {str(e)[:max_chars]}...")
-            return str(e)[:max_chars]
-        
-        # Perform inference using model
-        try:
-            Y = self.trainedModel(X.to(self.device))
-        except Exception as e:        
-            max_chars = 400  # Define the max length you want to print
-            print(f"\nError during model inference: {str(e)[:max_chars]}...")
-            return str(e)[:max_chars]
-
-        # ########### DEBUG ######################:
-        if self.DEBUG_MODE:
-            print('Model prediction: ', Y)
-        ############################################
-
-        return Y.detach().cpu().numpy()  # Move to cpu and convert to numpy before returning
-
-    def ValidateModelPath(self, trainedModel):
-        # Load model as traced
-        if isinstance(trainedModel, str):
-
-            # Get extension of model file
-            filepath_noext, extension = os.path.splitext(str(trainedModel))
-
-            # Check if extension is provided
-            if extension != '.pt' and extension == '.pth':
-                raise ValueError(
-                    'Please provide a .pt file. This function only supports traced models at current stage and cannot load .pth state dict.')
-
-            elif extension != '.pt' and extension == '' and self.loading_mode.lower() == 'traced':
-                print(
-                    'No extension provided. Assuming .pt extension for model file (traced).')
-                self.trained_model_path = trainedModel + ".pt"  # Assume .pt extension
-
-            elif extension != '.pt' and extension == '' and self.loading_mode.lower() == 'state_dict':
-                print(
-                    'No extension provided. Assuming .pth extension for model file (state_dict).')
-                self.trained_model_path = trainedModel + ".pth"  # Assume .pth extension
-
-            elif (extension == '.pt' and self.loading_mode.lower() == 'traced') or (extension == '.pth' and self.loading_mode.lower() == 'state_dict'):
-                self.trained_model_path = trainedModel
-
-            else:
-                raise ValueError(
-                    'Invalid configuration: provided extesion does not match loading_mode configuration. Valid cases: .pt with loading_mode=traced, .pth with loading_mode=state_dict')
-
-
-def test_TorchModelMATLABwrapper():
-    # Get script path
-    import os
-    file_dir = os.path.dirname(os.path.realpath(__file__))
-
-    module_path = os.path.join('/home/peterc/devDir/pyTorchAutoForge/tests/data/sample_cnn_traced_cpu')
-    print(module_path)
-
-    # Check if model exists
-    if not os.path.isfile(module_path + '.pt'):
-        raise FileNotFoundError('Model specified by: ',
-                                module_path, ': NOT FOUND. Run create_sample_tracedModel.py to create model first.')
-
-    # Define wrapper configuration and wrapper object
-    wrapper_config = MatlabWrapperConfig()
-
-    model_wrapper = TorchModelMATLABwrapper(module_path, wrapper_config)
-
-    # Test forward method
-    input_sample = np.random.rand(1, 3, 256, 256)
-
-    print('Input shape:', input_sample.shape)
-    output = model_wrapper.forward(input_sample)
-    assert isinstance(output, np.ndarray) 
-    assert output.shape == (1, 16, 252, 252)
-    print('Output shape:', output.shape)
-    
-
-if __name__ == '__main__':
-    test_TorchModelMATLABwrapper()
+        # Convert float32 arrays too. They do not have a PyTorch .to() method.
+        tensor_ = numpy_to_torch(input_sample, dtype=torch.float32).to(self.device)
+        with torch.inference_mode():
+            output_ = self.trainedModel(tensor_)
+        if not isinstance(output_, torch.Tensor):
+            raise TypeError("The MATLAB wrapper requires a single tensor output.")
+        if self.verbose:
+            print(f"Input {tuple(tensor_.shape)} on {self.device}, prediction {output_}")
+        result_: NDArray[numpy_types] = output_.detach().cpu().numpy()
+        return result_

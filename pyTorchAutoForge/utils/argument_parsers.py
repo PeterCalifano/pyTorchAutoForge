@@ -1,6 +1,6 @@
 import argparse as argp
-from pyTorchAutoForge.utils import GetDeviceMulti
-from typing import Any
+from collections.abc import Sequence
+from typing import Any, TypeVar, overload
 import yaml
 
 # Auxiliary functions 
@@ -68,18 +68,41 @@ class ConfigArgumentParser(argp.ArgumentParser):
 
 
 # Specific base parsers
-class ModelOptimizationParser(argp.ArgumentParser):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+_Namespace = TypeVar("_Namespace")
 
-# Config file with custom action to stop further parsing
-class StopParsingAction(argp.Action):
-    def __call__(self, parser, namespace, values, option_string=None):
-        
-        setattr(namespace, self.dest, values)
-        parser.exit(message="Configuration file provided, parameters not provided to the parser will be read from it instead of default values.\n")
-        
-        # TODO add loading of params from config file
+
+class ModelOptimizationParser(argp.ArgumentParser):
+    """Allow a training file or an explicit epoch budget."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        """Register the two inputs needed by the budget check on every parser."""
+        super().__init__(*args, **kwargs)
+        self.add_argument(
+            "--config_file", type=str, help="YAML file for ModelTrainingManagerConfig.load_from_yaml."
+        )
+        self.add_argument(
+            "--num_epochs", type=int, help="Epoch count or override for a single stage"
+        )
+
+    @overload
+    def parse_args(
+        self, args: Sequence[str] | None = None, namespace: None = None
+    ) -> argp.Namespace: ...
+
+    @overload
+    def parse_args(self, args: Sequence[str] | None, namespace: _Namespace) -> _Namespace: ...
+
+    @overload
+    def parse_args(self, *, namespace: _Namespace) -> _Namespace: ...
+
+    def parse_args(self, args: Sequence[str] | None = None, namespace: Any = None) -> Any:
+        """Reject a missing budget while leaving YAML decoding to the manager."""
+        options_ = super().parse_args(args, namespace)
+        if not options_.config_file and options_.num_epochs is None:
+            self.error("Specify --config_file or --num_epochs.")
+        if options_.num_epochs is not None and options_.num_epochs < 1:
+            self.error("--num_epochs must be positive.")
+        return options_
 
 ###################################################
 # %% PTAF Optimization and Hyperparameters tuning modules parser
@@ -107,10 +130,6 @@ def _Parse_boolean(value: str) -> bool:
 
 PTAF_training_parser = ModelOptimizationParser(
     description="CLI configuration options for pyTorchAutoForge Optimization and Hyperparameters tuning module.")
-
-PTAF_training_parser.add_argument(
-    '--config_file', type=str, default=None,
-    help='Path to a training configuration file for the caller to load. --num_epochs is still required.')
 
 # Parser base arguments
 # Dataset processing
@@ -141,10 +160,6 @@ PTAF_training_parser.add_argument("--evaluation_dataset", type=parse_eval_datase
 # Batch size
 PTAF_training_parser.add_argument(
     '--batch_size', type=int, default=16, help='Batch size for training')
-
-# Number of epochs
-PTAF_training_parser.add_argument(
-    '--num_epochs', type=int, required=True, help='Number of epochs for training')
 
 # Initial learning rate
 PTAF_training_parser.add_argument(
@@ -185,7 +200,6 @@ PTAF_training_parser.add_argument('--optuna_study_name', type=str, default="Hype
 PTAF_training_parser.add_argument('--optuna_storage', type=str, default="sqlite:///default_optuna.db", help='Optuna storage for hyperparameter tuning')
 ####################################################
 
-# TODO add functionality to load and return configuration through the parser loading from file?
 
 ####################################################
 # %% Auxiliary utilities

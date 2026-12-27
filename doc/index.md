@@ -52,9 +52,9 @@ How to run the tests, and the roadmap.
 | --- | --- | --- |
 | `model_building` | convolutional and fully connected blocks, template networks, backbones with input adapters, pooling layers for ONNX export | [Model building](model_building.md) |
 | `datasets` | image datasets read from disk, label containers, image augmentations, error models for label vectors | [Datasets](datasets.md) |
-| `optimization` | the training loop `ModelTrainingManager`, its configuration and custom losses | [Training and monitoring](training_monitoring.md) |
+| `optimization` | `ModelTrainingManager`, training stages, the `TrainingEngine` methods `train_epoch` and `evaluate`, and custom losses | [Training and monitoring](training_monitoring.md), [Training steps, stages and recovery](training_engine.md) |
 | `monitoring` | run loggers for MLflow and TensorBoard | [Training and monitoring](training_monitoring.md) |
-| `hparams_optim` | helpers to create and plot Optuna studies | |
+| `hparams_optim` | helpers to load and plot Optuna studies | |
 | `evaluation` | model evaluation, result plots, profiling and explainers | [Evaluation](evaluation.md), [Model explainability](model_explainer.md) |
 | `api` | saving and loading models, ONNX and TensorRT export and inference, MATLAB and TCP interfaces | [Runtime and export](runtime_export.md) |
 | `classical_ml` | XGBoost regressors for tabular data and PySR symbolic regression | [Classical machine learning](classical_ml.md) |

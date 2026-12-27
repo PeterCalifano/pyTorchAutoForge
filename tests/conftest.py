@@ -43,6 +43,8 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 def pytest_collection_modifyitems(config: pytest.Config,
                                   items: list[pytest.Item],
                                   ) -> None:
+    # Skip opt-in markers here rather than with a default -m expression, which any -m on the
+    # command line would replace.
     marker_options_ = {
         "slow": ("--run-slow", "slow test skipped by default"),
         "gpu": ("--run-gpu", "GPU test skipped by default"),

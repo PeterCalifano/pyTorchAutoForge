@@ -1,199 +1,121 @@
-from torch import nn
-from torchvision import models
-# This module does not use FeatureExtractorFactory, but existing code imports it from here.
-from .base_backbones import EfficientNetConfig, FeatureExtractorFactory
+"""Extract feature maps, vectors or spatial coordinates from torchvision EfficientNet."""
+
+from typing import cast
 
 import torch
-import torch.nn.functional as F
-import warnings
-from pyTorchAutoForge.model_building.backbones.spatial_features_operators import SpatialKptFeatureSoftmaxLocator
-from pyTorchAutoForge.model_building.poolingBlocks import CustomAdaptiveMaxPool2d
+from torch import nn
+from torchvision import models
+
+from pyTorchAutoForge.model_building.backbones.spatial_features_operators import SpatialSoftArgmax2d
+from pyTorchAutoForge.model_building.poolingBlocks import OnnxAdaptiveMaxPool2d
+
+# The factory registers the builder in base_backbones before importing this module.
+from .base_backbones import EfficientNetConfig
+
 
 class EfficientNetBackbone(nn.Module):
+    """Extract the final or selected intermediate features of a torchvision EfficientNet.
+
+    Args:
+        cfg: Backbone, projection and output settings. An explicit device applies to
+            every layer, including the projections of intermediate features.
+    """
+
     def __init__(self, cfg: EfficientNetConfig) -> None:
-        super(EfficientNetBackbone, self).__init__()
-        # Store configuration
+        """Build the feature layers before moving the complete model."""
+        super().__init__()
         self.cfg = cfg
 
         # Select the same ImageNet weights as torchvision's legacy pretrained option.
         model_name_ = f"efficientnet_{cfg.model_name}"
         effnet_factory_ = getattr(models, model_name_)
         weights_ = models.get_model_weights(model_name_)["IMAGENET1K_V1"] if cfg.pretrained else None
-        model_ = effnet_factory_(weights=weights_).to(cfg.device)
+        model_ = effnet_factory_(weights=weights_)
 
-        # Extract the “features” part all children except the final classifier/sequential
-        modules = list(model_.children())[:-1]
-
-        if cfg.output_type == 'last':
-
-            if hasattr(cfg, 'remove_gap_layer'):
-                # Remove the final global average pooling layer (AdaptiveAvgPool2d) if specified in config
-                modules = modules[0] if isinstance(modules[-1], nn.AdaptiveAvgPool2d) and cfg.remove_gap_layer else modules
-
-            # Wrap as a single ModuleList so that forward is simple
-            self.feature_extractor = nn.ModuleList([nn.Sequential(*modules)])
-
-        elif cfg.output_type == 'spill_features' or cfg.output_type == 'spatial_features':
-
-            # For spill_features, keep individual stages
-            feature_extractor_modules = modules[0]
-
-            # NOTE the construction of self.feature_extractor completely determines which output forward() will return
-            self.feature_extractor = nn.ModuleList(
-                list(feature_extractor_modules.children()))
-
-            # Add last layer (global adaptive pooling) from modules if not removed
-            if hasattr(cfg, 'remove_gap_layer'):
-                if isinstance(modules[-1], nn.AdaptiveAvgPool2d) and not(cfg.remove_gap_layer):
-                    self.feature_extractor.append(modules[-1])
-
-            # Build average pooling layer
+        # Preserve the nesting of existing feature_extractor state dictionaries.
+        modules_ = list(model_.children())[:-1]
+        if cfg.output_type == "last":
+            layers_ = modules_[0].children() if cfg.remove_gap_layer else iter(modules_)
+            self.feature_extractor = nn.ModuleList([nn.Sequential(*layers_)])
+        else:
+            self.feature_extractor = nn.ModuleList(modules_[0].children())
             self.feature_spill_preprocessor = nn.ModuleDict()
+            for key_ in cfg.feature_tapping_output_resolution_channels or {}:
+                if int(key_) >= len(self.feature_extractor):
+                    raise ValueError(f"No EfficientNet feature stage {key_}.")
+                stage_ = self.feature_extractor[int(key_)]
+                self.feature_spill_preprocessor[key_] = self._build_projection(key_, stage_)
+            if not cfg.remove_gap_layer:
+                self.feature_extractor.append(model_.avgpool)
 
-            if self.cfg.feature_tapping_output_resolution_channels is not None \
-                    and self.cfg.feature_tapping_channel_input_size is not None:
+        # Keep the original dropout and weights only when the caller requests the classifier.
+        self.output_layer: nn.Module | None = None
+        if not cfg.remove_classifier:
+            self.output_layer = model_.classifier
+        elif cfg.output_size is not None:
+            self.output_layer = nn.Linear(model_.classifier[1].in_features, cfg.output_size)
 
-                for key, value in self.cfg.feature_tapping_output_resolution_channels.items():
+        # Include the intermediate projections, their buffers and the optional head.
+        if cfg.device is not None:
+            self.to(cfg.device)
 
-                    if len(value) == 2:
-                        # For spatial features, expects two keys only
-                        target_res_key, target_channels_key = value.keys()
+    def _build_projection(self, key: str, stage: nn.Module) -> nn.Sequential:
+        """Reduce one stage to a descriptor or one point per output channel."""
+        # Use the width of the actual torchvision stage. Stem and final convolutions
+        # expose it directly. Intermediate stages end in an MBConv block.
+        block_ = stage if hasattr(stage, "out_channels") else list(stage.children())[-1]
+        in_channels_ = cast(int, block_.out_channels)
+        projections_ = self.cfg.feature_tapping_output_resolution_channels
+        assert projections_ is not None
+        projection_ = projections_[key]
+        channels_ = cast(int, projection_["channels"])
+        height_, width_ = cast(tuple[int, int], projection_["resolution"])
 
-                    elif len(value) == 3:
-                        # For spill features, expects three keys
-                        target_res_key, target_channels_key, target_linear_output_size = value.keys()
-
-                    else:
-                        raise ValueError(
-                            "Each entry in feature_tapping_output_resolution_channels must have 2 or 3 keys.")
-                    
-                    # Get target resolution and channels from configuration
-                    target_res = self.cfg.feature_tapping_output_resolution_channels[
-                        key][target_res_key]
-                    
-                    # Broadcast target resolution if given as int
-                    if isinstance(target_res, int):
-                        target_res = (target_res, target_res)
-                    
-                    target_channels = self.cfg.feature_tapping_output_resolution_channels[
-                        key][target_channels_key]
-
-                    # Adaptive max pooling layer
-                    # Pool to 4 times the target resolution
-                    #pooled_res = (4*target_res[0], 4*target_res[1])
-                    #adaptive_max_pool = nn.AdaptiveMaxPool2d(pooled_res)
-
-                    # Convolutional 2d extractor layer
-                    max_pool_extractor_layer = nn.Conv2d(in_channels=self.cfg.feature_tapping_channel_input_size[key],
-                                                         out_channels=target_channels,
-                                                         kernel_size=1,
-                                                         stride=1,
-                                                         padding=1)
-
-                    # Max pooling layer
-                    #max_pool_extractor_out_layer = nn.AdaptiveMaxPool2d(output_size=(target_res[0], target_res[1]))
-                    max_pool_extractor_out_layer = CustomAdaptiveMaxPool2d(output_size=(target_res[0], target_res[1]))
-
-                    # Activation function for output features maps
-                    features_spill_activations = nn.PReLU(
-                        num_parameters=target_channels)
-
-                    if cfg.output_type == 'spill_features':  # Intensity-like feature output type
-                        if 'linear_output_size' not in cfg.feature_tapping_output_resolution_channels[key].keys():
-                            raise ValueError(
-                                "feature_tapping_output_resolution_channels must contain 'linear_output_size' for intensity-like output type (spill_features mode).")
-
-                        # Build flattening and linear layer to match expected output size
-                        self.feature_spill_preprocessor[str(key)] = nn.Sequential(
-                            max_pool_extractor_layer,
-                            max_pool_extractor_out_layer,
-                            features_spill_activations,
-                            nn.Flatten(),
-                            nn.Linear(in_features=target_channels * target_res[0] * target_res[1],
-                                      out_features=cfg.feature_tapping_output_resolution_channels[key][target_linear_output_size])
-                        )
-
-                    else:  # Spatial features output type
-
-                        if target_res[0] > cfg.input_resolution[0] or target_res[1] > cfg.input_resolution[1]:
-                            raise ValueError(
-                                f"Target resolution {target_res} must not exceed input resolution {cfg.input_resolution} at stage {key}.")
-                        
-                        # Compute downsampling factor from original image resolution to target resolution
-                        downsampling_res_factor_ = (cfg.input_resolution[0] / target_res[0],
-                                                    cfg.input_resolution[1] / target_res[1])
-
-                        # Build softargmax layer to extract spatial features for each channel
-                        # Outputs will be of shape (B, C, 2) where 2 is for x and y coordinates, C channels
-                        spatial_kpt_extractor = SpatialKptFeatureSoftmaxLocator(input_resolution=target_res,
-                                                                                num_input_channels=target_channels,
-                                                                                downsampling_res_factor=downsampling_res_factor_,
-                                                                                expectation_normalization_factor=cfg.expectation_normalization_factor)
-
-                        self.feature_spill_preprocessor[str(key)] = nn.Sequential(max_pool_extractor_layer, 
-                                                                                  max_pool_extractor_out_layer,
-                                                                                  features_spill_activations,
-                                                                                  spatial_kpt_extractor
-                                                                                  )
-
-            else:
-                raise ValueError(
-                    "feature_tapping_channel_input_size must not be None when feature_tapping_output_resolution_channels is provided and output type is {cfg.output_type}.")
-
+        # Keep the grid unchanged until pooling. Padding a pointwise filter adds a border.
+        layers_: list[nn.Module] = [
+            nn.Conv2d(in_channels_, channels_, kernel_size=1),
+            OnnxAdaptiveMaxPool2d((height_, width_)),
+            nn.PReLU(num_parameters=channels_),
+        ]
+        if self.cfg.output_type == "spill_features":
+            size_ = cast(int, projection_["linear_output_size"])
+            layers_.extend((nn.Flatten(), nn.Linear(channels_ * height_ * width_, size_)))
         else:
-            raise ValueError(
-                f"Invalid output_type: {cfg.output_type}. Must be 'last' or 'spill_features'.")
+            # Image shapes use height first. Pixel coordinates use x first.
+            image_height_, image_width_ = self.cfg.input_resolution
+            layers_.append(SpatialSoftArgmax2d(
+                input_resolution=(height_, width_),
+                num_input_channels=channels_,
+                downsampling_res_factor=(image_width_ / width_, image_height_ / height_),
+                expectation_normalization_factor=self.cfg.expectation_normalization_factor,
+            ))
+        return nn.Sequential(*layers_)
 
-        # Additional final layer as adapter
-        if cfg.output_size is not None:
-            # Get number of channels from last conv output by using known mapping for EfficientNet variants.
-            final_ch = model_.classifier[1].in_features
-            self.output_layer: nn.Linear | None = nn.Linear(
-                final_ch, cfg.output_size).to(cfg.device)
-        else:
-            self.output_layer = None
+    def forward(self, x: torch.Tensor) -> torch.Tensor | list[torch.Tensor]:
+        """Run the extractor and optionally project selected intermediate features.
 
+        Args:
+            x: Batch of RGB images in channel-first order.
+
+        Returns:
+            The final feature map or classifier output for ``last``. For intermediate
+            outputs, return the stages in order, followed by any pool and head.
+        """
+        # Keep unprojected values on the main path so a projection cannot feed the next stage.
+        features_: list[torch.Tensor] = []
+        for layer_ in self.feature_extractor:
+            x = layer_(x)
+            if self.cfg.output_type != "last":
+                features_.append(x)
+
+        # Run the head once on the final pooled features in both output modes.
         if self.output_layer is not None:
-            self.output_layer.to(cfg.device)
+            x = self.output_layer(x.flatten(1))
+        if self.cfg.output_type == "last":
+            return x
 
-    def forward(self, x):
-        features = []  # TODO this is the lazy way. It would be much faster by preallocating the list size, one way could be to run inference once and store the sizes, since these will not change at runtime.
-
-        if self.cfg.output_type not in ['last', 'spill_features', 'spatial_features']:
-            raise ValueError(
-                f"Invalid output_type: {self.cfg.output_type}. Must be 'last', 'spill_features', or 'spatial_features'.")
-        
-        # Pass through feature extractor
-        for layer in self.feature_extractor:
-            x = layer(x)
-
-            if self.cfg.output_type == 'spill_features' or self.cfg.output_type == 'spatial_features':
-                features.append(x)
-
-        # Process selected features with average pooling
-        if (self.cfg.output_type == 'spill_features' or self.cfg.output_type == 'spatial_features') and self.cfg.feature_tapping_output_resolution_channels is not None:
-
-            for key in self.cfg.feature_tapping_output_resolution_channels.keys():
-
-                if key in self.feature_spill_preprocessor:
-                    features[int(key)] = self.feature_spill_preprocessor[key](
-                        features[int(key)])
-
-        # Handle output and optional head
-        if self.cfg.output_type == 'last':
-            out = x
-            if self.output_layer is not None:
-                out = self.output_layer(out.view(out.size(0), -1))
-            return out
-
-        elif self.cfg.output_type == 'spill_features' or self.cfg.output_type == 'spatial_features':
-
-            # Append head output to the features list and return the whole list
-            if self.output_layer is not None and len(features) > 0:
-                last_feat = features[-1]
-                head_out = self.output_layer(
-                    last_feat.view(last_feat.size(0), -1))
-                features.append(head_out)
-
-            out = features
-            return out
+        for key_, projection_ in self.feature_spill_preprocessor.items():
+            features_[int(key_)] = projection_(features_[int(key_)])
+        if self.output_layer is not None:
+            features_.append(x)
+        return features_

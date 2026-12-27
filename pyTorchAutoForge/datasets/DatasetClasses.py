@@ -11,13 +11,16 @@ from torch.utils.data.dataset import TensorDataset
 from pathlib import Path
 from pyTorchAutoForge.utils import numpy_to_torch, Align_batch_dim, torch_to_numpy
 
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from collections.abc import Callable
 import yaml
 from functools import partial
 import concurrent.futures
 import time
 from pyTorchAutoForge.datasets.LabelsClasses import PTAF_Datakey, LabelsContainer
+
+if TYPE_CHECKING:
+    from sklearn.preprocessing import MinMaxScaler, StandardScaler
 
 try:
     import cv2 as ocv
@@ -796,7 +799,7 @@ def FetchDatasetPaths(dataset_name: Path | str | list[str | Path] | tuple[str | 
         lbl_filepaths.extend(tmp_lbl_filepaths)
 
         print(
-            f"Dataset '{_dataset_name}' contains {num_of_imags_in_set[dset_count]} valid images and labels in {file_ext} format. Removed by selection criteria: {prev_size - num_of_imags_in_set[dset_count]}.")
+            f"Dataset '{_dataset_name}' contains {num_of_imags_in_set[dset_count]} valid images and labels in {file_ext} format. Not retained after filtering/sample limit: {prev_size - num_of_imags_in_set[dset_count]}.")
 
     total_num_imgs = sum(num_of_imags_in_set)
 
@@ -979,49 +982,45 @@ class ImagesLabelsDatasetBase(Dataset):
                 f"Failed to load image {img_path} with backend {self.dset_cfg.image_backend}"
             )
 
-        # Run time conversion to grayscale if requested
-        if self.dset_cfg.convert_rgb_to_grayscale:
-            if self.dset_cfg.image_backend == 'cv2':
-                # Conversion to grayscale using cv2 backend
-                if not isinstance(img, np.ndarray):
-                    raise TypeError(
-                        f"cv2 backend must return a numpy.ndarray, got {type(img)} for image {img_path}."
-                    )
-                if img.ndim == 2:
-                    pass
+        # Decode PIL pixels while the file is open. Give torch writable storage
+        # independent of the image, whether or not a grayscale conversion was requested.
+        if self.dset_cfg.image_backend == "pil":
+            with img as source_:
+                # Resolve palette indices and bilevel pixels before interpreting their dtype.
+                pixels_ = source_
+                if source_.mode in ("P", "PA"):
+                    alpha_ = source_.mode == "PA" or "transparency" in source_.info
+                    pixels_ = source_.convert("RGBA" if alpha_ else "RGB")
 
-                elif img.ndim == 3 and img.shape[2] == 1:
-                    img = img[:, :, 0]
+                # Preserve the precision of existing grayscale data, including 16-bit PNGs.
+                if pixels_.mode == "1" or (
+                    self.dset_cfg.convert_rgb_to_grayscale and len(pixels_.getbands()) > 1
+                ):
+                    pixels_ = pixels_.convert("L")
+                img = np.array(pixels_, copy=True)
+        elif self.dset_cfg.convert_rgb_to_grayscale:
+            # Conversion to grayscale using cv2 backend
+            if not isinstance(img, np.ndarray):
+                raise TypeError(
+                    f"cv2 backend must return a numpy.ndarray, got {type(img)} for image {img_path}."
+                )
+            if img.ndim == 2:
+                pass
 
-                elif img.ndim == 3 and img.shape[2] == 3:
-                    img = ocv.cvtColor(img, ocv.COLOR_BGR2GRAY)
+            elif img.ndim == 3 and img.shape[2] == 1:
+                img = img[:, :, 0]
 
-                elif img.ndim == 3 and img.shape[2] == 4:
-                    img = ocv.cvtColor(img, ocv.COLOR_BGRA2GRAY)
+            elif img.ndim == 3 and img.shape[2] == 3:
+                img = ocv.cvtColor(img, ocv.COLOR_BGR2GRAY)
 
-                else:
-                    raise ValueError(
-                        f"Unsupported image shape for grayscale conversion at {img_path}: {img.shape}. "
-                        "Supported layouts are HxW, HxWx1, HxWx3, HxWx4."
-                    )
+            elif img.ndim == 3 and img.shape[2] == 4:
+                img = ocv.cvtColor(img, ocv.COLOR_BGRA2GRAY)
 
-            elif self.dset_cfg.image_backend == 'pil':
-                from PIL import Image
-
-                # Conversion to grayscale using PIL backend
-                if isinstance(img, Image.Image):
-                    img = img.convert('L')
-
-                img = np.asarray(img)
-
-                if img.ndim == 3 and img.shape[2] == 1:
-                    img = img[:, :, 0]
-
-                elif img.ndim != 2:
-                    raise ValueError(
-                        f"Unsupported PIL image shape for grayscale conversion at {img_path}: {img.shape}. "
-                        "Supported layouts are HxW or HxWx1 after conversion."
-                    )
+            else:
+                raise ValueError(
+                    f"Unsupported image shape for grayscale conversion at {img_path}: {img.shape}. "
+                    "Supported layouts are HxW, HxWx1, HxWx3, HxWx4."
+                )
 
         if self.dset_cfg.load_as_tensor:
             img = numpy_to_torch(img)
@@ -1029,8 +1028,8 @@ class ImagesLabelsDatasetBase(Dataset):
             if len(img.shape) == 2:
                 img = img.unsqueeze(0)  # Unsqueeze from (H,W) to (C,H,W))
 
-            elif img.shape[-1] <= 3:
-                # Convert to (C,H,W) format
+            elif img.ndim == 3:
+                # Move all channels, including an optional alpha channel, before height and width.
                 img = img.permute(2, 0, 1)
 
         return self._scale_image(img)
@@ -1051,27 +1050,12 @@ class ImagesLabelsDatasetBase(Dataset):
             return img
 
         elif self.dset_cfg.intensity_scaling_mode == 'dtype':
-            # Scale based on dtype
-            if isinstance(img, np.ndarray):
-                if img.dtype == np.uint8:
-                    return img.astype(np.float32) / 255.0
-                elif img.dtype == np.uint16:
-                    return img.astype(np.float32) / 65535.0
-                else:
-                    raise TypeError(
-                        "Unsupported image data type for scaling. Only uint8 and uint16 are supported.")
-
-            elif isinstance(img, torch.Tensor):
-                if img.dtype == torch.uint8:
-                    return img.float() / 255.0
-                elif img.dtype == torch.uint16:
-                    return img.float() / 65535.0
-                else:
-                    raise TypeError(
-                        "Unsupported image tensor data type for scaling. Only uint8 and uint16 are supported.")
-            else:
-                raise TypeError(
-                    "Image must be a numpy array or a torch tensor.")
+            # Apply the full range of the decoded pixel type in either output layout.
+            if isinstance(img, np.ndarray) and img.dtype in (np.uint8, np.uint16):
+                return img.astype(np.float32) / float(np.iinfo(img.dtype).max)
+            if isinstance(img, torch.Tensor) and img.dtype in (torch.uint8, torch.uint16):
+                return img.float() / torch.iinfo(img.dtype).max
+            raise TypeError("Image dtype scaling requires uint8 or uint16 pixels.")
 
         elif self.dset_cfg.intensity_scaling_mode == 'custom':
             if self.dset_cfg.intensity_scale_value is None:
@@ -1432,71 +1416,76 @@ class ImagesDataset_StandardESA(ImagesLabelsDatasetBase):
         return raw_labels
 
 
-# %% LEGACY CODE
-def NormalizeDataMatrix(data_matrix: np.ndarray | torch.Tensor,
-                        normalization_type: NormalizationType,
-                        params: dict | None = None):
-    """
-    Normalize the data matrix based on the specified normalization type.
+def Fit_scaler(
+    data_matrix: np.ndarray | torch.Tensor, normalization_type: NormalizationType,
+) -> "StandardScaler | MinMaxScaler":
+    """Fit a scikit-learn scaler on training rows for reuse on other splits.
 
     Args:
-        data_matrix (numpy.ndarray | torch.Tensor): The data matrix to be normalized.
-        normalization_type (NormalizationType): The type of normalization to apply.
-        params (dict | None): Additional arguments for normalization.
+        data_matrix: Training data with shape (samples, features).
+        normalization_type: Choose ZSCORE for standardization or MINMAX for a unit range.
 
     Returns:
-        numpy.ndarray | torch.Tensor: The normalized data matrix.
+        A fitted StandardScaler or MinMaxScaler.
+
+    Raises:
+        ValueError: The matrix is not two-dimensional or the mode does not fit statistics.
     """
+    from sklearn.preprocessing import MinMaxScaler, StandardScaler
 
-    was_tensor = False
+    # Keep samples on axis zero even for a short training set with many features.
+    data_ = torch_to_numpy(data_matrix)
+    if data_.ndim != 2:
+        raise ValueError("data_matrix must have shape (samples, features).")
+    if normalization_type is NormalizationType.ZSCORE:
+        return StandardScaler().fit(data_)
+    if normalization_type is NormalizationType.MINMAX:
+        return MinMaxScaler(feature_range=(0, 1)).fit(data_)
+    raise ValueError("Fit feature statistics with NormalizationType.ZSCORE or MINMAX.")
 
-    if isinstance(data_matrix, torch.Tensor):
-        was_tensor = True
-        data_matrix_: np.ndarray = torch_to_numpy(data_matrix).copy()
-    elif isinstance(data_matrix, np.ndarray):
-        data_matrix_ = data_matrix.copy()
+
+def NormalizeDataMatrix(
+    data_matrix: np.ndarray | torch.Tensor,
+    normalization_type: NormalizationType,
+    params: dict[str, Any] | None = None,
+) -> "tuple[np.ndarray | torch.Tensor, StandardScaler | MinMaxScaler | None]":
+    """Normalize training columns or convert selected pixel coordinates to fractions.
+
+    Args:
+        data_matrix: Training observations in rows, with one column per feature.
+        normalization_type: Z-score, min-max, coordinate scaling or no normalization.
+        params: For RESOLUTION, supply resx, resy and normalization_indices in x, y order.
+
+    Returns:
+        The normalized matrix in the input container type, and the fitted scikit-learn
+        scaler for ZSCORE or MINMAX. Resolution scaling returns just the two columns.
+
+    Raises:
+        TypeError: The matrix is neither an array nor a tensor.
+        ValueError: The method, input shape or resolution settings are invalid.
+    """
+    if not isinstance(data_matrix, (torch.Tensor, np.ndarray)):
+        raise TypeError("data_matrix must be a NumPy array or a torch tensor.")
+    if normalization_type is NormalizationType.NONE:
+        return (data_matrix.clone() if isinstance(data_matrix, torch.Tensor) else data_matrix.copy()), None
+
+    # Use one fitted scaler for all data-dependent transformations.
+    data_ = torch_to_numpy(data_matrix)
+    scaler_ = None
+    if normalization_type is NormalizationType.RESOLUTION:
+        if params is None or not {"resx", "resy", "normalization_indices"} <= params.keys():
+            raise ValueError("RESOLUTION requires resx, resy and normalization_indices.")
+        indices_ = params["normalization_indices"]
+        size_ = np.asarray([params["resx"], params["resy"]])
+        if len(indices_) != 2 or not np.isfinite(size_).all() or (size_ <= 0).any():
+            raise ValueError("Supply two column indices and positive, finite image sizes.")
+        result_ = data_[:, indices_] / size_
     else:
-        raise TypeError("data_matrix must be a numpy array or a torch tensor.")
+        scaler_ = Fit_scaler(data_, normalization_type)
+        result_ = scaler_.transform(data_)
 
-    if normalization_type == NormalizationType.ZSCORE:
-        from sklearn.preprocessing import StandardScaler
-
-        scaler = StandardScaler(with_mean=True, with_std=True)
-        data_matrix_ = scaler.fit_transform(data_matrix_)
-
-        if was_tensor:
-            data_matrix_ = numpy_to_torch(data_matrix_)
-
-        return data_matrix_, scaler
-
-    elif normalization_type == NormalizationType.MINMAX:
-        from sklearn.preprocessing import MinMaxScaler
-
-        scaler = MinMaxScaler(feature_range=(0, 1))
-        data_matrix_ = scaler.fit_transform(data_matrix_)
-
-        if was_tensor:
-            data_matrix_ = numpy_to_torch(data_matrix_)
-
-        return data_matrix_, scaler
-
-    elif normalization_type == NormalizationType.RESOLUTION:
-
-        if params is None or 'resx' not in params or 'resy' not in params or 'normalization_indices' not in params:
-            raise ValueError(
-                "NormalizationType.RESOLUTION requires 'resx', 'resy', and 'normalization_indices' parameters.")
-
-        data_matrix_ = data_matrix_[:, params['normalization_indices']
-                                    ] / np.array([params['resx'], params['resy']])
-
-        if was_tensor:
-            data_matrix_ = torch_to_numpy(tensor=data_matrix_)
-
-        return data_matrix_, None
-
-    elif normalization_type == NormalizationType.NONE:
-
-        if was_tensor:
-            data_matrix_ = torch_to_numpy(data_matrix_)
-
-        return data_matrix_, None
+    # Keep the caller's device and floating-point precision after the CPU transform.
+    if isinstance(data_matrix, torch.Tensor):
+        dtype_ = data_matrix.dtype if data_matrix.is_floating_point() else None
+        return torch.as_tensor(result_, device=data_matrix.device, dtype=dtype_), scaler_
+    return result_, scaler_

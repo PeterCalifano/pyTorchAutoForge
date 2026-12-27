@@ -395,8 +395,10 @@ def main() -> None:
     tracedModelName = tracedModelSavePath + ""
 
     # Load torch traced model from file
-    from pyTorchAutoForge.api.matlab import TorchModelMATLABwrapper
-    torchWrapper = TorchModelMATLABwrapper(tracedModelName)
+    from pyTorchAutoForge.api.matlab import MatlabWrapperConfig, TorchModelMATLABwrapper
+    torchWrapper = TorchModelMATLABwrapper(
+        tracedModelName, MatlabWrapperConfig(save_mode="torchscript")
+    )
 
     # %% TCP SERVER INITIALIZATION
     HOST, PORT = "127.0.0.1", 50000 # Define host and port (random is ok)
